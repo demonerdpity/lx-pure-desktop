@@ -47,7 +47,17 @@ try {
     }
     if(-not $ready) { throw 'Pinned loopback fixture did not start' }
     & gradle --no-daemon --console=plain desktopTest
-    if($LASTEXITCODE) { exit $LASTEXITCODE }
+    if($LASTEXITCODE) {
+       $testExit = $LASTEXITCODE
+       Get-ChildItem build/test-results/desktopTest/TEST-*.xml -ErrorAction SilentlyContinue | ForEach-Object {
+          $report = [xml](Get-Content $_.FullName -Raw)
+          Select-Xml -Xml $report -XPath '//testcase[failure]' | ForEach-Object {
+             $case = $_.Node
+             Write-Output ("Synthetic test failure: {0}.{1} — {2}" -f $case.classname,$case.name,$case.failure.message)
+          }
+       }
+       exit $testExit
+    }
     $xmls=Get-ChildItem build/test-results/desktopTest/TEST-*.xml | ForEach-Object { [xml](Get-Content $_.FullName -Raw) }
     if((($xmls | ForEach-Object { [int]$_.testsuite.skipped }) | Measure-Object -Sum).Sum) {
        throw 'A local official-server test was skipped'

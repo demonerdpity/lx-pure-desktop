@@ -369,8 +369,7 @@ internal class DesktopSession(
             return
         }
         try {
-            val path = Path.of(song.localUri ?: error("本地文件地址已失效。")).toAbsolutePath().normalize()
-            check(Files.isRegularFile(path,NOFOLLOW_LINKS) && path.toRealPath()==path) {"本地文件不再可用。"}
+            val path=directLocalAudioPath(Path.of(song.localUri ?: error("本地文件地址已失效。")))
             val duration = engine.open(path)
             val summary = when {
                 path.name.endsWith(".flac",true) -> "FLAC · "+(engine.rate()/1000)+" kHz"

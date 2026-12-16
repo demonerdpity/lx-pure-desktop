@@ -5,6 +5,7 @@ import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
 import java.nio.file.Files
 import java.nio.file.Path
+import com.sun.jna.Platform
 import java.time.LocalDate
 import kotlin.test.*
 import kotlinx.coroutines.delay
@@ -25,7 +26,7 @@ class DesktopLocalCatalogueTest {
             val save=DesktopPlaybackStore(sandbox.resolve("private"))
             val proposal=readLocalPlaylist(list)
             assertEquals(1,proposal.skipped)
-            assertEquals(listOf(second,first).map {it.toAbsolutePath().normalize().toString()},proposal.songs.map(Track::localUri))
+            assertEquals(listOf(second,first).map {it.toRealPath().toString()},proposal.songs.map(Track::localUri))
             assertEquals(proposal.songs.map(Track::id),proposal.playlist.trackIds)
             assertTrue(proposal.songs.all {toLxTrack(it)==null})
             DesktopSession(silent=true,store=save).use { session ->
@@ -41,7 +42,7 @@ class DesktopLocalCatalogueTest {
                     val byId=restored.localSongs.value.associateBy(Track::id)
                     val ordered=proposal.playlist.trackIds.map(byId::getValue)
                     restored.playRows(ordered,0).join()
-                    assertEquals(second.toString(),restored.state.value.currentTrack?.localUri)
+                    assertEquals(second.toRealPath().toString(),restored.state.value.currentTrack?.localUri)
                     assertTrue(restored.state.value.isPlaying)
                     withTimeout(4_000){while(restored.progress.value.positionMs<500)delay(25)}
                     assertTrue(restored.removeLocalPlaylist(proposal.playlist.id))
@@ -67,12 +68,38 @@ class DesktopLocalCatalogueTest {
                 "within.wav:alternate.wav","CON.wav","no-file.flac","within.wav").joinToString("\n"))
             val result=readLocalPlaylist(m3u)
             assertEquals(9,result.skipped)
-            assertEquals(listOf(okay.toString()),result.songs.map(Track::localUri))
+            assertEquals(listOf(okay.toRealPath().toString()),result.songs.map(Track::localUri))
             Files.writeString(m3u,"#EXTM3U\n${"x".repeat(200_000)}")
             assertFails {readLocalPlaylist(m3u)}
             Files.write(m3u,byteArrayOf(0xC0.toByte(),0xA9.toByte()))
             assertFails {readLocalPlaylist(m3u)}
         } finally {temp.toFile().deleteRecursively()}
+    }
+
+    @Test fun aDirectoryLinkNeverImportsAudioOutsideTheSelectedRoot() {
+        val scratch=Files.createTempDirectory("lx-catalog-link")
+        val outside=Files.createDirectory(scratch.resolve("outside"))
+        val catalogue=Files.createDirectory(scratch.resolve("catalogue"))
+        val alias=catalogue.resolve("link")
+        try {
+            Files.write(outside.resolve("secret-synthetic.wav"),byteArrayOf(42))
+            val safe=Files.write(catalogue.resolve("okay.wav"),byteArrayOf(42))
+            if(Platform.isWindows()) {
+                val result=ProcessBuilder("cmd.exe","/d","/c","mklink","/J",alias.toString(),outside.toString())
+                    .redirectErrorStream(true).start()
+                val output=result.inputStream.bufferedReader().use {it.readText()}
+                assertEquals(0,result.waitFor(),output)
+            } else Files.createSymbolicLink(alias,outside)
+            val selected=Files.writeString(catalogue.resolve("local.m3u8"),
+                "#EXTM3U\nlink/secret-synthetic.wav\nokay.wav\n")
+            val result=readLocalPlaylist(selected)
+            assertEquals(1,result.skipped)
+            assertEquals(listOf(safe.toRealPath().toString()),result.songs.map(Track::localUri))
+            assertFails {directLocalAudioPath(alias.resolve("secret-synthetic.wav"))}
+        } finally {
+            Files.deleteIfExists(alias)
+            scratch.toFile().deleteRecursively()
+        }
     }
 
     @Test fun discoveryIsDeterministicAndDoesNotMixPersonalPathsIntoTheCloudSection() {
