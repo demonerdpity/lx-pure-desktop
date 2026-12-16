@@ -159,10 +159,51 @@ try {
     [IO.File]::WriteAllText($ledger,($data|ConvertTo-Json -Compress -Depth 10))
     [IO.File]::WriteAllText($marker,'synthetic separate profile marker, no user data')
     $oldStats=Test-Tray $oldLauncher 'build/windows-memory-0.3.6.json' $false
+
+    # Benchmark mode intentionally does not open the user's store. Instead create a real
+    # Windows CurrentUser DPAPI fixture in the old schema, then read it with exact 0.3.6
+    # installed application classes before measuring the upgrade (no editing installed files).
+    Add-Type -AssemblyName System.Security.Cryptography.ProtectedData
+    [void](New-Item -Path (Split-Path -Parent $playback) -ItemType Directory -Force)
+    $track=@{id='wy_bench-fixture';title='CI synthetic old profile track';artist='CI synthetic';source='WY';songmid='bench-fixture';durationMs=8000}
+    $sample=@{recent=@($track);queue=@($track);queueIndex=0;resumeMs=1730}
+    $plain=[Text.Encoding]::UTF8.GetBytes(($sample | ConvertTo-Json -Compress -Depth 8))
+    try {
+        $cipher=[Security.Cryptography.ProtectedData]::Protect($plain,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+        [IO.File]::WriteAllBytes($playback,$cipher)
+    } finally { [Array]::Clear($plain,0,$plain.Length) }
+
+    $installedApp=Join-Path (Split-Path -Parent $oldLauncher) 'app'
+    $jars=@(Get-ChildItem -LiteralPath $installedApp -Filter '*.jar' -Recurse -File)
+    if($jars.Count -lt 2) { throw 'The old installed runtime jars were not found.' }
+    $classPath=($jars | ForEach-Object { $_.FullName }) -join ';'
+    $fixtureClass=Join-Path $env:RUNNER_TEMP 'LxCheckInstalled036Profile.java'
+    @'
+import java.nio.file.Path;
+import java.util.List;
+
+class LxCheckInstalled036Profile {
+    public static void main(String[] args) throws Exception {
+        Class<?> store = Class.forName("com.lxpure.desktop.DesktopPlaybackStore");
+        Object instance = store.getDeclaredConstructor(Path.class).newInstance(Path.of(args[0]));
+        Object decoded = store.getMethod("load").invoke(instance);
+        List<?> queue = (List<?>) decoded.getClass().getMethod("getQueue").invoke(decoded);
+        long position = (Long)decoded.getClass().getMethod("getResumeMs").invoke(decoded);
+        if (queue.size() != 1 || position != 1730L ||
+            !"wy_bench-fixture".equals(queue.get(0).getClass().getMethod("getId").invoke(queue.get(0)))) {
+            throw new IllegalStateException("The actual 0.3.6 installed app did not decode the old synthetic profile.");
+        }
+        System.out.println("PASS exact installed 0.3.6 application classes decrypted and decoded the synthetic old-profile data.");
+    }
+}
+'@ | Set-Content -LiteralPath $fixtureClass -Encoding utf8
+    & (Join-Path $env:JAVA_HOME 'bin\java.exe') '-cp' $classPath $fixtureClass (Split-Path -Parent $playback)
+    if($LASTEXITCODE) { throw 'The real 0.3.6 installation could not open its encrypted synthetic fixture.' }
+
     $ledgerHash=Hash-File $ledger
     $playbackHash=Hash-File $playback
     $markerHash=Hash-File $marker
-    Write-Host 'PASS exact previously delivered 0.3.6 created the real encrypted playback profile on Windows'
+    Write-Host 'PASS exact previously delivered 0.3.6 played in the tray and read the genuine old-schema DPAPI profile'
 
     Run-Setup $nextFile
     $newScope=Require-PerUser $new
