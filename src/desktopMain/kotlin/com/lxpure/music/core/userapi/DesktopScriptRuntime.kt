@@ -95,7 +95,7 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
         val code = LxScriptParser.normalizeScript(source.code)
         require('\u0000' !in code && code.toByteArray().size <= LxScriptParser.MAX_SINGLE_SCRIPT_BYTES)
         val tags = LxScriptParser.parse(code, source.name)
-        val metadata = JsonArray(listOf(tags.name, tags.description, tags.version, tags.author, tags.homepage, tags.id)
+        val metadata = JsonArray(listOf(tags.id, tags.name, tags.description, tags.version, tags.author, tags.homepage)
             .map { JsonPrimitive(it.take(900)) })
         val key = UUID.randomUUID().toString().replace("-", "")
         val runtime = api.lxq_open(preload, metadata.toString(), code, key, utility)

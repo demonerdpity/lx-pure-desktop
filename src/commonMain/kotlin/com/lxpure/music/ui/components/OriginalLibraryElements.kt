@@ -1,0 +1,366 @@
+// Extracted from LX Pure Android 1.1.19 (Apache-2.0); only split into a shared file.
+package com.lxpure.music.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.lxpure.music.domain.model.Track
+import com.lxpure.music.ui.theme.LocalLxColors
+@Composable
+fun GlassCard(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 18.dp,
+    onClick: (() -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    val shape = RoundedCornerShape(cornerRadius)
+    Surface(
+        modifier = modifier
+            .clip(shape)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        shape = shape,
+        color = lxColors.glassSurface,
+        border = BorderStroke(0.8.dp, lxColors.hairline),
+        tonalElevation = 0.dp
+    ) {
+        content()
+    }
+}
+@Composable
+fun TrackListItem(
+    track: Track,
+    isCurrent: Boolean,
+    isPlaying: Boolean,
+    onClick: () -> Unit,
+    onMoreClick: () -> Unit,
+    indexLabel: Int? = null,
+    showSourceBadge: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val lxColors = LocalLxColors.current
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (indexLabel != null) {
+            Box(
+                modifier = Modifier.width(28.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (isCurrent) {
+                    MiniEqualizerIndicator(isPlaying = isPlaying, color = lxColors.accent)
+                } else {
+                    Text(
+                        text = indexLabel.toString(),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = if (indexLabel <= 3) lxColors.accent else lxColors.textTertiary
+                    )
+                }
+            }
+        }
+
+        Box(contentAlignment = Alignment.Center) {
+            AlbumArtwork(
+                url = track.coverUrl,
+                contentDescription = track.title,
+                size = 48.dp,
+                cornerRadius = 11.dp
+            )
+            if (isCurrent && indexLabel == null) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(Color.Black.copy(alpha = 0.48f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    MiniEqualizerIndicator(isPlaying = isPlaying, color = lxColors.accent)
+                }
+            }
+        }
+
+        Spacer(Modifier.width(13.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = track.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = if (isCurrent) lxColors.accent else lxColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(3.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                track.bestQualityBadge?.let { badge ->
+                    SmallPillBadge(
+                        text = badge,
+                        background = lxColors.accentSoft,
+                        contentColor = lxColors.accent
+                    )
+                }
+                if (showSourceBadge) {
+                    SmallPillBadge(
+                        text = track.source.shortLabel,
+                        background = lxColors.hairline,
+                        contentColor = lxColors.textSecondary
+                    )
+                    if (track.alternates.isNotEmpty()) {
+                        SmallPillBadge(
+                            text = "+${track.alternates.size}源",
+                            background = lxColors.hairline,
+                            contentColor = lxColors.textTertiary
+                        )
+                    }
+                }
+                val subtitle = buildString {
+                    append(track.artist)
+                    if (track.album.isNotBlank()) {
+                        append(" · ")
+                        append(track.album)
+                    }
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = lxColors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        IconButton(onClick = onMoreClick) {
+            Icon(
+                imageVector = Icons.Rounded.MoreVert,
+                contentDescription = "更多操作",
+                tint = lxColors.textTertiary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun SmallPillBadge(
+    text: String,
+    background: Color,
+    contentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(background)
+            .padding(horizontal = 5.dp, vertical = 1.5.dp)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TrackActionSheet(
+    track: Track,
+    isFavorite: Boolean,
+    onDismiss: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAddToQueue: (() -> Unit)? = null,
+    onToggleFavorite: () -> Unit,
+    onAddToPlaylist: () -> Unit,
+    onDownload: () -> Unit,
+    onRemoveFromPlaylist: (() -> Unit)? = null,
+    onMoveWithinPlaylist: ((Int) -> Unit)? = null
+) {
+    val lxColors = LocalLxColors.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = lxColors.surfaceElevated,
+        contentColor = lxColors.textPrimary
+    ) {
+        SyncDialogSystemBars(useLightSystemBars = !lxColors.isDark)
+        Column(modifier = Modifier.padding(bottom = 28.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AlbumArtwork(url = track.coverUrl, contentDescription = null, size = 48.dp, cornerRadius = 11.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = track.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${track.artist} · ${track.source.displayName}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = lxColors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = lxColors.hairline
+            )
+            SheetActionRow(Icons.AutoMirrored.Rounded.PlaylistPlay, "下一首播放") {
+                onPlayNext(); onDismiss()
+            }
+            if (onAddToQueue != null) {
+                SheetActionRow(Icons.AutoMirrored.Rounded.QueueMusic, "加入播放队列") {
+                    onAddToQueue(); onDismiss()
+                }
+            }
+            SheetActionRow(
+                icon = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                label = if (isFavorite) "取消喜欢" else "添加到我喜欢",
+                iconTint = if (isFavorite) lxColors.danger else lxColors.textPrimary
+            ) {
+                onToggleFavorite(); onDismiss()
+            }
+            SheetActionRow(Icons.AutoMirrored.Rounded.PlaylistAdd, "添加到歌单") {
+                onDismiss(); onAddToPlaylist()
+            }
+            if (!track.isLocal) {
+                SheetActionRow(Icons.Rounded.Download, "离线下载") {
+                    onDownload(); onDismiss()
+                }
+            }
+            if (onMoveWithinPlaylist != null) {
+                SheetActionRow(Icons.Rounded.KeyboardArrowUp, "在歌单中上移") { onMoveWithinPlaylist(-1); onDismiss() }
+                SheetActionRow(Icons.Rounded.KeyboardArrowDown, "在歌单中下移") { onMoveWithinPlaylist(1); onDismiss() }
+            }
+            if (onRemoveFromPlaylist != null) {
+                SheetActionRow(
+                    icon = Icons.Rounded.DeleteOutline,
+                    label = "从当前歌单移除",
+                    iconTint = lxColors.danger
+                ) {
+                    onRemoveFromPlaylist(); onDismiss()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetActionRow(
+    icon: ImageVector,
+    label: String,
+    iconTint: Color = LocalLxColors.current.textPrimary,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 22.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(16.dp))
+        Text(text = label, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+@Composable
+fun BentoCollectionCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val lxColors = LocalLxColors.current
+    GlassCard(
+        modifier = modifier,
+        cornerRadius = 18.dp,
+        onClick = onClick
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(accentColor.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(20.dp))
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = lxColors.textPrimary
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = lxColors.textSecondary
+            )
+        }
+    }
+}
+
+@Composable
+fun SmallActionPill(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(50),
+        color = lxColors.surfaceElevated
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = lxColors.accent, modifier = Modifier.size(15.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = lxColors.textPrimary)
+        }
+    }
+}

@@ -18,6 +18,8 @@ internal class DesktopSyncHost : AutoCloseable {
     val hotkeyFile:Path get()=root.resolve("hotkeys.v1.json")
     val ledger:DesktopLxLedger
     val sync:LxAutoSync
+    val downloads by lazy { com.lxpure.desktop.DesktopDownloads(root.resolve("downloads"),scripts={sourceLibrary.active()}) }
+    val playbackStore by lazy { com.lxpure.desktop.DesktopPlaybackStore(root.resolve("playback")) }
     val sourceLibrary by lazy { com.lxpure.music.core.userapi.DesktopSourceLibrary(root.resolve("source-library")) }
     init {
         try {

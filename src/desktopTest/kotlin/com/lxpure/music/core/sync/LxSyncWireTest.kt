@@ -15,6 +15,24 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class LxSyncWireTest {
+    @Test fun officialLegacyTextHeartbeatDoesNotCloseOrReplyOnRpcStream() {
+        var writes=0
+        val socket=java.lang.reflect.Proxy.newProxyInstance(okhttp3.WebSocket::class.java.classLoader,
+            arrayOf(okhttp3.WebSocket::class.java)) { _,method,_ ->
+            when(method.name) {
+                "send" -> {writes++;true}
+                "cancel" -> null
+                else -> error("Unexpected test method: "+method.name)
+            }
+        } as okhttp3.WebSocket
+        val wire=LxSyncConnection(liveUpdates=true)
+        wire.onMessage(socket,"ping")
+        assertFalse(wire.isEnding)
+        assertEquals(0,writes)
+        wire.onMessage(socket,"[]")
+        assertTrue(wire.isEnding)
+    }
+
     @Test fun gzipRoundTripKeepsUnknownFields() {
         val sample = buildJsonObject { put("future", "保留".repeat(700)) }
         val encoded = encodeLxFrame(sample)

@@ -14,6 +14,7 @@ class DesktopScriptRuntimeTest {
     private val hosts = setOf("audio.synthetic.example")
     private fun js(name: String, body: String, qualities: String = "'flac','320k'") = DesktopScript(name, """
         /** @name $name */
+        if (lx.currentScriptInfo.name !== '$name') throw Error('metadata order changed');
         lx.on(lx.EVENT_NAMES.request, function(o) {
             if (o.source !== 'wy' || o.action !== 'musicUrl') throw Error('unexpected');
             if (o.info.musicInfo.songmid !== 'fixture-0123') throw Error('song identity changed');

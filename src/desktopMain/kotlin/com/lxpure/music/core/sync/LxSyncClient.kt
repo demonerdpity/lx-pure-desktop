@@ -23,6 +23,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -43,6 +46,7 @@ import okhttp3.WebSocketListener
 
 internal const val LX_HELLO = "Hello~::^-^::~v4~"
 private const val AUTH_PREFIX = "lx-music auth::"
+private const val DEVICE_LABEL = "轻雪音乐 Desktop"
 private const val ID_PREFIX = "OjppZDo6"
 private const val MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 private const val MAX_HTTP_BYTES = 32 * 1024
@@ -55,7 +59,7 @@ internal val emptyLxSnapshot = buildJsonObject {
 internal fun JsonObject.string(name: String): String? =
     (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
-internal class LxSyncException(message: String) : IOException(message)
+internal class LxSyncException(message: String, cause: Throwable? = null) : IOException(message,cause)
 
 internal data class LxSyncDevice(
     val address: String,
@@ -79,6 +83,9 @@ internal class LxSyncClient(
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
 ) {
+    private val opening=Mutex()
+    private val connections=ConcurrentHashMap<String,LxSyncConnection>()
+
     fun normalizeAddress(raw: String): HttpUrl {
         val link = raw.trim().toHttpUrlOrNull() ?: throw LxSyncException("请输入完整的 HTTPS 地址。")
         val loopback = link.host in setOf("127.0.0.1", "::1", "localhost", "10.0.2.2")
@@ -108,7 +115,7 @@ internal class LxSyncClient(
                 ?: throw LxSyncException("无法确认洛雪同步服务器身份。")
             if (existing != null && existing.serverId == serverId && existing.address == url.toString() && code.isEmpty()) {
                 val reply = request(url.route("ah"), "i" to existing.clientId,
-                    "m" to aesEncrypt(AUTH_PREFIX + "轻雪音乐 Android", existing.secret))
+                    "m" to aesEncrypt(AUTH_PREFIX + DEVICE_LABEL, existing.secret))
                 if (aesDecrypt(reply, existing.secret) != LX_HELLO) {
                     throw LxSyncException("已配对设备无法验证，请重新配对。")
                 }
@@ -120,7 +127,7 @@ internal class LxSyncClient(
             val codeKey = Base64.getEncoder().encodeToString(md5(code).take(16).toByteArray(Charsets.US_ASCII))
             val keys = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
             val publicKey = Base64.getEncoder().encodeToString(keys.public.encoded)
-            val device = listOf(AUTH_PREFIX, publicKey, "轻雪音乐 Android", "lx_music_mobile").joinToString("\n")
+            val device = listOf(AUTH_PREFIX, publicKey, DEVICE_LABEL).joinToString("\n")
             val response = request(url.route("ah"), "m" to aesEncrypt(device, codeKey))
             val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding")
             cipher.init(Cipher.DECRYPT_MODE, keys.private,
@@ -144,8 +151,18 @@ internal class LxSyncClient(
             .addQueryParameter("i", device.clientId)
             .addQueryParameter("t", aesEncrypt("lx-music connect", device.secret))
             .build()
-        val connection = LxSyncConnection(liveUpdates)
-        connection.socket = http.newWebSocket(Request.Builder().url(url).build(), connection)
+        val cacheKey=device.address+"::"+device.clientId
+        val connection = opening.withLock {
+            connections[cacheKey]?.let { previous ->
+                if (!previous.isEnding) throw LxSyncException("本机同步连接仍在使用，请先断开。")
+                previous.waitForTransport()
+            }
+            val next=LxSyncConnection(liveUpdates) { closed -> connections.remove(cacheKey,closed) }
+            connections[cacheKey]=next
+            try { next.socket=http.newWebSocket(Request.Builder().url(url).build(),next) }
+            catch(error:Exception) {connections.remove(cacheKey,next);throw error}
+            next
+        }
         try {
             withTimeout(35_000) { connection.ready.await() }
             return connection
@@ -178,7 +195,10 @@ internal class LxIncomingDelta(
     fun complete() = acknowledge()
 }
 
-internal class LxSyncConnection(private val liveUpdates: Boolean = false) : WebSocketListener(), AutoCloseable {
+internal class LxSyncConnection(
+    private val liveUpdates: Boolean = false,
+    private val afterTransportClose:(LxSyncConnection)->Unit = {}
+) : WebSocketListener(), AutoCloseable {
     @Volatile lateinit var socket: WebSocket
     internal val ready = CompletableDeferred<Unit>()
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
@@ -186,6 +206,18 @@ internal class LxSyncConnection(private val liveUpdates: Boolean = false) : WebS
     val incoming: ReceiveChannel<LxIncomingDelta> get() = events
     private val changed = AtomicBoolean(false)
     private val ended = AtomicBoolean(false)
+    private val transportClosed=CompletableDeferred<Unit>()
+    internal val isEnding get()=ended.get()
+    internal suspend fun waitForTransport() {
+        if(withTimeoutOrNull(2300L) { transportClosed.await();true }!=true && ::socket.isInitialized) {
+            socket.cancel()
+            withTimeoutOrNull(400L) { transportClosed.await() }
+        }
+    }
+    private fun markClosed() {
+        transportClosed.complete(Unit)
+        afterTransportClose(this)
+    }
     private var featureAccepted = false
     private var listFinished = false
     @Volatile var snapshot: JsonObject = emptyLxSnapshot
@@ -195,6 +227,9 @@ internal class LxSyncConnection(private val liveUpdates: Boolean = false) : WebS
 
     override fun onMessage(webSocket: WebSocket, text: String) {
         if (ended.get()) return
+        // v2.1.2 also emits a text heartbeat for previously registered mobile devices.
+        // OkHttp already answers real WebSocket PING control frames; no text reply is expected.
+        if(text=="ping") return
         try {
             val request = requireObject(Json.parseToJsonElement(decodeLxFrame(text)))
             val name = request.string("name")?.takeIf { it.length <= 256 } ?: return
@@ -259,8 +294,9 @@ internal class LxSyncConnection(private val liveUpdates: Boolean = false) : WebS
                 if (featureAccepted && listFinished) ready.complete(Unit)
                 else ready.completeExceptionally(LxSyncException("服务器没有完成歌单协议协商。"))
             }
-        } catch (_: Exception) {
-            end("无法解析洛雪同步数据，请确认服务器版本。")
+        } catch (failure: Exception) {
+            end(if(failure is LxSyncException) failure.message ?: "同步连接已关闭。"
+                else "无法解析洛雪同步数据，请确认服务器版本。",failure)
             webSocket.cancel()
         }
     }
@@ -291,7 +327,8 @@ internal class LxSyncConnection(private val liveUpdates: Boolean = false) : WebS
     }
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-        end(if (response == null) "无法建立同步连接，请检查网络与 HTTPS 证书。" else "WebSocket 连接失败（HTTP ${response.code}）。")
+        end(if (response == null) "无法建立同步连接，请检查网络与 HTTPS 证书。" else "WebSocket 连接失败（HTTP ${response.code}）。",t)
+        markClosed()
     }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -299,11 +336,14 @@ internal class LxSyncConnection(private val liveUpdates: Boolean = false) : WebS
         webSocket.close(1000, null)
     }
 
-    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = end("同步连接已关闭。")
+    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+        end("同步连接已关闭。")
+        markClosed()
+    }
 
-    private fun end(message: String) {
+    private fun end(message: String,cause:Throwable?=null) {
         if (!ended.compareAndSet(false, true)) return
-        val error = LxSyncException(message)
+        val error = LxSyncException(message,cause)
         ready.completeExceptionally(error)
         pending.values.forEach { it.completeExceptionally(error) }
         pending.clear()

@@ -3,6 +3,15 @@ package com.lxpure.desktop
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.lxpure.music.ui.theme.LocalLxColors
 import com.lxpure.music.core.musicsdk.LrcParser
 import com.lxpure.music.core.player.AmbientPalette
 import com.lxpure.music.core.player.PlaybackProgress
@@ -41,6 +50,27 @@ internal fun renderPreview(directory: Path) {
                 encoded.use { Files.write(dest,it.bytes) }
                 check(Files.size(dest)>10_000) { "Compose render is unexpectedly blank." }
                 println("PASS actual Skia Compose render: " + dest + " " + w + "×" + h)
+            }
+        } finally { scene.close() }
+    }
+
+    listOf(Triple(1120,420,1f),Triple(920,760,2f),Triple(1020,440,1.25f)).forEachIndexed { index,(w,h,ratio) ->
+        val scene=ImageComposeScene(w,h,Density(ratio)) {
+            LxPureTheme(if(index==2) ThemeMode.LIGHT else ThemeMode.DARK) {
+                Column(Modifier.fillMaxSize().background(LocalLxColors.current.background).verticalScroll(rememberScrollState()).padding(18.dp),
+                    verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                    Text("音乐库",style=MaterialTheme.typography.headlineLarge,color=LocalLxColors.current.textPrimary)
+                    DesktopLibraryTiles(18,24,7,2) { }
+                }
+            }
+        }
+        try {
+            repeat(2) { scene.render(it*16_666_667L).close() }
+            scene.render(44_000_000L).use { image ->
+                val output=directory.resolve("lx-library-fixture-"+index+".png")
+                requireNotNull(image.encodeToData(EncodedImageFormat.PNG)).use { Files.write(output,it.bytes) }
+                check(Files.size(output)>8_000) { "Shared library render is unexpectedly blank." }
+                println("PASS original collection cards in Skia " + w + "×" + h + " scale=" + ratio)
             }
         } finally { scene.close() }
     }

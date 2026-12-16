@@ -7,6 +7,7 @@ import com.lxpure.music.core.player.QueueNavigationOutcome
 import com.lxpure.music.core.player.QueueNavigator
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.core.userapi.DesktopScript
 import com.lxpure.music.core.userapi.DesktopScriptRuntime
 import com.lxpure.music.core.userapi.DesktopSourceFallback
@@ -31,24 +32,34 @@ internal class DesktopSession(
     private val scripts: () -> List<DesktopScript> = { emptyList() },
     private val stage: (ScriptCandidate) -> Path? = { null },
     private val deleteStaged: (Path) -> Unit = { },
+    private val store: DesktopPlaybackStore? = null,
+    private val offline: (Track)->Path? = { null },
+    private val alternateLookup: (Track)->List<Track> = { emptyList() },
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
     private val engine = NativeSoundEngine(silent)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val guard = Mutex()
     private val navigator = QueueNavigator()
-    private val _state = MutableStateFlow(PlayerState())
+    private val stored = MutableStateFlow(runCatching { store?.load() }.getOrNull() ?: DesktopPlaybackProfile())
+    val settings = stored.asStateFlow()
+    private val initial = stored.value
+    private val initialSong = initial.queue.getOrNull(initial.queueIndex)
+    private var pendingResume = initialSong?.id?.let { it to initial.resumeMs }
+    private val _state = MutableStateFlow(PlayerState(queue=initial.queue,currentIndex=initial.queueIndex,
+        durationMs=initialSong?.durationMs ?: 0))
     val state = _state.asStateFlow()
-    private val _progress = MutableStateFlow(PlaybackProgress())
+    private val _progress = MutableStateFlow(PlaybackProgress(
+        positionMs=initial.resumeMs,durationMs=initialSong?.durationMs ?: 0))
     val progress = _progress.asStateFlow()
     private val _notice = MutableStateFlow<String?>(null)
     val notice = _notice.asStateFlow()
     private var sleepyUntilNanos: Long? = null
     private var stagedPath: Path? = null
     private var playable = false
-    private val _localSongs = MutableStateFlow<List<Track>>(emptyList())
+    private val _localSongs = MutableStateFlow(initial.local)
     val localSongs = _localSongs.asStateFlow()
-    private val _quality = MutableStateFlow(AudioQuality.FLAC)
+    private val _quality = MutableStateFlow(initial.quality)
     val preferredQuality = _quality.asStateFlow()
     private fun releaseAudio() {
         engine.unload()
@@ -57,7 +68,53 @@ internal class DesktopSession(
         playable=false
     }
 
+    private fun snapshot():DesktopPlaybackProfile = stored.value.copy(local=_localSongs.value,
+        queue=_state.value.queue,queueIndex=_state.value.currentIndex,resumeMs=_progress.value.positionMs,quality=_quality.value)
+    private fun rememberCurrent() {
+        _state.value.currentTrack?.let { song -> stored.update { it.copy(recent=(listOf(song)+it.recent)
+            .distinctBy(Track::id).take(140)) } }
+    }
+    private fun persistLocked() {
+        try { store?.save(snapshot()) }
+        catch (_:Exception) { _notice.value="本机播放记录没有保存。" }
+    }
+    fun toggleLocalFavorite(id:String) = scope.launch { guard.withLock {
+        stored.update { it.copy(localLoved=if(id in it.localLoved) it.localLoved-id else it.localLoved+id) }
+        persistLocked()
+    } }
+    fun setTheme(mode:ThemeMode) = scope.launch { guard.withLock {
+        stored.update { it.copy(theme=mode) };persistLocked()
+    } }
+    fun setAnimation(enabled:Boolean) = scope.launch { guard.withLock {
+        stored.update { it.copy(animatedCover=enabled) };persistLocked()
+    } }
+    fun setTranslation(enabled:Boolean) = scope.launch { guard.withLock {
+        stored.update { it.copy(showLyricTranslation=enabled) };persistLocked()
+    } }
+    fun enqueue(song:Track,next:Boolean) = scope.launch { guard.withLock {
+        val old=_state.value
+        val order=old.queue.toMutableList()
+        val destination=if(next && old.currentIndex>=0) (old.currentIndex+1).coerceAtMost(order.size) else order.size
+        if(order.size>=1000) { _notice.value="播放队列已达上限。";return@withLock }
+        order.add(destination,song)
+        if(old.currentIndex<0) {
+            _state.update { it.copy(queue=order,currentIndex=0) }
+            navigator.onQueueReplaced(order.size,0,old.repeatMode)
+            openIndexLocked(0,true)
+        } else {
+            navigator.onQueueReplaced(order.size,old.currentIndex,old.repeatMode)
+            _state.update { it.copy(queue=order,
+                canSkipPrevious=navigator.canSkipPrevious(order.size,old.currentIndex,old.repeatMode),
+                canSkipNext=navigator.canSkipNext(order.size,old.currentIndex,old.repeatMode)) }
+        }
+        persistLocked()
+    } }
+
     init {
+        navigator.onQueueReplaced(initial.queue.size,initial.queueIndex,_state.value.repeatMode)
+        _state.update { it.copy(
+            canSkipPrevious=navigator.canSkipPrevious(it.queue.size,it.currentIndex,it.repeatMode),
+            canSkipNext=navigator.canSkipNext(it.queue.size,it.currentIndex,it.repeatMode)) }
         scope.launch {
             while (isActive) {
                 val playing = _state.value.isPlaying
@@ -108,18 +165,26 @@ internal class DesktopSession(
     fun selectQuality(value:AudioQuality) = scope.launch { guard.withLock {
         _quality.value=value
         val current=_state.value
-        if (current.currentTrack?.isLocal==false) openIndexLocked(current.currentIndex,current.isPlaying)
+        if (current.currentTrack?.isLocal==false) {
+            pendingResume=current.currentTrack?.id?.let { it to _progress.value.positionMs }
+            openIndexLocked(current.currentIndex,current.isPlaying)
+        }
+        persistLocked()
     } }
     private suspend fun openIndexLocked(index: Int, play: Boolean) {
         val s = _state.value
         val song = s.queue.getOrNull(index) ?: return
+        val resume=pendingResume?.takeIf { it.first==song.id }?.second ?: 0L
+        pendingResume=null
         releaseAudio()
         _notice.value=null
         _progress.value=PlaybackProgress()
         _state.update { it.copy(currentIndex=index,isPlaying=false,isBuffering=true,durationMs=0,
             lyrics=LrcParser.parse(null,null),activeProviderName=null,activeQualityBadge=null) }
         if (!song.isLocal) {
-            openSourceTrack(song,index,play)
+            val downloaded=offline(song)
+            if(downloaded!=null && openDownloaded(song,index,play,resume,downloaded)) return
+            openSourceTrack(song,index,play,resume)
             return
         }
         try {
@@ -129,7 +194,10 @@ internal class DesktopSession(
                 path.name.endsWith(".flac",true) -> "FLAC · "+(engine.rate()/1000)+" kHz"
                 else -> path.name.substringAfterLast(".").uppercase()
             }
-            _progress.value = PlaybackProgress(durationMs=duration)
+            val start=resume.coerceIn(0,(duration-1).coerceAtLeast(0))
+            if(start>0) engine.seek(start)
+            engine.volume(stored.value.gain)
+            _progress.value = PlaybackProgress(positionMs=start,durationMs=duration)
             val stem=path.nameWithoutExtension
             fun sidecar(name: String): String? = runCatching {
                 val text=path.resolveSibling(name)
@@ -146,22 +214,54 @@ internal class DesktopSession(
                     canSkipPrevious=navigator.canSkipPrevious(src.size,index,now.repeatMode),
                     canSkipNext=navigator.canSkipNext(src.size,index,now.repeatMode))
             }
+            if(play) rememberCurrent()
+            persistLocked()
         } catch (e: Exception) {
             _state.update { it.copy(isBuffering=false,isPlaying=false) }
             _notice.value=e.message ?: "打开音频失败"
         }
     }
 
+    private fun openDownloaded(song:Track,index:Int,play:Boolean,resume:Long,file:Path):Boolean {
+        try {
+            val duration=engine.open(file)
+            check(duration>0L)
+            val start=resume.coerceIn(0,duration-1)
+            if(start>0) engine.seek(start)
+            engine.volume(stored.value.gain)
+            if(play) engine.play()
+            playable=true
+            _progress.value=PlaybackProgress(positionMs=start,durationMs=duration)
+            _state.update { now ->
+                val rows=now.queue.toMutableList()
+                rows[index]=song.copy(durationMs=duration)
+                now.copy(queue=rows,currentIndex=index,isPlaying=play,isBuffering=false,durationMs=duration,
+                    activeProviderName="离线下载",
+                    canSkipPrevious=navigator.canSkipPrevious(rows.size,index,now.repeatMode),
+                    canSkipNext=navigator.canSkipNext(rows.size,index,now.repeatMode))
+            }
+            if(play) rememberCurrent()
+            persistLocked()
+            return true
+        } catch (_: Exception) {
+            engine.unload()
+            return false
+        }
+    }
+
     private data class StagedAudio(val path:Path,val duration:Long,val candidate:ScriptCandidate)
-    private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean) {
+    private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long) {
         val active = runCatching(scripts).getOrDefault(emptyList())
         try {
             check(active.isNotEmpty()) { "还没有启用自定义音源，请在设置导入。" }
-            val resolved=fallback.firstPlayable(song,_quality.value,active) { candidate ->
+            val linked = (song.alternates + alternateLookup(song)).distinctBy(Track::id)
+            val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active) { candidate ->
                 val file = runCatching { stage(candidate) }.getOrNull() ?: return@firstPlayable null
                 try {
                     val duration=engine.open(file)
                     check(duration>0L)
+                    if(resume>0L) engine.seek(resume.coerceAtMost(duration-1))
+                    engine.volume(stored.value.gain)
                     if(play) engine.play()
                     StagedAudio(file,duration,candidate).also { stagedPath=file }
                 } catch (_:Exception) {
@@ -171,7 +271,7 @@ internal class DesktopSession(
                 }
             } ?: error("所有已授权音源都没能播放这首歌；可检查域名权限、脚本或音质。")
             playable=true
-            _progress.value=PlaybackProgress(durationMs=resolved.duration)
+            _progress.value=PlaybackProgress(positionMs=resume.coerceAtMost(resolved.duration-1),durationMs=resolved.duration)
             _state.update { now ->
                 val rows=now.queue.toMutableList()
                 rows[index]=song.copy(durationMs=resolved.duration)
@@ -181,6 +281,8 @@ internal class DesktopSession(
                     canSkipPrevious=navigator.canSkipPrevious(rows.size,index,now.repeatMode),
                     canSkipNext=navigator.canSkipNext(rows.size,index,now.repeatMode))
             }
+            if(play) rememberCurrent()
+            persistLocked()
         } catch (cancel:CancellationException) {
             releaseAudio()
             throw cancel
@@ -200,12 +302,14 @@ internal class DesktopSession(
                 engine.play()
             }
             _state.update { it.copy(isPlaying=!old.isPlaying) }
+            if(!old.isPlaying) rememberCurrent()
+            persistLocked()
         } catch(e: Exception) { _notice.value = e.message }
     } }
     fun seek(ms: Long) = scope.launch { guard.withLock {
         if (_state.value.durationMs<=0) return@withLock
         val pos=ms.coerceIn(0,_state.value.durationMs)
-        try { engine.seek(pos); _progress.update { it.copy(positionMs=pos) } }
+        try { engine.seek(pos); _progress.update { it.copy(positionMs=pos) };persistLocked() }
         catch(e: Exception) { _notice.value=e.message }
     } }
     fun select(index: Int) = scope.launch { guard.withLock {
@@ -244,7 +348,9 @@ internal class DesktopSession(
         sleepyUntilNanos=minutes?.let { System.nanoTime()+it.coerceIn(1,720)*60_000_000_000L }
         _progress.update { it.copy(sleepTimerRemainingMs=minutes?.times(60_000L)) }
     } }
-    fun volume(value: Float) = scope.launch { guard.withLock { engine.volume(value) } }
+    fun volume(value: Float) = scope.launch { guard.withLock {
+        stored.update { it.copy(gain=value.coerceIn(0f,1f)) };engine.volume(value)
+    } }
     fun remove(index: Int) = scope.launch { guard.withLock {
         val s=_state.value
         if (index !in s.queue.indices) return@withLock
@@ -257,13 +363,16 @@ internal class DesktopSession(
             navigator.onQueueReplaced(rows.size,newIndex,s.repeatMode)
             if(index==s.currentIndex) openIndexLocked(newIndex,s.isPlaying)
         }
+        persistLocked()
     } }
     fun clear() = scope.launch { guard.withLock {
         releaseAudio(); navigator.reset(); _state.value=PlayerState(repeatMode=_state.value.repeatMode)
         _progress.value=PlaybackProgress()
+        persistLocked()
     } }
     override fun close() {
         scope.cancel()
+        persistLocked()
         engine.close()
         stagedPath?.let { runCatching { deleteStaged(it) } }
     }

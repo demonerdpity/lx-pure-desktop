@@ -13,3 +13,5 @@ The shared LX custom-source preload was derived by LX Pure from lyswhut/lx-music
 (Apache-2.0); the original attribution is retained within the script.
 https://github.com/lyswhut/lx-music-mobile
 The desktop sandbox uses the MIT-licensed QuickJS-NG runtime, pinned in native/vendor/QUICKJS-SOURCE.txt.
+
+The original Android GlassCard, track rows, track action sheet, collection cards and same-song matcher are extracted under the same LX Pure upstream Apache-2.0 license and copyright notice above.

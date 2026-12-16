@@ -34,6 +34,13 @@ jobs:
       - name: Test source bounds and approved domain rules
         shell: pwsh
         run: gradle --no-daemon --console=plain desktopTest --tests "*DesktopScriptRuntimeTest*" --tests "*DesktopSourceLibraryTest*"
+      - name: Retest playback resume and completed offline library
+        shell: pwsh
+        run: |
+          gradle --no-daemon --console=plain run "--args=--resume-smoke build/native/24-bit-fixture.flac"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gradle --no-daemon --console=plain run "--args=--offline-smoke build/native/24-bit-fixture.flac"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Test real Win32 hotkey registration and conflicts
         shell: pwsh
         run: gradle --no-daemon --console=plain run "--args=--hotkey-smoke"
