@@ -1,4 +1,4 @@
-/* Thin, local-file-only bridge around miniaudio. The desktop network policy owns any downloads. */
+/* Thin miniaudio bridge; the desktop app owns and authorizes all remote byte access. */
 #define MA_NO_ENCODING
 #define MA_NO_GENERATION
 #define MA_NO_RESOURCE_MANAGER_EXPERIMENTAL
@@ -13,7 +13,10 @@
 #define LX_EXPORT __attribute__((visibility("default")))
 #endif
 
+#include "lxaudio_range.inc"
+
 typedef struct lx_audio {
+    lx_r_vfs vfs;
     ma_engine engine;
     ma_context context;
     ma_resource_manager resources;
@@ -42,6 +45,11 @@ LX_EXPORT lx_audio* lx_audio_new(int silent) {
     resources.decodedSampleRate = 0;
     resources.decodedChannels = 0;
     resources.jobThreadCount = 1;
+    if (lx_range_vfs_init(&p->vfs)!=MA_SUCCESS) {
+        if (p->use_context)ma_context_uninit(&p->context);
+        free(p);return NULL;
+    }
+    resources.pVFS = (ma_vfs*)&p->vfs;
     if (ma_resource_manager_init(&resources,&p->resources) != MA_SUCCESS) {
         if (p->use_context) ma_context_uninit(&p->context);
         free(p);
@@ -75,6 +83,7 @@ LX_EXPORT void lx_audio_unload(lx_audio *p) {
     if (!p) return;
     ma_engine_stop(&p->engine);
     if (p->has_song) { ma_sound_uninit(&p->song); p->has_song = 0; }
+    p->vfs.read=NULL;p->vfs.opaque=NULL;p->vfs.length=0;
 }
 #ifdef _WIN32
 LX_EXPORT int lx_audio_open_w(lx_audio *p, const wchar_t *path) {
@@ -95,6 +104,18 @@ LX_EXPORT int lx_audio_open(lx_audio *p, const char *path) {
     p->has_song = (result == MA_SUCCESS);
     if (p->has_song) ma_sound_set_volume(&p->song,p->volume);
     return result;
+}
+LX_EXPORT int lx_audio_open_range(lx_audio *p,int format,uint64_t length,lx_read_at read,void* opaque) {
+    const char* pseudo=lx_range_path(format);
+    if(!p || !pseudo || !read || !length || length>180000000ULL)return MA_INVALID_ARGS;
+    lx_audio_unload(p);
+    p->vfs.read=read;p->vfs.opaque=opaque;p->vfs.length=length;
+    ma_result r=ma_sound_init_from_file(&p->engine,pseudo,
+        MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,NULL,NULL,&p->song);
+    p->has_song=(r==MA_SUCCESS);
+    if(p->has_song)ma_sound_set_volume(&p->song,p->volume);
+    else { p->vfs.read=NULL;p->vfs.opaque=NULL;p->vfs.length=0; }
+    return r;
 }
 LX_EXPORT int lx_audio_play(lx_audio *p) {
     if (!p || !p->has_song) return -1;

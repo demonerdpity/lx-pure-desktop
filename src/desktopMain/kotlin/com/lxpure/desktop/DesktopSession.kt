@@ -8,6 +8,7 @@ import com.lxpure.music.core.player.QueueNavigator
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.ThemeMode
+import com.lxpure.music.core.userapi.DesktopAudioRanges
 import com.lxpure.music.core.userapi.DesktopScript
 import com.lxpure.music.core.userapi.DesktopScriptRuntime
 import com.lxpure.music.core.userapi.DesktopSourceFallback
@@ -24,6 +25,8 @@ import kotlinx.coroutines.sync.withLock
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.io.path.name
 import kotlin.io.path.nameWithoutExtension
 
@@ -32,6 +35,7 @@ internal class DesktopSession(
     private val scripts: () -> List<DesktopScript> = { emptyList() },
     private val stage: suspend (ScriptCandidate) -> Path? = { null },
     private val deleteStaged: (Path) -> Unit = { },
+    private val range: suspend (ScriptCandidate)->DesktopAudioRanges? = { null },
     private val store: DesktopPlaybackStore? = null,
     private val offline: (Track)->Path? = { null },
     private val alternateLookup: (Track)->List<Track> = { emptyList() },
@@ -51,7 +55,8 @@ internal class DesktopSession(
     }
     private fun advanceWithoutUserRequest() {
         val job=scope.launch(start=CoroutineStart.LAZY) { guard.withLock {
-            if(_state.value.isPlaying && engine.ended()) moveLocked(true,auto=true)
+            if(_state.value.isPlaying && activeRanges?.failed==true) recoverRangeLocked()
+            else if(_state.value.isPlaying && engine.ended()) moveLocked(true,auto=true)
         } }
         if(!transition.compareAndSet(null,job)) {
             job.cancel()
@@ -75,10 +80,13 @@ internal class DesktopSession(
     private val _progress = MutableStateFlow(PlaybackProgress(
         positionMs=initial.resumeMs,durationMs=initialSong?.durationMs ?: 0))
     val progress = _progress.asStateFlow()
+    internal fun playingFromRanges():Boolean=activeRanges?.failed==false && _state.value.isPlaying
     private val _notice = MutableStateFlow<String?>(if(readProfile.isFailure)"未能安全读取本机音乐库，原有资料未改动。" else null)
     val notice = _notice.asStateFlow()
     private var sleepyUntilNanos: Long? = null
     private var stagedPath: Path? = null
+    private val failedStreamIds=mutableSetOf<String>()
+    @Volatile private var activeRanges:DesktopAudioRanges? = null
     private var playable = false
     private var lyricWorker:Job? = null
     private val _localSongs = MutableStateFlow(initial.local)
@@ -87,7 +95,9 @@ internal class DesktopSession(
     val preferredQuality = _quality.asStateFlow()
     private fun releaseAudio() {
         lyricWorker?.cancel();lyricWorker=null
+        activeRanges?.close()
         engine.unload()
+        activeRanges=null
         stagedPath?.let { runCatching { deleteStaged(it) } }
         stagedPath=null
         playable=false
@@ -179,7 +189,7 @@ internal class DesktopSession(
                         _progress.update { it.copy(sleepTimerRemainingMs=null) }
                         _state.update { it.copy(isPlaying=false) }
                         false
-                    } else engine.ended()
+                    } else activeRanges?.failed==true || engine.ended()
                 }
                 if(advance)advanceWithoutUserRequest()
             }
@@ -240,9 +250,19 @@ internal class DesktopSession(
         pendingResume=song.id to _progress.value.positionMs
         openIndexLocked(selected.currentIndex,true,prefer=id,exclude=if(id==null)selected.activeStreamSourceId else null,forceSource=true)
     } }
-    private suspend fun openIndexLocked(index: Int, play: Boolean, prefer:String?=null, exclude:String?=null,forceSource:Boolean=false) {
+    private suspend fun recoverRangeLocked() {
+        val now=_state.value
+        val song=now.currentTrack ?: return
+        val failed=now.activeStreamSourceId ?: return
+        failedStreamIds.add(failed)
+        pendingResume=song.id to _progress.value.positionMs
+        openIndexLocked(now.currentIndex,true,forceSource=true,recovering=true)
+    }
+    private suspend fun openIndexLocked(index: Int, play: Boolean, prefer:String?=null, exclude:String?=null,
+        forceSource:Boolean=false,recovering:Boolean=false) {
         val s = _state.value
         val song = s.queue.getOrNull(index) ?: return
+        if(!recovering)failedStreamIds.clear()
         val resume=pendingResume?.takeIf { it.first==song.id }?.second ?: 0L
         pendingResume=null
         releaseAudio()
@@ -318,13 +338,39 @@ internal class DesktopSession(
         }
     }
 
-    private data class StagedAudio(val path:Path,val duration:Long,val candidate:ScriptCandidate)
+    private data class StagedAudio(val duration:Long,val candidate:ScriptCandidate)
+    private suspend fun openRange(reader:DesktopAudioRanges):Long = suspendCancellableCoroutine { ready->
+        val opening=scope.launch(Dispatchers.IO) {
+            try { ready.resume(engine.openRange(reader)) }
+            catch (failure:Exception) { ready.resumeWithException(failure) }
+        }
+        ready.invokeOnCancellation {reader.close();opening.cancel()}
+    }
     private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long,prefer:String?,exclude:String?) {
-        val active = runCatching(scripts).getOrDefault(emptyList()).filter { it.id!=exclude }
+        val active = runCatching(scripts).getOrDefault(emptyList()).filter { it.id!=exclude && it.id !in failedStreamIds }
         try {
-            check(active.isNotEmpty()) { "还没有启用自定义音源，请在设置导入。" }
+            check(active.isNotEmpty()) {
+                if(failedStreamIds.isNotEmpty())"当前音源已中断，没有其他已授权音源可接续。"
+                else "还没有启用自定义音源，请在设置导入。"
+            }
             val linked = (song.alternates + alternateLookup(song)).distinctBy(Track::id)
             val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active,preferredSourceId=prefer) { candidate ->
+                val reader=try {range(candidate)} catch (cancel:CancellationException) {throw cancel}
+                    catch (_:Exception) {null}
+                if(reader!=null) {
+                    activeRanges=reader
+                    try {
+                        val duration=openRange(reader)
+                        check(duration>0L && !reader.failed)
+                        if(resume>0L)engine.seek(resume.coerceAtMost(duration-1))
+                        engine.volume(stored.value.gain)
+                        if(play)engine.play()
+                        return@firstPlayable StagedAudio(duration,candidate)
+                    } catch (cancel:CancellationException) {throw cancel}
+                    catch (_:Exception) {
+                        reader.close();engine.unload();activeRanges=null
+                    }
+                }
                 val file=try { stage(candidate) } catch(cancel:CancellationException) {throw cancel}
                     catch (_:Exception) {null} ?: return@firstPlayable null
                 try {
@@ -333,7 +379,7 @@ internal class DesktopSession(
                     if(resume>0L) engine.seek(resume.coerceAtMost(duration-1))
                     engine.volume(stored.value.gain)
                     if(play) engine.play()
-                    StagedAudio(file,duration,candidate).also { stagedPath=file }
+                    StagedAudio(duration,candidate).also { stagedPath=file }
                 } catch (_:Exception) {
                     engine.unload()
                     runCatching { deleteStaged(file) }
@@ -455,7 +501,9 @@ internal class DesktopSession(
     override fun close() {
         scope.cancel()
         persistLocked()
+        activeRanges?.close()
         engine.close()
+        activeRanges=null
         stagedPath?.let { runCatching { deleteStaged(it) } }
     }
 }

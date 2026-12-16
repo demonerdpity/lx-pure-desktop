@@ -5,6 +5,8 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.Platform
 import com.sun.jna.WString
+import com.lxpure.music.core.userapi.DesktopAudioRanges
+import com.lxpure.music.core.userapi.NativeReadAt
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.absolutePathString
@@ -15,6 +17,7 @@ internal interface NativeAudioApi: Library {
     fun lx_audio_free(audio: Pointer)
     fun lx_audio_open(audio: Pointer, path: String): Int
     fun lx_audio_open_w(audio: Pointer, path: WString): Int
+    fun lx_audio_open_range(audio:Pointer,format:Int,length:Long,read:NativeReadAt,user:Pointer?):Int
     fun lx_audio_unload(audio: Pointer)
     fun lx_audio_play(audio: Pointer): Int
     fun lx_audio_pause(audio: Pointer): Int
@@ -39,17 +42,29 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
             mapOf(Library.OPTION_STRING_ENCODING to "UTF-8")).also { require(it.lx_audio_abi()==1) }
     }
     private var pointer: Pointer?=null
+    private var retainedReader:NativeReadAt?=null
     private fun current() = pointer ?: (api.lx_audio_new(if(silent)1 else 0)
         ?: error("找不到可用的本机输出设备")).also { pointer=it }
     @Synchronized fun open(path: Path): Long {
         require(Files.isRegularFile(path)) { "音频文件不存在" }
+        unload()
         val item=current()
         val code = if(Platform.isWindows()) api.lx_audio_open_w(item,WString(path.absolutePathString()))
             else api.lx_audio_open(item,path.absolutePathString())
         check(code==0) { "无法打开音频（当前验证 WAV / MP3 / FLAC）" }
         return api.lx_audio_length(item)
     }
-    @Synchronized fun unload() { pointer?.let(api::lx_audio_unload) }
+    @Synchronized fun openRange(transport:DesktopAudioRanges):Long {
+        unload()
+        val item=current()
+        retainedReader=transport.callback
+        check(api.lx_audio_open_range(item,transport.format,transport.length,transport.callback,null)==0) { "无法打开分段音频。" }
+        return api.lx_audio_length(item)
+    }
+    @Synchronized fun unload() {
+        pointer?.let(api::lx_audio_unload)
+        retainedReader=null
+    }
     @Synchronized fun play() = check(api.lx_audio_play(current())==0) { "无法播放音频" }
     @Synchronized fun pause() { pointer?.let(api::lx_audio_pause) }
     @Synchronized fun seek(ms: Long) = check(api.lx_audio_seek(current(),ms.coerceAtLeast(0))==0) { "无法跳转音频" }
@@ -61,5 +76,6 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
         val p=pointer
         pointer=null
         if(p!=null) api.lx_audio_free(p)
+        retainedReader=null
     }
 }

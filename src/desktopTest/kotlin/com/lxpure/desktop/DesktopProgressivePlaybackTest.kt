@@ -1,0 +1,109 @@
+package com.lxpure.desktop
+
+import com.lxpure.music.core.userapi.DesktopAudioRanges
+import com.lxpure.music.core.userapi.DesktopScript
+import com.lxpure.music.core.userapi.DesktopScriptRuntime
+import com.lxpure.music.core.userapi.DesktopSourceFallback
+import com.lxpure.music.domain.model.MusicSource
+import com.lxpure.music.domain.model.Track
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import kotlin.test.*
+
+class DesktopProgressivePlaybackTest {
+    @Test fun playsBeforeCompleteSeeksWithRangesAndRecoversTheSameTrack() = runBlocking {
+        val root=Files.createTempDirectory("lx-range-playback")
+        val fixture=waveFixture(10)
+        val sent=AtomicInteger()
+        val max=AtomicLong()
+        val refuse=AtomicBoolean()
+        val range=Regex("""bytes=(\d+)-(\d+)""")
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        server.createContext("/synthetic") { call ->
+            try {
+                val groups=range.matchEntire(call.requestHeaders.getFirst("Range").orEmpty())?.groupValues
+                if(groups==null || refuse.get()) {call.sendResponseHeaders(416,-1)}
+                else {
+                    val start=groups[1].toInt();val end=minOf(groups[2].toInt(),fixture.lastIndex)
+                    if(start !in fixture.indices || end<start || end-start+1>65_536)call.sendResponseHeaders(416,-1)
+                    else {
+                        call.responseHeaders.add("Content-Type","audio/wav")
+                        call.responseHeaders.add("ETag","\"synthetic-v1\"")
+                        call.responseHeaders.add("Content-Range","bytes $start-$end/${fixture.size}")
+                        call.sendResponseHeaders(206,(end-start+1).toLong())
+                        max.accumulateAndGet(start.toLong(),::maxOf)
+                        sent.addAndGet(end-start+1)
+                        call.responseBody.use {it.write(fixture,start,end-start+1)}
+                    }
+                }
+            } finally {call.close()}
+        }
+        server.start()
+        val url="http://127.0.0.1:${server.address.port}/synthetic".toHttpUrl()
+        val http=OkHttpClient()
+        val first=source("合成流式一","one")
+        val fallback=source("合成暂存二","two")
+        val staged=AtomicInteger()
+        val track=Track("wy-synthetic-range","合成曲","示例歌手",source=MusicSource.WY,songmid="synthetic-range")
+        try {
+            DesktopSession(silent=true,scripts={listOf(first,fallback)},
+                fallback=DesktopSourceFallback(DesktopScriptRuntime()),range={request->
+                    if(request.source.id==first.id)DesktopAudioRanges.probe(http,url) else null
+                },
+                stage={request->
+                    staged.incrementAndGet()
+                    assertEquals(fallback.id,request.source.id)
+                    Files.write(root.resolve("fallback.wav"),fixture)
+                },deleteStaged={Files.deleteIfExists(it)}).use { session->
+                session.playRows(listOf(track),0).join()
+                assertTrue(session.state.value.isPlaying,session.notice.value)
+                assertEquals(first.name,session.state.value.activeProviderName)
+                withTimeout(5000) {while(session.progress.value.positionMs<420)delay(35)}
+                assertEquals(0,staged.get())
+                val early=sent.get()
+                assertTrue(early in 1 until fixture.size,"Before first playback: $early/${fixture.size}")
+                session.seek(5850).join()
+                withTimeout(5000) {while(session.progress.value.positionMs<6010)delay(35)}
+                assertTrue(max.get()>fixture.size/2)
+                // Break the later read without changing track. Recovery must retain the queue/identity.
+                refuse.set(true)
+                session.seek(9250).join()
+                withTimeout(7_000) {while(session.state.value.activeProviderName!=fallback.name)delay(40)}
+                assertEquals(track.id,session.state.value.currentTrack?.id)
+                assertEquals(1,staged.get())
+                assertTrue(session.state.value.isPlaying)
+                println("PASS real desktop range startup before full synthetic file ($early/${fixture.size} B), seek, and same-song failover")
+            }
+        } finally {
+            server.stop(0)
+            http.connectionPool.evictAll()
+            root.toFile().deleteRecursively()
+        }
+        Unit
+    }
+
+    private fun source(name:String,tag:String) = DesktopScript(name,"""
+        /** @name $name */
+        lx.on(lx.EVENT_NAMES.request, function() { return 'https://audio.synthetic.example/$tag.wav'; });
+        lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:"music",actions:["musicUrl"],qualitys:["flac"]}}});
+    """.trimIndent(),setOf("audio.synthetic.example"))
+    private fun waveFixture(seconds:Int):ByteArray {
+        val hz=48000;val pcmBytes=seconds*hz*4
+        return ByteBuffer.allocate(44+pcmBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray());putInt(36+pcmBytes);put("WAVEfmt ".toByteArray());putInt(16)
+            putShort(1);putShort(2);putInt(hz);putInt(hz*4);putShort(4);putShort(16)
+            put("data".toByteArray());putInt(pcmBytes)
+        }.array()
+    }
+}

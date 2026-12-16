@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   windows-x64:
-    if: github.ref == 'refs/heads/ci/kotlin-desktop-parity' && !startsWith(github.event.head_commit.message, '[setup-only]')
+    if: github.ref == 'refs/heads/ci/kotlin-desktop-parity'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -87,48 +87,3 @@ jobs:
           path: |
             build/windows-frames/*.png
             build/windows-memory.json
-
-  verify-sealed-setup:
-    if: github.ref == 'refs/heads/ci/kotlin-desktop-parity' && startsWith(github.event.head_commit.message, '[setup-only]')
-    runs-on: windows-2025
-    timeout-minutes: 12
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - name: Retrieve the exact previously built unsigned 0.3.3 artifact
-        shell: pwsh
-        env:
-          FIXTURE_ARTIFACT_TOKEN: ${{ github.token }}
-        run: |
-          if ($env:GITHUB_REPOSITORY -ne 'demonerdpity/lx-pure-desktop') { throw 'Wrong workflow repository' }
-          $out = 'build/sealed-setup-test'
-          New-Item -ItemType Directory -Force $out,build/native,build/compose/binaries/main/exe | Out-Null
-          $zip = Join-Path $out 'sealed.zip'
-          $header = @{Authorization=('Bearer ' + $env:FIXTURE_ARTIFACT_TOKEN);Accept='application/vnd.github+json'}
-          Invoke-WebRequest -Uri 'https://api.github.com/repos/demonerdpity/lx-pure-desktop/actions/artifacts/16990930105/zip' -Headers $header -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne '47a929e16ab61ba09e5d9c8d5f4f2860007cfc91b83c369c4f07fa66b2ac1fea') {
-            throw 'Downloaded archive hash differs from the previous sealed build'
-          }
-          Expand-Archive $zip -DestinationPath (Join-Path $out 'unpacked')
-          $setup = @(Get-ChildItem (Join-Path $out 'unpacked') -Recurse -File -Filter 'LXPureDeskCompose-0.3.3.exe')
-          if ($setup.Count -ne 1 -or $setup[0].Length -ne 101059584 -or
-            (Get-FileHash $setup[0].FullName -Algorithm SHA256).Hash.ToLower() -ne 'abb886923d4af1342d7871deae9886991b68e9b6fd0539efd3c0e5b7ebf21b45') {
-            throw 'Setup differs from the exact signed-off compiled file'
-          }
-          Copy-Item $setup[0].FullName build/compose/binaries/main/exe/
-          [IO.File]::WriteAllBytes((Join-Path $PWD 'build/native/24-bit-fixture.flac'),
-              [Convert]::FromBase64String((Get-Content native/tests/24-bit-fixture.flac.b64 -Raw)))
-      - name: Verify per-user Windows setup, installed playback in tray, and remove only the test installation
-        shell: pwsh
-        run: ./tools/verify-windows-setup.ps1
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: always()
-        with:
-          name: sealed-setup-verification
-          if-no-files-found: warn
-          retention-days: 5
-          path: build/windows-memory.json

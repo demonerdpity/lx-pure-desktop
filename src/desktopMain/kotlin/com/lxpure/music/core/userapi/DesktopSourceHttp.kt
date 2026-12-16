@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit
 internal object DesktopSourceHttp : ScriptRequest {
     private val scriptHttp = client(1_800)
     private val mediaHttp = client(25_000)
+    private val seekableHttp = client(3_200)
     private val documentHttp = client(7_500)
     private const val MAX_BODY = 135_000L
     private const val MAX_AUDIO_BYTES = 180_000_000L
@@ -139,6 +140,11 @@ internal object DesktopSourceHttp : ScriptRequest {
             if(allowedMime!=null) require(body.contentType()?.let {it.type+"/"+it.subtype} in allowedMime)
             body.byteStream().use { source->source.readNBytes(max+1).also{require(it.size in 1..max)} }
         }
+    }
+
+    suspend fun range(candidate:ScriptCandidate):DesktopAudioRanges? {
+        val uri=permittedSourceUri(candidate.uri.toString(),candidate.source.hosts) ?: return null
+        return DesktopAudioRanges.probe(seekableHttp,uri.toString().toHttpUrl())
     }
 
     /** Private bounded staging. Selecting another song cancels the HTTP call and any partial file. */

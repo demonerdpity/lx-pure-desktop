@@ -74,7 +74,7 @@ internal class DesktopOnlineLyrics(private val fetch: (HttpUrl)->Reply? = ::getO
         }
         private fun getOfficial(uri:HttpUrl):Reply?=runCatching {
             val req=Request.Builder().url(uri).get()
-                .header("User-Agent","LX Pure Desk 0.3.3 (https://github.com/demonerdpity/lx-pure-desktop)")
+                .header("User-Agent","LX Pure Desk 0.3.4 (https://github.com/demonerdpity/lx-pure-desktop)")
                 .header("Accept","application/json").build()
             client.newCall(req).execute().use { r->
                 if(!r.isSuccessful)return@use Reply(r.code,null,r.header("Retry-After")?.trim()?.toLongOrNull())

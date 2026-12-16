@@ -32,6 +32,10 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
 import com.lxpure.music.core.userapi.DesktopSourceHttp
+import com.lxpure.music.core.userapi.DesktopAudioRanges
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import com.lxpure.music.core.userapi.DesktopScript
 import com.lxpure.music.core.userapi.DesktopScriptRuntime
 import com.lxpure.music.core.userapi.DesktopSourceFallback
@@ -317,6 +321,9 @@ fun main(args: Array<String>) {
     if(args.isNotEmpty() && bench==null) error("Unsupported arguments.")
     val host = if(bench==null) runCatching { DesktopSyncHost() }.getOrNull() else null
     val benchmarkPath=bench?.let { Files.createTempDirectory("lx-bench-synthetic") }
+    val benchmarkRange=if(bench!=null && System.getenv("LX_TRAY_RANGE_FIXTURE")=="1")
+        OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+            .callTimeout(2800,TimeUnit.MILLISECONDS).build() else null
     val benchmarkSource=bench?.let {
         DesktopScript("合成测试源", """
             /** @name 合成测试源 */
@@ -335,6 +342,12 @@ fun main(args: Array<String>) {
                 .filter { it.source != track.source && !it.isLocal && LxTrackMatch.isTrackMatch(track,it) }
                 .distinctBy(Track::source).sortedByDescending { LxTrackMatch.platformPriority(it.source) }.take(7).toList()
         },scripts={if(benchmarkSource!=null) listOf(benchmarkSource) else sources?.active().orEmpty()},
+        range={candidate ->
+            if(bench==null) DesktopSourceHttp.range(candidate)
+            else if(benchmarkRange!=null && candidate.uri.host=="audio.synthetic.example")
+                DesktopAudioRanges.probe(benchmarkRange,"http://127.0.0.1:19529/silent.flac".toHttpUrl())
+            else null
+        },
         stage={ candidate ->
             if(bench!=null && benchmarkPath!=null && candidate.uri.host=="audio.synthetic.example")
                 Files.copy(bench.first,benchmarkPath.resolve("合成 托盘.flac"),StandardCopyOption.REPLACE_EXISTING)
@@ -363,6 +376,7 @@ fun main(args: Array<String>) {
                         source=MusicSource.WY,songmid="bench-fixture")),0).join()
                     check(session.state.value.activeProviderName==benchmarkSource?.name)
                     check(session.state.value.isPlaying) { session.notice.value ?: "Fixture did not play." }
+                    if(benchmarkRange!=null) check(session.playingFromRanges()) { "Installed app fell back instead of streaming the fixture." }
                     withTimeout(5000) { while(session.progress.value.positionMs<400) delay(50) }
                     Files.writeString(marker,"playing-visible")
                     delay(4500)
@@ -394,6 +408,7 @@ fun main(args: Array<String>) {
         }
     } finally {
         shortcuts?.close();session.close();downloads?.close();host?.close()
+        benchmarkRange?.connectionPool?.evictAll()
         benchmarkPath?.let { runCatching { it.toFile().deleteRecursively() } }
     }
 }

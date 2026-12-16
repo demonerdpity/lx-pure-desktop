@@ -9,10 +9,24 @@ $fixture = (Resolve-Path build/native/24-bit-fixture.flac).Path
 $out = Join-Path $root 'build/windows-bench-marker.txt'
 if (Test-Path $out) { Remove-Item $out }
 $env:LX_CI_SYNTHETIC='1'
-$start = [Diagnostics.Stopwatch]::StartNew()
-$proc = Start-Process -FilePath $app.FullName -ArgumentList @('--ci-tray-fixture', ('"{0}"' -f $fixture), ('"{0}"' -f $out)) -PassThru
+$env:LX_TRAY_RANGE_FIXTURE='1'
+$serverFile=Join-Path $root 'tools/fixtures/lx-tray-range.cjs'
+$benchServer=Start-Process -FilePath (Get-Command node).Source -ArgumentList @(('"{0}"' -f $serverFile),('"{0}"' -f $fixture)) -PassThru
 $samples = [Collections.Generic.List[object]]::new()
+$proc = $null
 try {
+    $serverReady=$false
+    for($tries=0;$tries -lt 32;$tries++) {
+        if($benchServer.HasExited) {throw 'The loopback synthetic media fixture failed to start'}
+        try {
+            if((Invoke-RestMethod 'http://127.0.0.1:19529/ready' -TimeoutSec 1) -eq 'LX_SYNTHETIC_RANGE') {
+                $serverReady=$true;break
+            }
+        } catch {Start-Sleep -Milliseconds 175}
+    }
+    if(-not $serverReady) {throw 'No synthetic Range fixture available'}
+    $start = [Diagnostics.Stopwatch]::StartNew()
+    $proc = Start-Process -FilePath $app.FullName -ArgumentList @('--ci-tray-fixture', ('"{0}"' -f $fixture), ('"{0}"' -f $out)) -PassThru
     while((-not $proc.HasExited) -and $start.Elapsed.TotalSeconds -lt 42) {
         $rootId = [uint32]$proc.Id
         $pids = [Collections.Generic.HashSet[uint32]]::new()
@@ -37,7 +51,9 @@ try {
         $proc.Refresh()
     }
 } finally {
-    if(-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+    if($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+    if(-not $benchServer.HasExited) { Stop-Process -Id $benchServer.Id -Force }
+    Remove-Item Env:LX_TRAY_RANGE_FIXTURE -ErrorAction SilentlyContinue
 }
 $result = if(Test-Path $out) { Get-Content $out -Raw } else { 'no-marker' }
 $steady=@($samples | Where-Object { $_.phase -in @('playing-tray','playing-hidden-no-tray') } |
@@ -48,7 +64,7 @@ $p95Cpu=if($cpu.Count -ge 5) { $cpu[[Math]::Ceiling($cpu.Count*0.95)-1].cpuPerce
 $peak = if($samples.Count) { [long]($samples | Measure-Object -Property privateWorkingSetBytes -Maximum).Maximum } else { $null }
 $gate = if ($p95 -and $peak -and $result -like 'pass*') { ($p95 -le 200000000 -and $peak -le 350000000) } else { $null }
 [pscustomobject]@{
-    environment='GitHub-hosted Windows Server x64; synthetic QuickJS source and staged 24-bit FLAC; silent sink; no real game or physical audio';
+    environment='GitHub-hosted Windows Server x64; synthetic QuickJS source and loopback Range 24-bit FLAC; silent sink; no real game or physical audio';
     result=$result; steadyHostCpuP95Percent=$p95Cpu; steadyPrivateWorkingSetP95Bytes=$p95; sampledPeakPrivateWorkingSetBytes=$peak; targetsPassed=$gate; samples=$samples
 } | ConvertTo-Json -Depth 5 | Set-Content build/windows-memory.json -Encoding utf8
 Get-Content build/windows-memory.json
