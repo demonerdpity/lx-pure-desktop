@@ -117,6 +117,19 @@ internal class DesktopSession(
         stored.update { it.copy(localLoved=if(id in it.localLoved) it.localLoved-id else it.localLoved+id) }
         persistLocked()
     } }
+    fun rememberSearch(raw:String) = scope.launch {
+        val text=safeSearchTerm(raw) ?: return@launch
+        guard.withLock {
+            stored.update { it.copy(searchHistory=(listOf(text)+it.searchHistory).distinctBy(String::lowercase).take(30)) }
+            persistLocked()
+        }
+    }
+    fun clearSearchHistory() = scope.launch { guard.withLock {
+        stored.update { it.copy(searchHistory=emptyList()) };persistLocked()
+    } }
+    fun clearRecentPlayback() = scope.launch { guard.withLock {
+        stored.update { it.copy(recent=emptyList()) };persistLocked()
+    } }
     fun setTheme(mode:ThemeMode) = scope.launch { guard.withLock {
         stored.update { it.copy(theme=mode) };persistLocked()
     } }

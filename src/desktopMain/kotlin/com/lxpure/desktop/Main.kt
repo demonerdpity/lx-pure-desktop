@@ -60,6 +60,8 @@ import com.lxpure.music.core.musicsdk.LxTrackMatch
 import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.core.sync.DesktopSyncHost
 import com.lxpure.music.core.sync.LxBackupPreview
+import com.lxpure.music.core.sync.LxBackupList
+import com.lxpure.music.core.sync.toLxTrack
 import com.lxpure.music.core.sync.readLxPlaylistBackup
 import com.lxpure.music.core.sync.LxListPreview
 import com.lxpure.music.core.sync.LxAutoSync
@@ -510,6 +512,11 @@ fun main(args: Array<String>) {
     var settings by remember { mutableStateOf(proofPane=="settings") }
     var sourcesVisible by remember { mutableStateOf(proofPane=="sources") }
     var searchVisible by remember { mutableStateOf(proofPane=="search") }
+    var qqPane by remember { mutableStateOf<QqCatalogPaneMode?>(null) }
+    val qqAccount=if(qqPane!=null) remember(syncHost) { runCatching { syncHost?.qqCatalogue }.getOrNull() } else null
+    if(qqPane!=null && qqAccount==null) LaunchedEffect(qqPane) {
+        qqPane=null;alert="无法打开本机的 QQ 音乐个人设置。"
+    }
     var searchSeed by remember { mutableStateOf(if(proofPane=="search") "合成" else "") }
     var scanning by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf("") }
@@ -521,6 +528,7 @@ fun main(args: Array<String>) {
     var naming by remember { mutableStateOf<String?>(null) }
     var titleInput by remember { mutableStateOf("") }
     var deleteAsk by remember { mutableStateOf<String?>(null) }
+    var clearRecentAsk by remember { mutableStateOf(false) }
     var backupPreview by remember { mutableStateOf<LxBackupPreview?>(null) }
     var backupBusy by remember { mutableStateOf(false) }
     var showKeys by remember { mutableStateOf(false) }
@@ -598,7 +606,28 @@ fun main(args: Array<String>) {
         val lx=LocalLxColors.current
         CompositionLocalProvider(LocalContentColor provides lx.textPrimary,LocalDesktopArtwork provides artwork) {
         Box(Modifier.fillMaxSize().background(lx.background)) {
-            if (sourcesVisible && sources!=null) {
+            val qqStart=qqPane
+            if(qqStart!=null && qqAccount!=null) {
+                DesktopQqCatalogPane(qqAccount,qqStart,searchSeed,state.currentTrack,state.isPlaying,
+                    onBack={qqPane=null},
+                    onPlay={rows,index -> session.playRows(rows,index);qqPane=null;searchVisible=false;player=true},
+                    onImport={ id,selected ->
+                        if(syncHost!=null) {
+                            val songs=selected.songs.mapNotNull { toLxTrack(it.track) }
+                            if(songs.isEmpty()) alert="此歌单没有可导入的曲目。"
+                            else pending.launch {
+                                val result=withContext(Dispatchers.IO) {
+                                    runCatching {syncHost.ledger.importBackup(LxBackupPreview(
+                                        listOf(LxBackupList("qq_"+id,selected.title,songs)),selected.songs.size-songs.size))}
+                                }
+                                result.onSuccess {
+                                    if(it.created.isEmpty()) alert="这份歌单已经导入。"
+                                    else { qqPane=null;searchVisible=false;settings=false;collection=null;requestedList=it.created.first();filter="" }
+                                }.onFailure {alert="没有导入这份歌单，现有歌单未修改。"}
+                            }
+                        }
+                    })
+            } else if (sourcesVisible && sources!=null) {
                 Box(Modifier.fillMaxSize().padding(24.dp)) { DesktopSourceScreen(sources) { sourcesVisible=false } }
             } else if (player && state.currentTrack!=null) {
                 SharedMobilePlayer(state,session.progress,
@@ -634,7 +663,10 @@ fun main(args: Array<String>) {
                     Box(Modifier.weight(1f)) {
                         DesktopSearchPane(searchSeed,allTracks,state.currentTrack,state.isPlaying, {searchVisible=false},
                             onPlay={ rows,index -> session.playRows(rows,index);player=true },
-                            onMore={trackMenu=null to it})
+                            onMore={trackMenu=null to it},
+                            onCatalogue=if(syncHost!=null) {{ term -> searchSeed=term;qqPane=QqCatalogPaneMode.Search }} else null,
+                            history=profile.searchHistory,onSaveSearch={session.rememberSearch(it)},
+                            onClearSearch={session.clearSearchHistory()})
                     }
                     if(state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
                         onExpand={player=true},onTogglePlayPause={session.toggle()},onNext={session.move(true)},
@@ -651,6 +683,8 @@ fun main(args: Array<String>) {
                             }) { Text("返回音乐库") }
                             if(!settings) {
                                 IconButton({searchSeed="";searchVisible=true}) { Icon(Icons.Rounded.Search,"搜索全部曲目") }
+                                if(syncHost!=null && activeList==null && collection==null)
+                                    TextButton({searchSeed="";qqPane=QqCatalogPaneMode.Discover}){Text("发现")}
                                 IconButton({settings=true}) { Icon(Icons.Rounded.Settings,"设置") }
                             }
                             if (!settings && collection=="本地音乐") Button(::pick) { Text("打开本地音频") }
@@ -704,6 +738,7 @@ fun main(args: Array<String>) {
                         }
                         val tracks = remember(activeList) { activeList.importableTracks() }
                         val matched = tracks.filter(::isMatch)
+                        if(tracks.isNotEmpty()) TextButton({ session.playRows(tracks,0);player=true }){Text("播放全部")}
                         LazyColumn(Modifier.weight(1f)) {
                             if(matched.isEmpty()) item { Text(if(tracks.isEmpty()) "这个歌单还没有可显示的曲目。" else "没找到匹配的曲目。",
                                 Modifier.padding(14.dp),color=lx.textSecondary) }
@@ -726,6 +761,10 @@ fun main(args: Array<String>) {
                             else -> emptyList()
                         }
                         val matched=rows.filter(::isMatch)
+                        if(rows.isNotEmpty()) Row {
+                            TextButton({session.playRows(rows,0);player=true}){Text("播放全部")}
+                            if(collection=="最近播放") TextButton({clearRecentAsk=true}){Text("清空播放历史")}
+                        }
                         OutlinedTextField(filter,{filter=it},modifier=Modifier.fillMaxWidth(),singleLine=true,
                             leadingIcon={Icon(Icons.Rounded.Search,null)},label={Text("筛选曲目")})
                         LazyColumn(Modifier.weight(1f)) {
@@ -792,6 +831,7 @@ fun main(args: Array<String>) {
                                     verticalAlignment=Alignment.CenterVertically) {
                                     Text("我的歌单",style=MaterialTheme.typography.titleLarge)
                                     if(syncHost!=null || proofPane=="library") Row(horizontalArrangement=Arrangement.spacedBy(7.dp)) {
+                                        if(syncHost!=null) TextButton({searchSeed="";qqPane=QqCatalogPaneMode.Share}){Text("导入链接")}
                                         SmallActionPill(Icons.Rounded.FolderOpen,if(backupBusy) "导入中" else "导入") {pickBackup()}
                                         SmallActionPill(Icons.Rounded.Add,"新建") {naming="new";titleInput=""}
                                     }
@@ -873,6 +913,12 @@ fun main(args: Array<String>) {
                     }
                 }){Text("保存")}},dismissButton={TextButton({naming=null}){Text("取消")}})
             }
+            if(clearRecentAsk) AlertDialog(
+                onDismissRequest={clearRecentAsk=false},title={Text("清空播放历史？")},
+                text={Text("只清除本机播放记录，不会删除歌单、下载或音频，也不会中断当前播放。")},
+                confirmButton={TextButton({clearRecentAsk=false;session.clearRecentPlayback()}){Text("清空")}},
+                dismissButton={TextButton({clearRecentAsk=false}){Text("取消")}}
+            )
             deleteAsk?.let { id -> AlertDialog(
                 onDismissRequest={deleteAsk=null},title={Text("删除歌单？")},
                 text={Text("删除会同步给其他设备。不会删除你电脑上的音频文件。")},

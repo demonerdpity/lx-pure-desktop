@@ -6,8 +6,64 @@ import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.domain.model.Track
 import kotlin.test.*
 import java.nio.file.Files
+import java.nio.file.Path
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 
 class DesktopPlaybackStoreTest {
+    @Test fun submittedSearchHistoryIsBoundedDeduplicatedAndEncrypted() {
+        val root=Files.createTempDirectory("lx-history-acceptance")
+        try {
+            val store=DesktopPlaybackStore(root)
+            DesktopSession(silent=true,store=store).use { session ->
+                runBlocking {
+                    repeat(35) { session.rememberSearch("synthetic-phrase-"+it).join() }
+                    session.rememberSearch("合成 查询").join()
+                    session.rememberSearch("  SYNTHETIC-PHRASE-34  ").join()
+                    session.rememberSearch("有\u0000无").join()
+                    assertEquals(30,session.settings.value.searchHistory.size)
+                    assertEquals("SYNTHETIC-PHRASE-34",session.settings.value.searchHistory.first())
+                    assertEquals(1,session.settings.value.searchHistory.count { it.equals("synthetic-phrase-34",ignoreCase=true) })
+                    assertEquals(session.settings.value.searchHistory,store.load().searchHistory)
+                    val ciphertext=Files.readAllBytes(root.resolve("playback.v1.protected")).decodeToString()
+                    assertFalse(ciphertext.contains("SYNTHETIC-PHRASE-34"))
+                    session.clearSearchHistory().join()
+                    assertTrue(store.load().searchHistory.isEmpty())
+                }
+            }
+        } finally {root.toFile().deleteRecursively()}
+    }
+
+    @Test fun clearingRecentDuringRealLocalPlaybackDoesNotAffectMusicOrTheQueue() {
+        val root=Files.createTempDirectory("lx-history-local")
+        try {
+            val store=DesktopPlaybackStore(root)
+            DesktopSession(silent=true,store=store).use { session ->
+                runBlocking {
+                    val audio=Path.of("build/native/24-bit-fixture.flac")
+                    require(Files.isRegularFile(audio)) { "Expected the generated FLAC fixture." }
+                    session.open(listOf(audio))
+                    assertTrue(session.state.value.isPlaying)
+                    val row=assertNotNull(session.state.value.currentTrack)
+                    session.toggleLocalFavorite(row.id).join()
+                    assertTrue(session.settings.value.recent.any { it.id==row.id })
+                    session.rememberSearch("独立搜索记录").join()
+                    session.clearRecentPlayback().join()
+                    assertTrue(session.settings.value.recent.isEmpty())
+                    assertTrue(session.state.value.isPlaying)
+                    withTimeout(4000) {while(session.progress.value.positionMs<500) delay(40)}
+                    val data=store.load()
+                    assertTrue(data.recent.isEmpty())
+                    assertEquals(listOf("独立搜索记录"),data.searchHistory)
+                    assertEquals(listOf(row.id),data.queue.map { it.id })
+                    assertTrue(row.id in data.localLoved)
+                    assertTrue(Files.isRegularFile(audio))
+                }
+            }
+        } finally {root.toFile().deleteRecursively()}
+    }
+
     @Test fun neverReplacesAnExistingUnreadableProfileWithAnEmptyOne() {
         val root=Files.createTempDirectory("lx-profile-guard")
         try {

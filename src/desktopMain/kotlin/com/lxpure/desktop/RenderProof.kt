@@ -19,6 +19,7 @@ import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.MusicSource
+import com.lxpure.music.core.catalog.QqPersonalCatalogueSettings
 import com.lxpure.music.core.sync.DesktopLxLedger
 import com.lxpure.music.core.sync.LxBackupList
 import com.lxpure.music.core.sync.LxBackupPreview
@@ -120,6 +121,29 @@ internal fun renderPreview(directory: Path) {
                 println("PASS actual backup summary at 200% with long Chinese playlist labels")
             }
         } finally { backupScene.close() }
+        val account=QqPersonalCatalogueSettings(temp.resolve("synthetic-catalogue"))
+        listOf(false,true).forEach { saved ->
+            if(saved) account.save("qmk-synthetic-proof-001")
+            val size=if(saved) 980 to 850 else 960 to 640
+            val scale=if(saved) 2f else 1f
+            val frame=ImageComposeScene(size.first,size.second,Density(scale)) {
+                LxPureTheme(ThemeMode.DARK) {
+                    Surface(Modifier.fillMaxSize(),color=LocalLxColors.current.background) {
+                        DesktopQqCatalogPane(account,if(saved) QqCatalogPaneMode.Search else QqCatalogPaneMode.Discover,
+                            if(saved) "合成示例" else "",null,false,{},{_,_->},{_,_->})
+                    }
+                }
+            }
+            try {
+                repeat(3) { frame.render(it*19_000_000L).close() }
+                frame.render(66_000_000L).use { image ->
+                    val file=directory.resolve(if(saved) "lx-qq-search-200-pct.png" else "lx-qq-consent.png")
+                    requireNotNull(image.encodeToData(EncodedImageFormat.PNG)).use {Files.write(file,it.bytes)}
+                    check(Files.size(file)>8_000) { "QQ catalogue preview is unexpectedly blank." }
+                    println("PASS opt-in QQ catalogue actual Skia screen scale="+scale+" synthetic; no network query")
+                }
+            } finally {frame.close()}
+        }
         val store=DesktopPlaybackStore(temp.resolve("playback"))
         store.save(DesktopPlaybackProfile(local=listOf(a),recent=listOf(b,a),localLoved=setOf(a.id)))
         val previewSync=LxAutoSync(ledger,object: DesktopDeviceStore {

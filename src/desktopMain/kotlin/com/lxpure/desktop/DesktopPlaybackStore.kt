@@ -16,6 +16,7 @@ import java.nio.file.Path
 internal data class DesktopPlaybackProfile(
     val local: List<Track> = emptyList(),
     val recent: List<Track> = emptyList(),
+    val searchHistory: List<String> = emptyList(),
     val localLoved: Set<String> = emptySet(),
     val queue: List<Track> = emptyList(),
     val queueIndex: Int = -1,
@@ -30,11 +31,16 @@ internal data class DesktopPlaybackProfile(
     fun supported(): DesktopPlaybackProfile {
         val safe = queue.take(1000)
         return copy(local = local.asSequence().filter(Track::isLocal).distinctBy(Track::id).take(2500).toList(),
-            recent = recent.distinctBy(Track::id).take(140),localLoved=localLoved.take(2500).toSet(),
+            recent = recent.distinctBy(Track::id).take(140),
+            searchHistory=searchHistory.mapNotNull(::safeSearchTerm).distinctBy(String::lowercase).take(30),
+            localLoved=localLoved.take(2500).toSet(),
             queue=safe,queueIndex=queueIndex.coerceIn(-1,safe.lastIndex),resumeMs=resumeMs.coerceAtLeast(0),
             gain=if(gain.isFinite())gain.coerceIn(0f,1f) else 1f)
     }
 }
+
+internal fun safeSearchTerm(raw:String):String? =
+    raw.trim().take(120).takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
 
 internal class DesktopPlaybackStore(profile:Path) {
     private val root=privateRoot(profile)
