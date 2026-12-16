@@ -2,7 +2,7 @@
 
 Windows x64 可行性切片：从轻雪 Android 1.1.19 **复用**播放器、歌词、迷你播放器、队列、主题、队列导航及数据模型，宽窗口只把封面／歌词和控制区切成左右两列。在 760 px 和竖窗仍使用原排布。当前不是正式 Release；Windows 实测、安装器大小和内存样本见本分支 CI。歌单使用已验证的洛雪协议，Windows 快捷键采用 RegisterHotKey，不监听普通键盘。
 
-本地音频桥基于 MIT-0 / Unlicense 的 miniaudio，精确源码版本见 native/vendor/SOURCE.txt，未随 Git 重复嵌入头文件。Windows 用 Visual C++ x64；JVM 封装用 Apache-2.0 选择下的 JNA。所有 CI 媒体、歌词、设备及网络地址都是测试数据。Linux 解码测试及 Windows GitHub Actions 的 null sink 不代表真实声卡、游戏前台或用户 Windows 性能。
+本地音频桥基于 MIT-0 / Unlicense 的 miniaudio，精确源码版本见 native/vendor/SOURCE.txt，未随 Git 重复嵌入头文件。Windows 用 Visual C++ x64；JVM 封装用 Apache-2.0 选择下的 JNA。CI 的播放媒体、歌词、设备与同步资料均为合成测试数据；单独的外部链接验收只读取公开脚本，不启用或执行它。Linux 解码测试及 Windows GitHub Actions 的 null sink 不代表真实声卡、游戏前台或用户 Windows 性能。
 
 - 在有 JDK 17、Gradle 8.9 的隔离 Windows 上：运行 tools/build-native-windows.ps1，然后 gradle packageExe。
 - 本地 Linux 用 python3 tools/fetch-native-audio.py 下载并校验依赖，再执行 cc -std=c11 -O2 -fPIC -fvisibility=hidden -shared native/lxaudio.c -o build/native/liblxaudio.so -lm -ldl -pthread。
@@ -41,6 +41,11 @@ Windows CI 按用户安装器打包；官方洛雪同步服务只在 CI 环回�
 - 网易云、酷我、酷狗、汽水的官方网页入口仅在用户点选时打开系统浏览器；这不等于移植了各家站内目录、榜单或歌单导入，酷狗开放平台与抖音开放平台目前未用于这个桌面客户端。公开源码中出现网络地址不表示第三方已授权。
 - 「设置 → 播放与音质」沿用手机的音质梯度和跨平台兜底开关。关闭跨平台兜底只停止尝试同曲的其他平台记录，同平台多个已授权音源仍依序尝试。桌面只匹配已有库中的同曲，不会自动全网搜索。启动默认暂停；可自行允许下次启动续播。循环模式在桌面重启后恢复。
 - 手机 4G/5G 自动切换音质不带到 Windows。用户真实声卡／游戏、第三方真实账号、全部脚本和多个厂商的站内目录兼容性仍未验证。没有替换已发布的预览安装包。
+
+### 0.3.9 外部音源链接导入
+- 「音源 → 链接导入」直接下载并保存用户粘贴的公网 HTTPS 音源，无需手动保存中间文件。新导入音源不运行并保持停用；可另行确认允许访问的域名后启用。
+- 支持有限次数的 HTTPS 跳转，每一步重新检查目标，拒绝非公网 IP、含账号的 URL、非标准端口及无效 TLS。仅当 GitHub raw 镜像路由不可达且链接可明确还原为同一公开文件，才尝试原始 GitHub 地址；不在网站拒绝或证书错误后重试，不代登录。
+- Windows 预览构建只有在已安装程序通过原始链接导入、且上一版覆盖升级保留数据之后才上传。
 
 ### 0.3.8 Windows 界面与导入候选
 

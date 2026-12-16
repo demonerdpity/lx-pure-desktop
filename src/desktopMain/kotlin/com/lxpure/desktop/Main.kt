@@ -103,6 +103,11 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 fun main(args: Array<String>) {
+    if(args.firstOrNull()=="--ci-preview-link-import-smoke") {
+        require(args.size==3)
+        verifyInstalledDesktopLinkImport(args[1],Path.of(args[2]))
+        return
+    }
     if(args.firstOrNull()=="--ci-preview-window-smoke") {
         require(args.size==2)
         verifyInstalledDesktopWindow(Path.of(args[1]))
@@ -147,7 +152,7 @@ fun main(args: Array<String>) {
                 check(!session.state.value.isPlaying)
             }
         }
-        println("PASS upgraded packaged launcher decrypted 0.3.7 synthetic profile and played, sought and paused local FLAC.")
+        println("PASS upgraded packaged launcher decrypted the previous synthetic profile and played, sought and paused local FLAC.")
         return
     }
 

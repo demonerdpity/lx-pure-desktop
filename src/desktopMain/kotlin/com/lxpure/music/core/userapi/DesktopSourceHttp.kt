@@ -42,11 +42,15 @@ internal object DesktopSourceHttp : ScriptRequest {
         .dns(object:Dns {
             override fun lookup(hostname:String):List<InetAddress> {
                 val resolved = Dns.SYSTEM.lookup(hostname)
-                if (resolved.isEmpty() || resolved.any { !publicInternetAddress(it) }) throw UnknownHostException("地址不在公网")
-                return resolved
+                return requirePublicSourceAddresses(resolved)
             }
         })
         .build()
+
+    internal fun requirePublicSourceAddresses(resolved:List<InetAddress>):List<InetAddress> {
+        if(resolved.isEmpty() || resolved.any{!publicInternetAddress(it)}) throw UnknownHostException("地址不在公网")
+        return resolved
+    }
 
     internal fun publicInternetAddress(value: InetAddress): Boolean {
         if (value.isAnyLocalAddress || value.isLoopbackAddress || value.isLinkLocalAddress ||
@@ -119,29 +123,37 @@ internal object DesktopSourceHttp : ScriptRequest {
         }
     }
 
-    /** User-requested import only. Read bounded text, do not evaluate the downloaded program. */
-    fun readUserChosenScript(address:String):String {
-        val target=desktopScriptImportAddress(address)
-        val request=Request.Builder().url(target.toString().toHttpUrl())
-            .header("Accept","text/plain, application/javascript, application/json, application/octet-stream;q=0.8").get().build()
-        return try {
-            importHttp.newCall(request).execute().use { reply ->
-                val body=reply.body
-                val mime=body?.contentType()?.let {it.type+"/"+it.subtype}
-                val size=body?.contentLength() ?: 0
-                validateDesktopScriptDocument(reply.code,mime,size) {
-                    body?.byteStream()?.use { stream -> stream.readNBytes(LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES+1) }
-                    ?: byteArrayOf()
+    /** User-requested import only. Separate HTTP requests revalidate DNS at every HTTPS hop. */
+    fun fetchUserChosenScript(address:String):DesktopScriptDownload {
+        val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(25)
+        return receiveDesktopScriptLink(address) { target ->
+            val request=Request.Builder().url(target.toString().toHttpUrl())
+                .header("User-Agent","LXPureDesk/0.3.9")
+                .header("Accept","text/plain, application/javascript, application/json, application/octet-stream;q=0.8")
+                .get().build()
+            try {
+                val call=importHttp.newCall(request)
+                call.timeout().deadlineNanoTime(deadline)
+                call.execute().use { reply ->
+                    if(reply.code in setOf(301,302,303,307,308)) return@use DesktopScriptResponse.Redirect(reply.header("Location"))
+                    val body=reply.body
+                    val mime=body?.contentType()?.let {it.type+"/"+it.subtype}
+                    val size=body?.contentLength() ?: 0
+                    val text=validateDesktopScriptDocument(reply.code,mime,size) {
+                        body?.byteStream()?.use { stream -> stream.readNBytes(LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES+1) }
+                        ?: byteArrayOf()
+                    }
+                    DesktopScriptResponse.Document(text)
                 }
+            } catch (_:java.io.InterruptedIOException) {
+                throw DesktopScriptRouteUnavailable("读取音源超时。请检查网络后重试。")
+            } catch (_:javax.net.ssl.SSLException) {
+                throw DesktopScriptImportFailure("链接的 HTTPS 证书或安全连接无法验证，未导入音源。")
+            } catch (_:java.net.UnknownHostException) {
+                throw DesktopScriptRouteUnavailable("无法解析音源下载域名，或地址不是公网。")
+            } catch (_:java.io.IOException) {
+                throw DesktopScriptRouteUnavailable("无法连接音源链接。请检查网络后重试。")
             }
-        } catch (error:java.net.SocketTimeoutException) {
-            throw DesktopScriptImportFailure("读取音源超时。可检查网络，或将原始 .js 下载后用「从文件导入」。")
-        } catch (error:javax.net.ssl.SSLException) {
-            throw DesktopScriptImportFailure("链接的 HTTPS 证书无法验证。未下载脚本，请改用可信文件。")
-        } catch (error:java.net.UnknownHostException) {
-            throw DesktopScriptImportFailure("无法解析音源下载域名，或地址不是公网。可改用本机文件。")
-        } catch (error:java.io.IOException) {
-            throw DesktopScriptImportFailure("无法访问音源链接。可检查网络，或用「从文件导入」。")
         }
     }
     fun readApprovedImage(address:String,approved:Set<String>):ByteArray? =

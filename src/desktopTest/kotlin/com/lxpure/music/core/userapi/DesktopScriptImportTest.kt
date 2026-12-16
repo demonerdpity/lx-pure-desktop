@@ -1,5 +1,7 @@
 package com.lxpure.music.core.userapi
 
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.nio.file.Files
 import kotlin.test.*
 
@@ -31,6 +33,83 @@ class DesktopScriptImportTest {
         }
         assertFailsWith<DesktopScriptImportFailure> {
             validateDesktopScriptDocument(200,"text/plain",1){byteArrayOf(0xc0.toByte())}
+        }
+    }
+
+    @Test fun pastedHttpsLinkFollowsSafeRedirectAndSavesDirectlyWithoutRuntimeAuthorization() {
+        val room=Files.createTempDirectory("lx-https-input")
+        try {
+            val path=room.resolve("profile")
+            val library=DesktopSourceLibrary(path)
+            val hops=mutableListOf<String>()
+            val code="/** @name 合成 HTTPS 源 */\n throw new Error('Must not run'); lx.send(lx.EVENT_NAMES.inited,{sources:{}});"
+            val action=DesktopScriptLinkImport(library){paste->
+                receiveDesktopScriptLink(paste) {url->
+                    hops+=url.toString()
+                    if(url.host=="src.synthetic.example") DesktopScriptResponse.Redirect("https://cdn.synthetic.example/latest.js")
+                    else DesktopScriptResponse.Document(code)
+                }
+            }
+            val first=action.addDisabled("  https://src.synthetic.example/source.js  ")
+            assertEquals(DesktopScriptImportReceipt(1,1,"cdn.synthetic.example"),first)
+            assertEquals(listOf("https://src.synthetic.example/source.js","https://cdn.synthetic.example/latest.js"),hops)
+            val reloaded=DesktopSourceLibrary(path)
+            assertEquals("合成 HTTPS 源",reloaded.sources.value.single().name)
+            assertFalse(reloaded.sources.value.single().enabled)
+            assertTrue(reloaded.active().isEmpty())
+            assertEquals(0,action.addDisabled("https://src.synthetic.example/source.js").saved)
+        } finally {room.toFile().deleteRecursively()}
+    }
+
+    @Test fun redirectsAreBoundedAndNeverReachLocalTargetsOrSendCredentials() {
+        listOf("https://127.0.0.1/a.js","http://cdn.synthetic.example/a.js",
+            "https://user:secret@cdn.synthetic.example/a.js","https://cdn.synthetic.example:8080/a.js")
+            .forEach {destination->
+                var calls=0
+                assertFailsWith<DesktopScriptImportFailure>{
+                    receiveDesktopScriptLink("https://src.synthetic.example/source.js"){
+                        calls++
+                        DesktopScriptResponse.Redirect(destination)
+                    }
+                }
+                assertEquals(1,calls)
+            }
+        assertFailsWith<UnknownHostException> {
+            DesktopSourceHttp.requirePublicSourceAddresses(
+                listOf(InetAddress.getByAddress(byteArrayOf(8,8,8,8)),InetAddress.getLoopbackAddress()))
+        }
+        var calls=0
+        assertFailsWith<DesktopScriptImportFailure>{
+            receiveDesktopScriptLink("https://src.synthetic.example/source.js"){
+                DesktopScriptResponse.Redirect("/hop-"+(++calls)+".js")
+            }
+        }
+        assertEquals(4,calls)
+    }
+
+    @Test fun githubMirrorFallbackIsOnlyForAnUnreachableRouteToTheSamePublicFile() {
+        val mirror="https://gh-proxy.org/raw.githubusercontent.com/example/sources/main/track/latest.js"
+        val origin="https://raw.githubusercontent.com/example/sources/main/track/latest.js"
+        val attempts=mutableListOf<String>()
+        val fetched=receiveDesktopScriptLink(mirror){url->
+            attempts+=url.toString()
+            if(url.host=="gh-proxy.org")throw DesktopScriptRouteUnavailable("blocked/non-public DNS")
+            DesktopScriptResponse.Document("same exact path")
+        }
+        assertEquals(listOf(mirror,origin),attempts)
+        assertEquals(origin,fetched.origin.toString())
+        listOf(mirror+"?token=example",mirror.replace("/main/","/%2E%2E/"),mirror.replace("gh-proxy.org","other.synthetic.example"))
+            .forEach {assertNull(desktopOfficialRawOrigin(desktopScriptImportAddress(it)))}
+        listOf(401,403,429).forEach { status ->
+            attempts.clear()
+            assertFailsWith<DesktopScriptImportFailure> {
+                receiveDesktopScriptLink(mirror){
+                    attempts+=it.toString()
+                    validateDesktopScriptDocument(status,"text/plain",2){ error("Must not read HTTP error body") }
+                    error("HTTP denial must stop")
+                }
+            }
+            assertEquals(listOf(mirror),attempts)
         }
     }
 

@@ -22,7 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.userapi.DesktopSourceLibrary
-import com.lxpure.music.core.userapi.DesktopSourceHttp
+import com.lxpure.music.core.userapi.DesktopScriptLinkImport
 import com.lxpure.music.core.userapi.LxScriptParser
 import com.lxpure.music.core.userapi.PendingSource
 import com.lxpure.music.core.userapi.StoredSource
@@ -32,13 +32,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.awt.FileDialog
 import java.awt.Frame
-import java.awt.Toolkit
-import java.awt.datatransfer.StringSelection
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun DesktopSourceScreen(library:DesktopSourceLibrary,onBack:()->Unit) {
     val colors=LocalLxColors.current
     val entries by library.sources.collectAsState()
+    val linkImport=remember(library){DesktopScriptLinkImport(library)}
     val scope=rememberCoroutineScope()
     var pending by remember { mutableStateOf<List<PendingSource>?>(null) }
     var removing by remember { mutableStateOf<StoredSource?>(null) }
@@ -143,32 +142,24 @@ import java.awt.datatransfer.StringSelection
     )
     if(showUrl) AlertDialog(onDismissRequest={if(!saving)showUrl=false},title={Text("从链接导入音源")},
         text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
-            Text("支持 HTTPS 原始 .js 链接、轻雪音源包和标准 GitHub 文件链接。导入只读取内容，不会运行脚本。")
+            Text("粘贴 HTTPS 脚本或音源包链接，轻雪直接下载并导入。新音源先停用，不会自动运行。")
             OutlinedTextField(remote,{if(it.length<=2048){remote=it;linkError=null}},singleLine=true,
-                label={Text("HTTPS 脚本链接")},modifier=Modifier.fillMaxWidth(),isError=linkError!=null)
-            linkError?.let { error ->
-                Text(error,color=colors.danger)
-                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                    TextButton({
-                        runCatching {Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(remote.trim()),null)}
-                            .onSuccess {linkError="链接已复制。可用自己的浏览器打开原始文件，再从文件或粘贴导入。"}
-                            .onFailure {linkError="无法复制到剪贴板，可手动选中链接复制。"}
-                    },enabled=remote.isNotBlank()){Text("复制链接")}
-                    TextButton({showUrl=false;paste="";showPaste=true}){Text("改为粘贴脚本")}
-                }
-            }
+                label={Text("HTTPS 音源链接")},modifier=Modifier.fillMaxWidth(),isError=linkError!=null,enabled=!saving)
+            linkError?.let { Text(it,color=colors.danger) }
         }},confirmButton={TextButton({
             val url=remote
             scope.launch {
+                if(saving)return@launch
                 saving=true;linkError=null
-                val result=withContext(Dispatchers.IO) {runCatching {
-                    library.parse(DesktopSourceHttp.readUserChosenScript(url))
-                }}
+                val result=withContext(Dispatchers.IO) {runCatching { linkImport.addDisabled(url) }}
                 saving=false
-                result.onSuccess {items->showUrl=false;allowed="";pending=items}
-                    .onFailure {linkError=it.message?:"未读到音源。"}
+                result.onSuccess { receipt ->
+                    showUrl=false;remote=""
+                    message=if(receipt.saved==0) "这些音源已在列表中。"
+                        else "已从链接导入 ${receipt.saved} 个音源。首次保存为停用，可在列表里配置域名并启用。"
+                }.onFailure {linkError=it.message?:"未读到音源。"}
             }
-        },enabled=!saving && remote.isNotBlank()){Text(if(saving)"读取中" else "读取并预览")}},
+        },enabled=!saving && remote.isNotBlank()){Text(if(saving)"正在导入…" else "导入")}},
         dismissButton={TextButton({showUrl=false},enabled=!saving){Text("取消")}})
     export?.let { checked ->
         AlertDialog(onDismissRequest={if(!saving)export=null},title={Text("导出音源包")},

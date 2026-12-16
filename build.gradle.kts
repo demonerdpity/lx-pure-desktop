@@ -5,7 +5,7 @@ plugins {
     kotlin("plugin.serialization") version "2.1.21"
     id("org.jetbrains.compose") version "1.8.2"
 }
-version = "0.3.8"
+version = "0.3.9"
 kotlin {
     jvm("desktop")
     jvmToolchain(17)
@@ -41,7 +41,7 @@ compose.desktop {
             targetFormats(TargetFormat.Exe)
             appResourcesRootDir.set(project.layout.projectDirectory.dir("build/desktop-resources"))
             packageName = "LXPureDeskKotlin"
-            packageVersion = "0.3.8"
+            packageVersion = "0.3.9"
             vendor = "LX Pure Desk contributors"
             modules("java.desktop", "java.logging", "java.net.http", "java.sql", "jdk.crypto.ec", "jdk.unsupported")
             windows {

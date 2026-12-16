@@ -77,7 +77,7 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
                     minimizeDesktopWindow(frame,state,false)
                     withTimeout(6500){while(isDesktopWindowMinimized(frame)||!frame.isShowing)delay(40)}
                     stage.set("exiting after successful window checks")
-                    Files.writeString(output,"PASS installed 0.3.8 undecorated window, resize, maximize/restore and minimize/restore")
+                    Files.writeString(output,"PASS installed $DESKTOP_PREVIEW_VERSION undecorated window, resize, maximize/restore and minimize/restore")
                 } catch(error:Exception) {
                     Files.writeString(output,"FAIL installed window during "+stage.get()+": "+(error.message?:error::class.simpleName))
                 } finally {exitApplication()}
