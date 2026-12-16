@@ -8,6 +8,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -19,6 +20,9 @@ import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.core.sync.DesktopLxLedger
+import com.lxpure.music.core.sync.LxBackupList
+import com.lxpure.music.core.sync.LxBackupPreview
+import com.lxpure.music.core.sync.toLxTrack
 import com.lxpure.music.core.sync.DesktopDeviceStore
 import com.lxpure.music.core.sync.LxSyncDevice
 import com.lxpure.music.core.sync.LxAutoSync
@@ -94,6 +98,28 @@ internal fun renderPreview(directory: Path) {
             ledger.addTrack(list,b)
             ledger.setFavorite(b,true)
         }
+        val track=checkNotNull(toLxTrack(b))
+        val backup=LxBackupPreview(List(5) { i -> LxBackupList("fixture-"+i,
+            "合成歌单 "+(i+1)+" · 沿着海岸线走到灯塔以后抬头看看今晚的星空",listOf(track)) },2)
+        val backupScene=ImageComposeScene(820,760,Density(2f)) {
+            LxPureTheme(ThemeMode.DARK) {
+                Surface(Modifier.fillMaxSize(),color=LocalLxColors.current.background) {
+                    Column(Modifier.padding(20.dp),verticalArrangement=Arrangement.spacedBy(9.dp)) {
+                        Text("导入洛雪歌单",style=MaterialTheme.typography.headlineSmall)
+                        DesktopBackupSummary(backup)
+                    }
+                }
+            }
+        }
+        try {
+            repeat(2) { backupScene.render(it*16_666_667L).close() }
+            backupScene.render(44_000_000L).use { image ->
+                val frame=directory.resolve("lx-backup-200-pct.png")
+                requireNotNull(image.encodeToData(EncodedImageFormat.PNG)).use { Files.write(frame,it.bytes) }
+                check(Files.size(frame)>12_000) { "Backup summary at 200% unexpectedly blank." }
+                println("PASS actual backup summary at 200% with long Chinese playlist labels")
+            }
+        } finally { backupScene.close() }
         val store=DesktopPlaybackStore(temp.resolve("playback"))
         store.save(DesktopPlaybackProfile(local=listOf(a),recent=listOf(b,a),localLoved=setOf(a.id)))
         val previewSync=LxAutoSync(ledger,object: DesktopDeviceStore {

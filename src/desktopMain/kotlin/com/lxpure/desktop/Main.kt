@@ -49,6 +49,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Tray
 import androidx.compose.ui.window.Window
@@ -58,6 +59,8 @@ import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.musicsdk.LxTrackMatch
 import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.core.sync.DesktopSyncHost
+import com.lxpure.music.core.sync.LxBackupPreview
+import com.lxpure.music.core.sync.readLxPlaylistBackup
 import com.lxpure.music.core.sync.LxListPreview
 import com.lxpure.music.core.sync.LxAutoSync
 import com.lxpure.music.core.sync.LxRemoteList
@@ -86,6 +89,7 @@ import java.awt.Dimension
 import java.awt.Frame
 import java.awt.SystemTray
 import javax.swing.JFileChooser
+import javax.swing.filechooser.FileNameExtensionFilter
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -437,6 +441,17 @@ fun main(args: Array<String>) {
         readySources=readySources,onSelectSource=onSource,onSwitchAlternateSource=onSwap,onArtistClick=onArtist)
 }
 
+@Composable internal fun DesktopBackupSummary(proposal:LxBackupPreview) {
+    Column(Modifier.heightIn(max=270.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement=Arrangement.spacedBy(8.dp)) {
+        Text("准备导入 ${proposal.lists.size} 个歌单，${proposal.songCount} 首曲目。")
+        Text("只建立歌单副本，不覆盖现有歌单。启用同步后，副本会同步到已绑定的洛雪服务器。")
+        if(proposal.skippedTracks>0) Text("已跳过 ${proposal.skippedTracks} 首本地、重复或不支持的曲目。")
+        proposal.lists.take(3).forEach { Text("• ${it.name}",maxLines=1,overflow=TextOverflow.Ellipsis) }
+        if(proposal.lists.size>3) Text("另有 ${proposal.lists.size-3} 个歌单。")
+    }
+}
+
 @Composable internal fun DesktopApp(session: DesktopSession, syncHost:DesktopSyncHost?,
     shortcuts:WindowsHotkeys?, keyPrefs:HotkeyPreferences?,
     sources:com.lxpure.music.core.userapi.DesktopSourceLibrary?,downloads:DesktopDownloads?,
@@ -466,6 +481,8 @@ fun main(args: Array<String>) {
     var naming by remember { mutableStateOf<String?>(null) }
     var titleInput by remember { mutableStateOf("") }
     var deleteAsk by remember { mutableStateOf<String?>(null) }
+    var backupPreview by remember { mutableStateOf<LxBackupPreview?>(null) }
+    var backupBusy by remember { mutableStateOf(false) }
     var showKeys by remember { mutableStateOf(false) }
     var keyStatus by remember { mutableStateOf<String?>(null) }
     var keyFields by remember { mutableStateOf(runCatching { keyPrefs?.load().orEmpty() }.getOrDefault(emptyMap())) }
@@ -506,6 +523,25 @@ fun main(args: Array<String>) {
             result.onSuccess { count->
                 alert=if(count==0)"未发现新的 WAV、FLAC 或 MP3。" else "已添加 $count 首本地音乐，不会上传到同步服务器。"
             }.onFailure {alert="没有扫描到文件，请检查目录是否可读。"}
+        }
+    }
+    fun pickBackup() {
+        if(backupBusy || syncHost==null) return
+        val chooser=JFileChooser().apply {
+            dialogTitle="选择洛雪 v2 的歌单备份"
+            fileFilter=FileNameExtensionFilter("洛雪歌单备份 (.lxmc、.json)","lxmc","json")
+            isAcceptAllFileFilterUsed=false
+        }
+        if(chooser.showOpenDialog(null)!=JFileChooser.APPROVE_OPTION) return
+        val path=chooser.selectedFile?.toPath() ?: return
+        backupBusy=true
+        pending.launch {
+            val result=withContext(Dispatchers.IO) { runCatching { readLxPlaylistBackup(path) } }
+            backupBusy=false
+            result.onSuccess { backupPreview=it }.onFailure {
+                alert=if(it is com.lxpure.music.core.sync.LxSyncException) it.message
+                    else "无法读取歌单备份；未导入任何内容。"
+            }
         }
     }
     fun pick() {
@@ -622,7 +658,7 @@ fun main(args: Array<String>) {
                         Row(verticalAlignment=Alignment.CenterVertically) {
                             TextButton({requestedList=null;filter=""}) { Text("返回音乐库") }
                             if(activeList.id !in listOf("love","default")) {
-                                TextButton({naming=activeList.id;titleInput=activeList.name}){Text("重命名")}
+                                TextButton({naming=activeList.id;titleInput=activeList.name}){Text("编辑歌单")}
                                 TextButton({deleteAsk=activeList.id}){Text("删除歌单")}
                             }
                         }
@@ -715,7 +751,10 @@ fun main(args: Array<String>) {
                                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
                                     verticalAlignment=Alignment.CenterVertically) {
                                     Text("我的歌单",style=MaterialTheme.typography.titleLarge)
-                                    if(syncHost!=null) SmallActionPill(Icons.Rounded.Add,"新建") {naming="new";titleInput=""}
+                                    if(syncHost!=null || proofPane=="library") Row(horizontalArrangement=Arrangement.spacedBy(7.dp)) {
+                                        SmallActionPill(Icons.Rounded.FolderOpen,if(backupBusy) "导入中" else "导入") {pickBackup()}
+                                        SmallActionPill(Icons.Rounded.Add,"新建") {naming="new";titleInput=""}
+                                    }
                                 }
                             }
                             itemsIndexed(lists,key={ i,l -> l.id+"-"+i }) { _,item ->
@@ -772,8 +811,20 @@ fun main(args: Array<String>) {
                 }){Text("移除")}},dismissButton={TextButton({removeSong=null}){Text("取消")}})
             }
             naming?.let { id -> AlertDialog(
-                onDismissRequest={naming=null},title={Text(if(id=="new") "新建歌单" else "重命名歌单")},
-                text={OutlinedTextField(titleInput,{titleInput=it},singleLine=true,label={Text("歌单名")})},
+                onDismissRequest={naming=null},title={Text(if(id=="new") "新建歌单" else "编辑歌单")},
+                text={Column {
+                    OutlinedTextField(titleInput,{titleInput=it},singleLine=true,label={Text("歌单名")})
+                    if(id!="new" && syncHost!=null) {
+                        val order=cloud.lists.drop(2).map { it.id }
+                        val index=order.indexOf(id)
+                        Row {
+                            TextButton({syncEdit { syncHost.ledger.shiftList(id,-1) }},
+                                enabled=index>0){Text("上移歌单")}
+                            TextButton({syncEdit { syncHost.ledger.shiftList(id,1) }},
+                                enabled=index>=0 && index<order.lastIndex){Text("下移歌单")}
+                        }
+                    }
+                }},
                 confirmButton={TextButton({
                     val edited=titleInput
                     naming=null
@@ -789,6 +840,29 @@ fun main(args: Array<String>) {
                     deleteAsk=null
                     if(syncHost!=null) syncEdit { syncHost.ledger.removeList(id);requestedList=null }
                 }){Text("删除")}},dismissButton={TextButton({deleteAsk=null}){Text("取消")}})
+            }
+            backupPreview?.let { proposal -> AlertDialog(
+                onDismissRequest={backupPreview=null},title={Text("导入洛雪歌单")},
+                text={DesktopBackupSummary(proposal)},
+                confirmButton={TextButton({
+                    backupPreview=null
+                    if(syncHost!=null) {
+                        backupBusy=true
+                        pending.launch {
+                            val result=withContext(Dispatchers.IO) { runCatching { syncHost.ledger.importBackup(proposal) } }
+                            backupBusy=false
+                            result.onSuccess {
+                                requestedList=it.created.firstOrNull()
+                                filter=""
+                                alert=if(it.created.isEmpty()) "这些歌单已在库中，没有重复导入。"
+                                    else "已创建 ${it.created.size} 个歌单。已存在的 ${it.alreadyPresent} 个歌单未重复导入。"
+                            }.onFailure {
+                                alert=if(it is com.lxpure.music.core.sync.LxSyncException) it.message
+                                    else "没有保存歌单备份；现有歌单未修改。"
+                            }
+                        }
+                    }
+                }){Text("建立副本")}},dismissButton={TextButton({backupPreview=null}){Text("取消")}})
             }
             if(showKeys && shortcuts!=null && keyPrefs!=null) AlertDialog(
                 onDismissRequest={showKeys=false},title={Text("Windows 自定义全局快捷键")},

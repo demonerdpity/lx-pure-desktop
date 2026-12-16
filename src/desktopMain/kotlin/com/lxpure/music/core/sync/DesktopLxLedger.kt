@@ -69,7 +69,7 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
             // Add local custom lists and missing tracks. Never rename cloud lists or omit their unknown fields.
             for (item in local.lists.asReversed()) {
                 if(lxList(predicted,item.id)==null) merge(item.id,lxCreate(item.id,item.name))
-                item.tracks.filter { fromLxTrack(it)!=null }.chunked(100).forEach { rows ->
+                boundedLxBatches(item.tracks.filter { fromLxTrack(it)!=null }).forEach { rows ->
                     if(rows.isNotEmpty()) merge(item.id,lxTrackAdd(item.id,rows,prepend=false))
                 }
             }
@@ -103,6 +103,44 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
         edit(id) { lxCreate(id,title) to null }
         return id
     }
+    suspend fun importBackup(backup:LxBackupPreview):LxBackupResult=lock.withLock {
+        val doc=document
+        var predicted=overlay(doc)
+        val existing=parseLxPreview(predicted)
+        existing.writtenDataGuard?.let { throw LxSyncException(it) }
+        val pending=doc.pending.toMutableList()
+        var next=doc.next
+        val made=mutableListOf<String>()
+        var present=0
+        fun append(id:String,action:JsonObject) {
+            when(val plan=planLxDelta(predicted,action,null)) {
+                LxDecision.Done -> Unit
+                is LxDecision.Conflict -> throw LxSyncException(plan.text)
+                is LxDecision.Send -> {
+                    if(doc.serverId!=null) {
+                        if(pending.size>=1024) throw LxSyncException("待同步修改太多；未导入任何内容，请先重连。")
+                        pending+=StoredDelta(next++,id,plan.action,null)
+                    }
+                    predicted=applyLxDelta(predicted,plan.action)
+                }
+            }
+        }
+        // list_create inserts at the top: process in reverse so the original order remains intact.
+        for(list in backup.lists.asReversed()) {
+            val ids=list.songs.map { requireNotNull(it.string("id")) }
+            val id="lx_desk_import_"+lxListFingerprint(list.sourceId+"\u001f"+list.name,ids).take(32)
+            val unchanged=existing.lists.any { it.id==list.sourceId && it.name==list.name && lxTrackIds(it)==ids }
+            if(unchanged || lxList(predicted,id)!=null) { present++;continue }
+            append(id,lxCreate(id,list.name))
+            boundedLxBatches(list.songs).forEach { append(id,lxTrackAdd(id,it,prepend=false)) }
+            made.add(0,id)
+        }
+        if(made.isNotEmpty()) {
+            if(doc.serverId==null) persist(doc.copy(snapshot=predicted))
+            else persist(doc.copy(pending=pending,next=next))
+        }
+        LxBackupResult(made,present)
+    }
     suspend fun rename(id:String,name:String) {
         require(id!="default" && id!="love")
         val title=name.trim().takeIf { it.length in 1..120 } ?: throw LxSyncException("请输入 1 至 120 个字的歌单名。")
@@ -113,6 +151,16 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
         edit(id) { x ->
             val list=lxList(x,id)?:throw LxSyncException("该歌单不存在。")
             lxAction("list_remove",lxStrings(listOf(id))) to lxListFingerprint(list.name,lxTrackIds(list))
+        }
+    }
+    suspend fun shiftList(id:String,offset:Int) {
+        require(offset==1 || offset==-1)
+        edit(id) { snapshot ->
+            val order=lxUserLists(snapshot).map { requireNotNull(it.string("id")) }
+            val from=order.indexOf(id)
+            if(from<0) throw LxSyncException("找不到要移动的自建歌单。")
+            val destination=(from+offset).coerceIn(order.indices)
+            lxMove(null,destination,listOf(id)) to lxListFingerprint("",order)
         }
     }
     suspend fun setFavorite(song:Track,active:Boolean) {
@@ -156,4 +204,18 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
             }
         }
     }
+}
+
+/** Match the Android client's guard on queued list additions and retain input order. */
+internal fun boundedLxBatches(songs:List<JsonObject>):List<List<JsonObject>> = buildList {
+    var bytes=0
+    var batch=mutableListOf<JsonObject>()
+    for(item in songs) {
+        val size=item.toString().encodeToByteArray().size
+        if(batch.isNotEmpty() && (batch.size>=100 || bytes+size>128_000)) {
+            add(batch);batch=mutableListOf();bytes=0
+        }
+        batch.add(item);bytes+=size
+    }
+    if(batch.isNotEmpty()) add(batch)
 }

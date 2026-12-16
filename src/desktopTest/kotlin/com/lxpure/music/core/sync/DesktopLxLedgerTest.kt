@@ -55,6 +55,34 @@ class DesktopLxLedgerTest {
         Unit
     }
 
+    @Test fun playlistOrderMovesLocallyAndNeverMovesBuiltIns()=runBlocking {
+        val p=sandbox()
+        try {
+            val ledger=DesktopLxLedger(p)
+            val a=ledger.create("合成歌单甲")
+            val b=ledger.create("合成歌单乙")
+            val before=ledger.view.value.lists.map { it.id }
+            assertEquals(listOf("default","love",b,a),before)
+            ledger.shiftList(a,-1)
+            assertEquals(listOf("default","love",a,b),ledger.view.value.lists.map { it.id })
+            ledger.shiftList(a,-1)
+            assertEquals(listOf("default","love",a,b),DesktopLxLedger(p).view.value.lists.map { it.id })
+            assertFailsWith<LxSyncException> { ledger.shiftList("love",1) }
+        } finally { p.toFile().deleteRecursively() }
+        Unit
+    }
+
+    @Test fun batchingFollowsTheMobileSizeAndItemBounds() {
+        val one=kotlinx.serialization.json.buildJsonObject { put("value",JsonPrimitive("测试曲目".repeat(2000))) }
+        val large=List(17) { one }
+        val largeBatches=boundedLxBatches(large)
+        assertTrue(largeBatches.size>1)
+        assertEquals(large,largeBatches.flatten())
+        assertTrue(largeBatches.all { batch -> batch.sumOf { it.toString().encodeToByteArray().size }<=128_000 })
+        val small=List(201) { kotlinx.serialization.json.buildJsonObject { put("value",JsonPrimitive(it)) } }
+        assertEquals(listOf(100,100,1),boundedLxBatches(small).map { it.size })
+    }
+
     @Test fun realDesktopJournalPushesAndPullsFromIndependentPeer()= runBlocking {
         val endpoint=System.getenv("LX_FIXTURE_URL")
         assumeTrue(endpoint=="http://127.0.0.1:19527")
@@ -74,6 +102,12 @@ class DesktopLxLedgerTest {
                             withTimeout(8_000) { second.view.first { p -> p.lists.any { it.id==id } } }
                             second.rename(id,"B 桌面端回改")
                             withTimeout(8_000) { first.view.first { p -> p.lists.any { it.id==id && it.name=="B 桌面端回改" } } }
+                            val otherId=first.create("独立互通测试歌单")
+                            withTimeout(8_000) { second.view.first { p -> p.lists.map { it.id }.filter { it==id || it==otherId }==listOf(otherId,id) } }
+                            second.shiftList(id,-1)
+                            withTimeout(8_000) { first.view.first { p -> p.lists.map { it.id }.filter { it==id || it==otherId }==listOf(id,otherId) } }
+                            first.removeList(otherId)
+                            withTimeout(8_000) { second.view.first { p -> p.lists.none { it.id==otherId } } }
                             second.removeList(id)
                             withTimeout(8_000) { first.view.first { p ->p.lists.none { it.id==id } } }
                             assertTrue(DesktopLxLedger(a).view.value.lists.none { it.id==id })
