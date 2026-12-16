@@ -1,0 +1,132 @@
+package com.lxpure.desktop
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.window.WindowDraggableArea
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CropSquare
+import androidx.compose.material.icons.rounded.FilterNone
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.WindowScope
+import androidx.compose.ui.window.WindowState
+import com.lxpure.music.ui.theme.LocalLxColors
+import java.awt.Cursor
+import java.awt.Dimension
+import java.awt.MouseInfo
+import java.awt.Point
+import java.awt.Rectangle
+
+internal const val DESKTOP_PREVIEW_VERSION = "0.3.8"
+
+@Composable internal fun WindowScope.DesktopTitleBar(
+    state:WindowState,menuVisible:Boolean,onMenu:(Boolean)->Unit,onClose:()->Unit
+) {
+    val maximized=state.placement==WindowPlacement.Maximized
+    DesktopTitleStrip(maximized,menuVisible,onMenu,{state.isMinimized=true},
+        {state.placement=if(maximized)WindowPlacement.Floating else WindowPlacement.Maximized},
+        onClose) { modifier,content -> WindowDraggableArea(modifier) {content()} }
+}
+
+@Composable internal fun DesktopTitleStrip(
+    maximized:Boolean,menuVisible:Boolean,onMenu:(Boolean)->Unit,minimize:()->Unit,maximize:()->Unit,onClose:()->Unit,
+    dragArea:@Composable (Modifier,@Composable ()->Unit)->Unit={ modifier,content->Box(modifier){content()} }
+) {
+    val colors=LocalLxColors.current
+    Row(Modifier.fillMaxWidth().height(46.dp).background(colors.background).padding(start=14.dp,end=6.dp),
+        verticalAlignment=Alignment.CenterVertically) {
+        dragArea(Modifier.weight(1f).fillMaxHeight()) {
+            Row(Modifier.fillMaxSize(),verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.size(24.dp).clip(RoundedCornerShape(8.dp)).background(colors.accent.copy(alpha=.16f)),
+                    contentAlignment=Alignment.Center) {
+                    Icon(Icons.Rounded.MusicNote,null,Modifier.size(15.dp),tint=colors.accent)
+                }
+                Text("轻雪音乐",Modifier.pointerInput(maximized){detectTapGestures(onDoubleTap={maximize()})},
+                    color=colors.textPrimary,style=MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.weight(1f))
+            }
+        }
+        Box {
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                IconButton(minimize,Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.Remove,"最小化",Modifier.size(17.dp),tint=colors.textSecondary)
+                }
+                IconButton(maximize,Modifier.size(40.dp)) {
+                    Icon(if(maximized)Icons.Rounded.FilterNone else Icons.Rounded.CropSquare,
+                        if(maximized)"还原窗口" else "最大化",Modifier.size(16.dp),tint=colors.textSecondary)
+                }
+                IconButton(onClose,Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.Close,"关闭窗口",Modifier.size(18.dp),tint=colors.textSecondary)
+                }
+            }
+            DropdownMenu(menuVisible,{onMenu(false)}) {
+                DropdownMenuItem(text={Text(if(maximized)"还原窗口" else "最大化")},onClick={onMenu(false);maximize()})
+                DropdownMenuItem(text={Text("最小化")},onClick={onMenu(false);minimize()})
+                DropdownMenuItem(text={Text("关闭窗口")},onClick={onMenu(false);onClose()})
+            }
+        }
+    }
+}
+
+internal enum class DesktopResizeEdge(val horizontal:Int,val vertical:Int,val cursor:Int) {
+    Left(-1,0,Cursor.W_RESIZE_CURSOR),Right(1,0,Cursor.E_RESIZE_CURSOR),Top(0,-1,Cursor.N_RESIZE_CURSOR),
+    Bottom(0,1,Cursor.S_RESIZE_CURSOR),TopLeft(-1,-1,Cursor.NW_RESIZE_CURSOR),TopRight(1,-1,Cursor.NE_RESIZE_CURSOR),
+    BottomLeft(-1,1,Cursor.SW_RESIZE_CURSOR),BottomRight(1,1,Cursor.SE_RESIZE_CURSOR)
+}
+internal fun resizedDesktopBounds(start:Rectangle,minimum:Dimension,edge:DesktopResizeEdge,dx:Int,dy:Int):Rectangle {
+    val wide=(start.width+edge.horizontal*dx).coerceAtLeast(minimum.width)
+    val high=(start.height+edge.vertical*dy).coerceAtLeast(minimum.height)
+    return Rectangle(start.x+if(edge.horizontal==-1)start.width-wide else 0,
+        start.y+if(edge.vertical==-1)start.height-high else 0,wide,high)
+}
+
+/** Eight narrow invisible grips for the app's own undecorated window. No polling or global mouse hook. */
+@Composable internal fun WindowScope.DesktopResizeOverlay(state:WindowState) {
+    val frame=window as? java.awt.Frame ?:return
+    if(state.placement!=WindowPlacement.Floating || !frame.isResizable)return
+    Box(Modifier.fillMaxSize()) {
+        @Composable fun grip(edge:DesktopResizeEdge,shape:Modifier) {
+            Box(shape.pointerHoverIcon(PointerIcon(Cursor.getPredefinedCursor(edge.cursor)))
+                .pointerInput(edge,frame) {
+                    var origin:Point?=null
+                    var initial:Rectangle?=null
+                    detectDragGestures(onDragStart={
+                        origin=MouseInfo.getPointerInfo()?.location
+                        initial=frame.bounds
+                    },onDragEnd={origin=null;initial=null},onDragCancel={origin=null;initial=null}) { change,_ ->
+                        val from=origin
+                        val rect=initial
+                        val now=MouseInfo.getPointerInfo()?.location
+                        if(from!=null && rect!=null && now!=null) {
+                            change.consume()
+                            frame.bounds=resizedDesktopBounds(rect,frame.minimumSize,edge,now.x-from.x,now.y-from.y)
+                        }
+                    }
+                })
+        }
+        val edge=5.dp
+        grip(DesktopResizeEdge.Left,Modifier.align(Alignment.CenterStart).fillMaxHeight().width(edge))
+        grip(DesktopResizeEdge.Right,Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(edge))
+        grip(DesktopResizeEdge.Top,Modifier.align(Alignment.TopCenter).fillMaxWidth().height(edge))
+        grip(DesktopResizeEdge.Bottom,Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(edge))
+        grip(DesktopResizeEdge.TopLeft,Modifier.align(Alignment.TopStart).size(11.dp))
+        grip(DesktopResizeEdge.TopRight,Modifier.align(Alignment.TopEnd).size(11.dp))
+        grip(DesktopResizeEdge.BottomLeft,Modifier.align(Alignment.BottomStart).size(11.dp))
+        grip(DesktopResizeEdge.BottomRight,Modifier.align(Alignment.BottomEnd).size(11.dp))
+    }
+}

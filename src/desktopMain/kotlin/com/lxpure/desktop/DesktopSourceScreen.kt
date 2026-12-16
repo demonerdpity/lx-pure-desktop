@@ -44,6 +44,9 @@ import java.awt.Frame
     var paste by remember { mutableStateOf("") }
     var showUrl by remember { mutableStateOf(false) }
     var remote by remember { mutableStateOf("") }
+    var linkError by remember { mutableStateOf<String?>(null) }
+    var editing by remember {mutableStateOf<StoredSource?>(null)}
+    var editHosts by remember {mutableStateOf("")}
     var export by remember { mutableStateOf<Set<String>?>(null) }
     var allowed by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
@@ -78,7 +81,7 @@ import java.awt.Frame
                     TextButton({paste="";showPaste=true},enabled=!saving) {
                         Icon(Icons.Rounded.Code,null);Spacer(Modifier.width(8.dp));Text("粘贴脚本")
                     }
-                    TextButton({remote="";showUrl=true},enabled=!saving) {
+                    TextButton({remote="";linkError=null;showUrl=true},enabled=!saving) {
                         Icon(Icons.Rounded.Link,null);Spacer(Modifier.width(8.dp));Text("链接导入")
                     }
                     TextButton({export=emptySet()},enabled=entries.isNotEmpty() && !saving) {
@@ -98,11 +101,18 @@ import java.awt.Frame
                             Column(Modifier.weight(1f)) {
                                 Text("${i+1} · ${source.name}",maxLines=1,overflow=TextOverflow.Ellipsis,
                                     style=MaterialTheme.typography.titleMedium)
-                                Text(source.hosts.joinToString("、"),color=colors.textSecondary,maxLines=2,overflow=TextOverflow.Ellipsis)
+                                Text(source.hosts.joinToString("、").ifBlank {"已保存为停用 · 尚未授权域名"},
+                                    color=colors.textSecondary,maxLines=2,overflow=TextOverflow.Ellipsis)
                             }
-                            Switch(source.enabled,{active->action { library.enabled(source.script.id,active) }},enabled=!saving)
+                            Switch(source.enabled,{active->
+                                if(active && source.hosts.isEmpty()){editHosts="";editing=source}
+                                else action {library.enabled(source.script.id,active)}
+                            },enabled=!saving)
                         }
                         FlowRow {
+                            TextButton({editHosts=source.hosts.joinToString(", ");editing=source},enabled=!saving) {
+                                Text("配置域名")
+                            }
                             IconButton({action { library.order(source.script.id,-1) }},enabled=!saving && i>0) {
                                 Icon(Icons.Rounded.ArrowUpward,"提高优先级")
                             }
@@ -131,20 +141,22 @@ import java.awt.Frame
     )
     if(showUrl) AlertDialog(onDismissRequest={if(!saving)showUrl=false},title={Text("从链接导入音源")},
         text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
-            Text("只读取你填写的 HTTPS 链接。不会自动跟随跳转，也不会立即运行脚本。")
-            OutlinedTextField(remote,{if(it.length<=2048)remote=it},singleLine=true,label={Text("HTTPS 脚本链接")})
+            Text("支持 HTTPS 原始 .js 链接、轻雪音源包和标准 GitHub 文件链接。导入只读取内容，不会运行脚本。")
+            OutlinedTextField(remote,{if(it.length<=2048){remote=it;linkError=null}},singleLine=true,
+                label={Text("HTTPS 脚本链接")},modifier=Modifier.fillMaxWidth(),isError=linkError!=null)
+            linkError?.let { Text(it,color=colors.danger) }
         }},confirmButton={TextButton({
             val url=remote
             scope.launch {
-                saving=true
+                saving=true;linkError=null
                 val result=withContext(Dispatchers.IO) {runCatching {
                     library.parse(DesktopSourceHttp.readUserChosenScript(url))
                 }}
                 saving=false
                 result.onSuccess {items->showUrl=false;allowed="";pending=items}
-                    .onFailure {message=it.message?:"未读到音源。"}
+                    .onFailure {linkError=it.message?:"未读到音源。"}
             }
-        },enabled=!saving && remote.isNotBlank()){Text(if(saving)"读取中" else "下一步")}},
+        },enabled=!saving && remote.isNotBlank()){Text(if(saving)"读取中" else "读取并预览")}},
         dismissButton={TextButton({showUrl=false},enabled=!saving){Text("取消")}})
     export?.let { checked ->
         AlertDialog(onDismissRequest={if(!saving)export=null},title={Text("导出音源包")},
@@ -173,10 +185,28 @@ import java.awt.Frame
     }
     pending?.let { items ->
         val suggested=remember(items){DesktopSourceLibrary.suggestHosts(items)}
-        AlertDialog(onDismissRequest={if(!saving)pending=null},title={Text("确认音源访问范围")},
+        fun commit(activate:Boolean) {
+            val domains=allowed
+            scope.launch {
+                saving=true
+                val result=withContext(Dispatchers.IO) { runCatching {
+                    library.import(items,if(activate)DesktopSourceLibrary.parseHosts(domains) else emptySet(),activate)
+                } }
+                saving=false
+                result.onSuccess { imported ->
+                    pending=null
+                    message=when {
+                        imported==0 -> "这些音源已经导入，可在音源列表编辑权限。"
+                        activate -> "已导入并启用 $imported 个音源。"
+                        else -> "已保存 $imported 个音源。它们目前已停用，配置域名后才能启用。"
+                    }
+                }.onFailure { message=it.message ?: "没有保存音源。" }
+            }
+        }
+        AlertDialog(onDismissRequest={if(!saving)pending=null},title={Text("确认导入音源")},
             text={Column(Modifier.heightIn(max=386.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                 Text(items.take(5).joinToString("、") { it.name }+(if(items.size>5)" 等 ${items.size} 个音源" else ""))
-                Text("只授权你信任且有权使用的域名。脚本不能访问本地文件、局域网、其他域名，或自动跟随跳转。域名权限会用于本次导入的每份脚本。")
+                Text("可先保存为停用。要播放时，只授权你信任且有权使用的域名；脚本不能访问本地文件或未授权地址。")
                 if(suggested.isNotEmpty()) TextButton({
                     allowed=suggested.joinToString(", ")
                 }){Text("填入脚本内检测到的候选域名")}
@@ -184,17 +214,37 @@ import java.awt.Frame
                     Text("HTTPS 域名（用逗号或换行分隔）")
                 },leadingIcon={Icon(Icons.Rounded.Link,null)},maxLines=4)
             }},
-            confirmButton={TextButton({
-                scope.launch {
-                    saving=true
-                    val result=withContext(Dispatchers.IO) { runCatching { library.import(items,DesktopSourceLibrary.parseHosts(allowed)) } }
-                    saving=false
-                    result.onSuccess { imported -> pending=null;message=if(imported==0)"这些音源已经导入。" else "已导入 $imported 个音源。" }
-                        .onFailure { message=it.message ?: "没有保存音源。" }
-                }
-            },enabled=!saving && allowed.isNotBlank()){Text("授权并导入")}},
+            confirmButton={FlowRow(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                TextButton({commit(activate=false)},enabled=!saving){Text("先保存为停用")}
+                TextButton({commit(activate=true)},enabled=!saving && allowed.isNotBlank()){Text("授权并启用")}
+            }},
             dismissButton={TextButton({pending=null},enabled=!saving){Text("取消")}}
         )
+    }
+    editing?.let { source ->
+        val hints=remember(source){DesktopSourceLibrary.suggestHosts(listOf(PendingSource(source.name,"",source.code)))}
+        AlertDialog(onDismissRequest={if(!saving)editing=null},title={Text("配置音源权限")},
+            text={Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                Text(source.name,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Text("只允许主动批准的 HTTPS 域名。候选仅来自脚本文本，不代表已验证。")
+                if(hints.isNotEmpty()) TextButton({editHosts=hints.joinToString(", ")}) {Text("填入候选域名")}
+                OutlinedTextField(editHosts,{if(it.length<=4000)editHosts=it},Modifier.fillMaxWidth(),
+                    label={Text("域名，用逗号分开")},maxLines=4)
+            }},
+            confirmButton={TextButton({
+                val value=editHosts
+                scope.launch {
+                    saving=true
+                    val result=withContext(Dispatchers.IO) {runCatching {
+                        library.configure(source.script.id,DesktopSourceLibrary.parseHosts(value),true)
+                    }}
+                    saving=false
+                    result.onSuccess {editing=null;message="已保存授权并启用音源。"}
+                        .onFailure {message=it.message ?: "无法保存此权限。"}
+                }
+            },enabled=!saving && editHosts.isNotBlank()){Text("授权并启用")}},
+            dismissButton={TextButton({editing=null},enabled=!saving){Text("取消")}})
     }
     removing?.let { entry ->
         AlertDialog(onDismissRequest={removing=null},title={Text("移除音源？")},

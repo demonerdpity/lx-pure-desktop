@@ -157,7 +157,15 @@ internal fun renderPreview(directory: Path) {
                 val height=if(index%2==0)710 else 880
                 val scale=if(pane=="discover-200")2f else if(index%2==0)1f else 1.5f
                 val scene=ImageComposeScene(width,height,Density(scale)) {
-                    DesktopApp(session,null,null,null,host,null,proofPane=pane,proofCloud=ledger.view.value,proofSync=previewSync)
+                    LxPureTheme(ThemeMode.DARK) {
+                        Column(Modifier.fillMaxSize()) {
+                            DesktopTitleStrip(false,false,{},{},{},{})
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                DesktopApp(session,null,null,null,host,null,proofPane=pane,
+                                    proofCloud=ledger.view.value,proofSync=previewSync)
+                            }
+                        }
+                    }
                 }
                 try {
                     repeat(10) { pass->

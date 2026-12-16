@@ -14,6 +14,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.domain.model.MusicSource
@@ -30,6 +32,8 @@ import kotlinx.coroutines.withContext
     history:List<String> = emptyList(),onSaveSearch:(String)->Unit={},onClearSearch:()->Unit={}
 ) {
     val colors=LocalLxColors.current
+    val inputFocus=remember {FocusRequester()}
+    LaunchedEffect(Unit) {inputFocus.requestFocus()}
     var query by remember(seed){mutableStateOf(seed)}
     var scope by remember {mutableStateOf<MusicSource?>(null)}
     var results by remember {mutableStateOf<List<Track>>(emptyList())}
@@ -55,7 +59,7 @@ import kotlinx.coroutines.withContext
             Text("搜索",Modifier.weight(1f),style=MaterialTheme.typography.headlineLarge)
             if(onCatalogue!=null) TextButton({onCatalogue(query)}){Text("搜 QQ 音乐")}
         }
-        OutlinedTextField(query,{if(it.length<=240)query=it},modifier=Modifier.fillMaxWidth(),singleLine=true,
+        OutlinedTextField(query,{if(it.length<=240)query=it},modifier=Modifier.fillMaxWidth().focusRequester(inputFocus),singleLine=true,
             keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),keyboardActions=KeyboardActions(onSearch={submit()}),
             shape=RoundedCornerShape(28.dp),leadingIcon={Icon(Icons.Rounded.Search,null)},
             trailingIcon={if(query.isNotBlank()) TextButton(::submit){Text("搜索")}},label={Text("搜索本地及已同步曲目")})

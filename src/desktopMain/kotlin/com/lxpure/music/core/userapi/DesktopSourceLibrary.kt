@@ -39,7 +39,7 @@ internal class DesktopSourceLibrary(profile: Path) {
                 .forEach { runCatching { Files.deleteIfExists(it) } }
         }
     }
-    fun active() = state.value.asSequence().filter { it.enabled }.map { it.script }.toList()
+    fun active() = state.value.asSequence().filter { it.enabled && it.hosts.isNotEmpty() }.map { it.script }.toList()
 
     fun read(path: Path): List<PendingSource> {
         require(Files.isRegularFile(path,NOFOLLOW_LINKS)) {"只接受本机 .js／音源包文件。"}
@@ -78,11 +78,13 @@ internal class DesktopSourceLibrary(profile: Path) {
         return PendingSource(meta.name.take(60),meta.version.take(24),normalized)
     }
 
-    @Synchronized fun import(items: List<PendingSource>, hosts: Set<String>): Int {
+    @Synchronized fun import(items:List<PendingSource>,hosts:Set<String>,activate:Boolean=true):Int {
         require(items.isNotEmpty() && items.size<=30) {"一次最多导入 30 个音源。"}
-        require(hosts.isNotEmpty() && hosts.size<=24 && hosts.all(::admissibleHost)) {"请明确授权音源能访问的 HTTPS 域名。"}
+        require((hosts.isNotEmpty() || !activate) && hosts.size<=24 && hosts.all(::admissibleHost)) {
+            "请明确授权音源能访问的 HTTPS 域名。"
+        }
         val prior=state.value
-        val incoming=items.map { first -> StoredSource(first.name,first.raw,hosts) }.distinctBy { it.script.id }
+        val incoming=items.map { first -> StoredSource(first.name,first.raw,hosts,activate) }.distinctBy { it.script.id }
             .filter { item -> prior.none { it.script.id==item.script.id } }
         require(prior.size+incoming.size<=30) {"最多保存 30 个音源。"}
         if(incoming.isNotEmpty()) save(prior+incoming)
@@ -95,8 +97,19 @@ internal class DesktopSourceLibrary(profile: Path) {
         if(from !in list.indices || to !in list.indices) return
         val entry=list.removeAt(from);list.add(to,entry);save(list)
     }
-    @Synchronized fun enabled(id: String, active: Boolean) {
-        save(state.value.map { if(it.script.id==id) it.copy(enabled=active) else it })
+    @Synchronized fun enabled(id:String,active:Boolean) {
+        save(state.value.map { source->
+            if(source.script.id!=id) source else {
+                require(!active || source.hosts.isNotEmpty()) {"请先配置这个音源的授权域名。"}
+                source.copy(enabled=active)
+            }
+        })
+    }
+    @Synchronized fun configure(id:String,hosts:Set<String>,activate:Boolean) {
+        require((hosts.isNotEmpty() || !activate) && hosts.size<=24 && hosts.all(::admissibleHost)) {
+            "请先明确授权音源可访问的 HTTPS 域名。"
+        }
+        save(state.value.map { if(it.script.id==id) it.copy(hosts=hosts,enabled=activate) else it })
     }
     @Synchronized fun remove(id: String) { save(state.value.filter { it.script.id!=id }) }
     private fun load():List<StoredSource> {

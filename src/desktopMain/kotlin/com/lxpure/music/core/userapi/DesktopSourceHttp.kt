@@ -30,11 +30,13 @@ internal object DesktopSourceHttp : ScriptRequest {
     private val mediaHttp = client(25_000)
     private val seekableHttp = client(3_200)
     private val documentHttp = client(7_500)
+    private val importHttp = client(16_000,5_000,9_000)
     private const val MAX_BODY = 135_000L
     private const val MAX_AUDIO_BYTES = 180_000_000L
-    private fun client(timeout: Long) = OkHttpClient.Builder().callTimeout(timeout, TimeUnit.MILLISECONDS)
-        .connectTimeout(minOf(1_500,timeout),TimeUnit.MILLISECONDS)
-        .readTimeout(minOf(4_500,timeout),TimeUnit.MILLISECONDS)
+    private fun client(timeout:Long,connect:Long=minOf(1_500,timeout),read:Long=minOf(4_500,timeout)) =
+        OkHttpClient.Builder().callTimeout(timeout,TimeUnit.MILLISECONDS)
+        .connectTimeout(connect,TimeUnit.MILLISECONDS)
+        .readTimeout(read,TimeUnit.MILLISECONDS)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .proxy(Proxy.NO_PROXY)
         .dns(object:Dns {
@@ -117,14 +119,30 @@ internal object DesktopSourceHttp : ScriptRequest {
         }
     }
 
-    /** Called only by an explicit URL-import dialog; never runs the downloaded script. */
+    /** User-requested import only. Read bounded text, do not evaluate the downloaded program. */
     fun readUserChosenScript(address:String):String {
-        val parsed=runCatching { URI(address.trim()) }.getOrNull() ?: error("请输入有效的 HTTPS 脚本链接。")
-        val host=parsed.host?.lowercase(Locale.ROOT) ?: error("请输入有效的 HTTPS 脚本链接。")
-        val target=permittedSourceUri(parsed.toString(),setOf(host)) ?: error("只支持 HTTPS 公网链接，不允许用户名、IP 或其他端口。")
+        val target=desktopScriptImportAddress(address)
+        val request=Request.Builder().url(target.toString().toHttpUrl())
+            .header("Accept","text/plain, application/javascript, application/json, application/octet-stream;q=0.8").get().build()
         return try {
-            readDocument(target,LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES, null).decodeToString(throwOnInvalidSequence=true)
-        } catch (_:Exception) { error("无法读取脚本。请检查链接、网络或尝试从本地文件导入。") }
+            importHttp.newCall(request).execute().use { reply ->
+                val body=reply.body
+                val mime=body?.contentType()?.let {it.type+"/"+it.subtype}
+                val size=body?.contentLength() ?: 0
+                validateDesktopScriptDocument(reply.code,mime,size) {
+                    body?.byteStream()?.use { stream -> stream.readNBytes(LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES+1) }
+                    ?: byteArrayOf()
+                }
+            }
+        } catch (error:java.net.SocketTimeoutException) {
+            throw DesktopScriptImportFailure("读取音源超时。可检查网络，或将原始 .js 下载后用「从文件导入」。")
+        } catch (error:javax.net.ssl.SSLException) {
+            throw DesktopScriptImportFailure("链接的 HTTPS 证书无法验证。未下载脚本，请改用可信文件。")
+        } catch (error:java.net.UnknownHostException) {
+            throw DesktopScriptImportFailure("无法解析音源下载域名，或地址不是公网。可改用本机文件。")
+        } catch (error:java.io.IOException) {
+            throw DesktopScriptImportFailure("无法访问音源链接。可检查网络，或用「从文件导入」。")
+        }
     }
     fun readApprovedImage(address:String,approved:Set<String>):ByteArray? =
         permittedSourceUri(address,approved)?.let { url ->
