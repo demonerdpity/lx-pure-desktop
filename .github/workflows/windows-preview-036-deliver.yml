@@ -1,0 +1,60 @@
+name: 'Publish verified Windows 0.3.6 preview EXE'
+on:
+  push:
+    branches: ["ci/kotlin-desktop-parity"]
+    paths: ['.github/workflows/windows-preview-036-deliver.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: lx-preview-036-deliver
+  cancel-in-progress: false
+jobs:
+  deliver-exact-preview:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/kotlin-desktop-parity' && contains(github.event.head_commit.message, '[publish-preview-0.3.6]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify migration-run provenance and upload only the exact Windows executable
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_RUN: "49786234436"
+          VERIFY_HEAD: db6b163015d4cc34052fb5bdc0b77136c1c2c2d9
+          VERIFY_EXE_SHA256: 690555aff46a97af9f38ce5d3950370683b149d9d00881aa14d00422656556d3
+          VERIFY_EXE_SIZE: "101157888"
+        run: |
+          set -euo pipefail
+          tag=v0.3.6-preview
+          exe=LXPureDeskKotlin-0.3.6.exe
+          asset=LXPureDesk-0.3.6-win-x64-Setup.exe
+          root="$(mktemp -d)"
+          cd "$root"
+          proof="$(gh run view "$VERIFY_RUN" -R "$GITHUB_REPOSITORY" --json headSha,conclusion,headBranch --jq '.headSha+" "+.conclusion+" "+.headBranch')"
+          test "$proof" = "$VERIFY_HEAD success ci/kotlin-desktop-parity"
+          gh run download "$VERIFY_RUN" -R "$GITHUB_REPOSITORY" -n kotlin-windows-pilot-evidence -D artifact
+          mapfile -t files < <(find artifact -type f -name "$exe")
+          test "${#files[@]}" -eq 1
+          test "$(stat -c '%s' "${files[0]}")" = "$VERIFY_EXE_SIZE"
+          printf '%s  %s\n' "$VERIFY_EXE_SHA256" "${files[0]}" | sha256sum --check --status
+          install -m 0644 "${files[0]}" "$root/$asset"
+          if previous_tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type+" "+.object.sha' 2>/dev/null)"; then
+            test "$previous_tag" = "commit $VERIFY_HEAD"
+          fi
+          if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            cat > notes.md <<'EOF'
+          Windows x64 预览版，未做代码签名，不是正式版本。安装包自带 Java，无需另装。
+
+          此版修复旧 Kotlin 预览安装目录会清理资料的问题。先完全退出旧版（包括托盘），不要先卸旧版，再运行新版 Setup。两个安装身份独立；首次打开新版会把现有资料校验复制到独立用户目录。已在隔离 Windows 验证迁移和卸载不删除新版资料。
+
+          只想试播放：打开新版后，进入「音乐库 → 本地音乐 → 打开本地音频」，选择本机的 MP3、FLAC 或 WAV。不用先配置音源或同步。
+          EOF
+            gh release create "$tag" "$root/$asset" -R "$GITHUB_REPOSITORY" --target "$VERIFY_HEAD" --prerelease --latest=false --title '轻雪音乐桌面 0.3.6 · Windows 预览版' --notes-file notes.md
+          fi
+          test "$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets --jq ".isDraft|tostring")" = false
+          test "$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq '.isPrerelease|tostring')" = true
+          public="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset"
+          curl --fail --silent --show-error --location --retry 3 --max-time 150 --output public.exe "$public"
+          test "$(stat -c '%s' public.exe)" = "$VERIFY_EXE_SIZE"
+          printf '%s  %s\n' "$VERIFY_EXE_SHA256" public.exe | sha256sum --check --status
+          printf 'Verified public unsigned preview EXE: %s\nSetup SHA-256: %s\n' "$public" "$VERIFY_EXE_SHA256"
