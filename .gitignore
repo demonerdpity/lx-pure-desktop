@@ -1,0 +1,8 @@
+.gradle/
+.kotlin/
+build/
+out/
+.idea/
+*.iml
+*.log
+native/vendor/miniaudio.h

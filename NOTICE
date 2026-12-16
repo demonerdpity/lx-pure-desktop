@@ -1,0 +1,10 @@
+LX Pure Desk feasibility branch
+
+Parts of the original Kotlin Android code are derived from the Apache-2.0-licensed LX Pure project:
+https://github.com/4everwrf/lx-pure
+Reference version: the 1.1.19 update in https://github.com/demonerdpity/lx-pure/commit/48291c1c9c3495992987820ba17ed06d888f263d
+Exact verified Android Git tree: 395b611f4910dfe73ca617beb5d6b0fc5c175fe0
+
+The imported Kotlin sources retain their original package and design. Changes for keyboard,
+desktop layout, media, storage or platform rendering are explicitly tracked in this branch.
+No bundled provider scripts, network credentials, or user music are included.

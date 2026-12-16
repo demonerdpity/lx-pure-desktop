@@ -1,0 +1,53 @@
+import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+plugins {
+    kotlin("multiplatform") version "2.1.21"
+    kotlin("plugin.compose") version "2.1.21"
+    kotlin("plugin.serialization") version "2.1.21"
+    id("org.jetbrains.compose") version "1.8.2"
+}
+version = "0.3.0"
+kotlin {
+    jvm("desktop")
+    jvmToolchain(17)
+    sourceSets {
+        commonMain.dependencies {
+            implementation(compose.runtime)
+            implementation(compose.foundation)
+            implementation(compose.ui)
+            implementation(compose.material3)
+            implementation(compose.materialIconsExtended)
+            implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+        }
+        val desktopMain by getting {
+            dependencies {
+                implementation(compose.desktop.currentOs)
+                implementation("net.java.dev.jna:jna:5.17.0")
+                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
+            }
+        }
+        val desktopTest by getting {
+            dependencies { implementation(kotlin("test-junit")) }
+        }
+    }
+}
+compose.desktop {
+    application {
+        from(kotlin.targets["desktop"])
+        mainClass = "com.lxpure.desktop.MainKt"
+        nativeDistributions {
+            targetFormats(TargetFormat.Exe)
+            appResourcesRootDir.set(project.layout.projectDirectory.dir("build/desktop-resources"))
+            packageName = "LXPureDeskCompose"
+            packageVersion = "0.3.0"
+            vendor = "LX Pure Desk contributors"
+            modules("java.desktop", "java.logging", "java.net.http", "java.sql", "jdk.crypto.ec", "jdk.unsupported")
+            windows {
+                perUserInstall = true
+                dirChooser = false
+                menuGroup = "LX Pure Desk"
+                shortcut = false
+            }
+        }
+    }
+}

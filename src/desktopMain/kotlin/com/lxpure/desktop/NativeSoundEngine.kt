@@ -1,0 +1,58 @@
+package com.lxpure.desktop
+
+import com.sun.jna.Library
+import com.sun.jna.Native
+import com.sun.jna.Pointer
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.io.path.absolutePathString
+
+internal interface NativeAudioApi: Library {
+    fun lx_audio_abi(): Int
+    fun lx_audio_new(silent: Int): Pointer?
+    fun lx_audio_free(audio: Pointer)
+    fun lx_audio_open(audio: Pointer, path: String): Int
+    fun lx_audio_play(audio: Pointer): Int
+    fun lx_audio_pause(audio: Pointer): Int
+    fun lx_audio_rate(audio: Pointer): Int
+    fun lx_audio_channels(audio: Pointer): Int
+    fun lx_audio_length(audio: Pointer): Long
+    fun lx_audio_position(audio: Pointer): Long
+    fun lx_audio_seek(audio: Pointer, ms: Long): Int
+    fun lx_audio_ended(audio: Pointer): Int
+    fun lx_audio_volume(audio: Pointer, v: Float)
+}
+
+internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
+    private val api by lazy {
+        val library = System.mapLibraryName("lxaudio")
+        val fromPackage = System.getProperty("compose.application.resources.dir")
+            ?.let { Path.of(it).resolve(library) }
+        val fromBuild = Path.of("build","native",library)
+        val file = sequenceOf(fromPackage,fromBuild).filterNotNull().firstOrNull { Files.isRegularFile(it) }
+            ?: error("找不到本机音频组件")
+        Native.load(file.absolutePathString(),NativeAudioApi::class.java,
+            mapOf(Library.OPTION_STRING_ENCODING to "UTF-8")).also { require(it.lx_audio_abi()==1) }
+    }
+    private var pointer: Pointer?=null
+    private fun current() = pointer ?: (api.lx_audio_new(if(silent)1 else 0)
+        ?: error("找不到可用的本机输出设备")).also { pointer=it }
+    @Synchronized fun open(path: Path): Long {
+        require(Files.isRegularFile(path)) { "音频文件不存在" }
+        val item=current()
+        check(api.lx_audio_open(item,path.absolutePathString())==0) { "无法打开音频（当前验证 WAV / MP3 / FLAC）" }
+        return api.lx_audio_length(item)
+    }
+    @Synchronized fun play() = check(api.lx_audio_play(current())==0) { "无法播放音频" }
+    @Synchronized fun pause() { pointer?.let(api::lx_audio_pause) }
+    @Synchronized fun seek(ms: Long) = check(api.lx_audio_seek(current(),ms.coerceAtLeast(0))==0) { "无法跳转音频" }
+    @Synchronized fun position(): Long=pointer?.let(api::lx_audio_position)?:0
+    @Synchronized fun rate(): Int=pointer?.let(api::lx_audio_rate)?:0
+    @Synchronized fun ended(): Boolean=pointer?.let { api.lx_audio_ended(it)!=0 }?:false
+    @Synchronized fun volume(value: Float) { pointer?.let { api.lx_audio_volume(it,value.coerceIn(0f,1f)) } }
+    @Synchronized override fun close() {
+        val p=pointer
+        pointer=null
+        if(p!=null) api.lx_audio_free(p)
+    }
+}

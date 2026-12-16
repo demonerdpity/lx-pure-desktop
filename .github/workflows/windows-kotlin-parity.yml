@@ -1,0 +1,59 @@
+name: "Kotlin desktop Windows pilot"
+on:
+  push:
+    branches: ["ci/kotlin-desktop-parity"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    if: github.ref == 'refs/heads/ci/kotlin-desktop-parity'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961  # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c  # v5
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Verify native audio engine on Windows
+        shell: pwsh
+        run: ./tools/build-native-windows.ps1
+      - name: Run actual Kotlin entry point against synthetic FLAC
+        shell: pwsh
+        run: gradle --no-daemon --console=plain run "--args=--audio-smoke build/native/24-bit-fixture.flac"
+      - name: Render original mobile components with Windows Skia
+        shell: pwsh
+        run: gradle --no-daemon --console=plain run "--args=--render-preview build/windows-frames"
+      - name: Build the Windows per-user pilot installer
+        shell: pwsh
+        run: |
+          $candle = 'C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          if (Test-Path $candle) { $env:PATH = "$candle;$env:PATH" }
+          gradle --no-daemon --console=plain createDistributable packageExe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $setups = Get-ChildItem build/compose/binaries/main/exe/*.exe
+          if ($setups.Count -ne 1) { throw 'Expected exactly one installer' }
+          $installer = $setups[0]
+          "$($installer.Name) $($installer.Length) bytes" | Set-Content build/windows-installer-size.txt
+          (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLower() | Add-Content build/windows-installer-size.txt
+          if ($installer.Length -gt 200000000) { throw 'Installer exceeded 200 MB target' }
+      - name: Sample packaged app in the hosted Windows session
+        shell: pwsh
+        run: ./tools/sample-windows-tray.ps1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        if: always()
+        with:
+          name: kotlin-windows-pilot-evidence
+          if-no-files-found: warn
+          retention-days: 5
+          path: |
+            build/windows-frames/*.png
+            build/windows-installer-size.txt
+            build/compose/binaries/main/exe/*.exe
