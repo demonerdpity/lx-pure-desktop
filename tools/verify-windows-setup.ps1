@@ -62,22 +62,30 @@ public static class LxTestWindowsInstaller {
     [DllImport("msi.dll", EntryPoint="MsiGetProductInfoExW", CharSet=CharSet.Unicode, ExactSpelling=true)]
     public static extern uint Read(string productCode, string userSid, uint context, string propertyName,
         StringBuilder value, ref uint length);
+
+    // A typed PowerShell string argument can turn its null into an empty string.
+    // Call the MSI APIs here so a native null actually means the current-user scope.
+    public static uint Scope(string product, uint filter) {
+        var returned = new StringBuilder(39);
+        uint context;
+        uint status = Enumerate(product, null, filter, 0, returned, out context, IntPtr.Zero, IntPtr.Zero);
+        if (status == 259 || status == 1605) return 0;
+        if (status != 0 || !String.Equals(returned.ToString(),product,StringComparison.OrdinalIgnoreCase))
+            throw new System.ComponentModel.Win32Exception((int)status,"Exact MSI scope check failed ("+status+")");
+        return context;
+    }
+    public static string Value(string product, uint context, string property) {
+        var value = new StringBuilder(512);
+        uint chars = (uint)value.Capacity;
+        return Read(product,null,context,property,value,ref chars)==0 ? value.ToString() : "";
+    }
 }
 '@
 function Get-InstallContext([string]$code,[uint32]$scope) {
-    $found=[Text.StringBuilder]::new(39)
-    [uint32]$context=0
-    $status=[LxTestWindowsInstaller]::Enumerate($code,$null,$scope,0,$found,[ref]$context,[IntPtr]::Zero,[IntPtr]::Zero)
-    if($status -eq 259 -or $status -eq 1605) {return 0}
-    if($status -ne 0 -or $found.ToString() -ne $code) {throw "MSI scope query failed ($status)"}
-    return $context
+    return [LxTestWindowsInstaller]::Scope($code,$scope)
 }
 function Read-MsiValue([string]$code,[uint32]$scope,[string]$key) {
-    $buf=[Text.StringBuilder]::new(512)
-    [uint32]$length=$buf.Capacity
-    $status=[LxTestWindowsInstaller]::Read($code,$null,$scope,$key,$buf,[ref]$length)
-    if($status -eq 0) {return $buf.ToString()}
-    return ''
+    return [LxTestWindowsInstaller]::Value($code,$scope,$key)
 }
 function Find-ProductCode([string]$installLog,[string]$appName) {
     if(-not (Test-Path $installLog -PathType Leaf)) {return $null}
