@@ -120,6 +120,30 @@ fun main(args: Array<String>) {
         return
     }
 
+    if(args.firstOrNull()=="--ci-preview-upgraded-profile-smoke") {
+        require(args.size==2 && Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
+            System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
+        DesktopSyncHost().use { host ->
+            check(host.ledger.view.value.lists.any { it.id=="lx_ci_migrated_synthetic" && it.name=="LX_SYNTHETIC_MIGRATION" })
+            val previous=host.playbackStore.load()
+            check(previous.queue.getOrNull(previous.queueIndex)?.id=="wy_bench-fixture")
+            check(previous.recent.any {it.id=="wy_bench-fixture"} && previous.noAutoStart)
+        }
+        runBlocking {
+            DesktopSession(silent=true).use { session ->
+                session.open(listOf(Path.of(args[1])))
+                check(session.state.value.isPlaying && session.state.value.currentTrack?.isLocal==true)
+                withTimeout(4_500) {while(session.progress.value.positionMs<400) delay(40)}
+                session.seek(1_500).join()
+                withTimeout(4_000) {while(session.progress.value.positionMs<1_500) delay(40)}
+                session.toggle().join()
+                check(!session.state.value.isPlaying)
+            }
+        }
+        println("PASS upgraded packaged launcher decrypted 0.3.6 synthetic profile and played, sought and paused local FLAC.")
+        return
+    }
+
     if(args.contentEquals(arrayOf("--ci-migrated-profile-smoke"))) {
         require(Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
             System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")

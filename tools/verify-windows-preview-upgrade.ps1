@@ -1,0 +1,220 @@
+param(
+    [Parameter(Mandatory=$true)][string]$Previous,
+    [Parameter(Mandatory=$true)][string]$Next
+)
+$ErrorActionPreference='Stop'
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Upgrade proof is restricted to disposable GitHub-hosted Windows machines.'
+}
+$previousFile=(Resolve-Path -LiteralPath $Previous).Path
+$nextFile=(Resolve-Path -LiteralPath $Next).Path
+if([IO.Path]::GetFileName($previousFile) -ne 'LXPureDeskKotlin-0.3.6.exe' -or
+   [IO.Path]::GetFileName($nextFile) -ne 'LXPureDeskKotlin-0.3.7.exe') {
+    throw 'Unexpected installer names.'
+}
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LxTestWindowsInstaller {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, EntryPoint="LoadLibraryExW", ExactSpelling=true)]
+    static extern IntPtr LoadAsData(string file, IntPtr reserved, uint flags);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, EntryPoint="FindResourceW", ExactSpelling=true)]
+    static extern IntPtr Find(IntPtr binary, string name, IntPtr kind);
+    [DllImport("kernel32.dll", EntryPoint="LoadResource", ExactSpelling=true)]
+    static extern IntPtr LoadResource(IntPtr binary, IntPtr resource);
+    [DllImport("kernel32.dll", EntryPoint="SizeofResource", ExactSpelling=true)]
+    static extern uint Size(IntPtr binary, IntPtr resource);
+    [DllImport("kernel32.dll", EntryPoint="LockResource", ExactSpelling=true)]
+    static extern IntPtr Bytes(IntPtr loaded);
+    [DllImport("kernel32.dll", EntryPoint="FreeLibrary", ExactSpelling=true)]
+    static extern bool FreeLibrary(IntPtr binary);
+
+    // OpenJDK's MSI wrapper stores the GUID in the named RCDATA entry "product_code".
+    // LOAD_LIBRARY_AS_DATAFILE reads the resources without running the installer.
+    public static string SetupProductCode(string binary) {
+        IntPtr handle = LoadAsData(binary, IntPtr.Zero, 2);
+        if (handle == IntPtr.Zero) return null;
+        try {
+            IntPtr found = Find(handle, "product_code", new IntPtr(10));
+            if (found == IntPtr.Zero) return null;
+            uint length = Size(handle, found);
+            if (length < 36 || length > 80) return null;
+            IntPtr loaded = LoadResource(handle, found);
+            if (loaded == IntPtr.Zero) return null;
+            IntPtr ptr = Bytes(loaded);
+            if (ptr == IntPtr.Zero) return null;
+            var value = new byte[length];
+            Marshal.Copy(ptr,value,0,(int)length);
+            Guid result;
+            return Guid.TryParse(Encoding.UTF8.GetString(value).TrimEnd('\0').Trim(), out result)
+                ? result.ToString("B").ToUpperInvariant() : null;
+        } finally { FreeLibrary(handle); }
+    }
+
+    [DllImport("msi.dll", EntryPoint="MsiEnumProductsExW", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    public static extern uint Enumerate(string productCode, string userSid, uint context, uint index,
+        StringBuilder returnedCode, out uint returnedContext, IntPtr returnedSid, IntPtr sidLength);
+    [DllImport("msi.dll", EntryPoint="MsiGetProductInfoExW", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    public static extern uint Read(string productCode, string userSid, uint context, string propertyName,
+        StringBuilder value, ref uint length);
+
+    // A typed PowerShell string argument can turn its null into an empty string.
+    // Call the MSI APIs here so a native null actually means the current-user scope.
+    public static uint Scope(string product, uint filter) {
+        var returned = new StringBuilder(39);
+        uint context;
+        uint status = Enumerate(product, null, filter, 0, returned, out context, IntPtr.Zero, IntPtr.Zero);
+        if (status == 259 || status == 1605) return 0;
+        if (status != 0 || !String.Equals(returned.ToString(),product,StringComparison.OrdinalIgnoreCase))
+            throw new System.ComponentModel.Win32Exception((int)status,"Exact MSI scope check failed ("+status+")");
+        return context;
+    }
+    public static string Value(string product, uint context, string property) {
+        var value = new StringBuilder(512);
+        uint chars = (uint)value.Capacity;
+        return Read(product,null,context,property,value,ref chars)==0 ? value.ToString() : "";
+    }
+}
+'@
+
+function Get-Scope($code,[uint32]$filter) { [LxTestWindowsInstaller]::Scope($code,$filter) }
+function Run-Setup([string]$binary) {
+    $log=Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($binary)+'.upgrade-test.log')
+    $p=Start-Process -FilePath $binary -ArgumentList @('/quiet','/norestart','/l*v',('"{0}"' -f $log)) -PassThru
+    if(-not $p.WaitForExit(90000)) {
+        Stop-Process -Id $p.Id -Force
+        throw 'Installer did not exit within the isolated test limit.'
+    }
+    if($p.ExitCode -ne 0) { throw "Setup returned $($p.ExitCode)." }
+}
+function Require-PerUser($code) {
+    $scope=Get-Scope $code 3
+    if($scope -notin @(1,2) -or (Get-Scope $code 4) -ne 0) { throw 'Expected a per-user-only registration.' }
+    return $scope
+}
+function Remove-ExactEphemeralProduct($code) {
+    if((Get-Scope $code 3) -notin @(1,2)) { return }
+    if((Get-Scope $code 4) -ne 0) { throw 'Will not touch machine-wide software.' }
+    $remove=Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/x',$code,'/quiet','/norestart') -PassThru
+    if(-not $remove.WaitForExit(75000) -or $remove.ExitCode -ne 0 -or (Get-Scope $code 3) -ne 0) {
+        throw 'Could not remove the exact synthetic installation.'
+    }
+}
+
+if((Get-FileHash -LiteralPath $previousFile -Algorithm SHA256).Hash -ne '690555aff46a97af9f38ce5d3950370683b149d9d00881aa14d00422656556d3') {
+    throw 'Previously delivered Setup hash did not match the sealed original.'
+}
+$old=[LxTestWindowsInstaller]::SetupProductCode($previousFile)
+$new=[LxTestWindowsInstaller]::SetupProductCode($nextFile)
+if(-not $old -or -not $new -or $old -eq $new) { throw 'Ambiguous installer product identities.' }
+if((Get-Scope $old 3) -ne 0 -or (Get-Scope $old 4) -ne 0 -or (Get-Scope $new 3) -ne 0 -or (Get-Scope $new 4) -ne 0) {
+    throw 'This disposable test did not start with a fresh Windows installation.'
+}
+$profileDirectory=Join-Path $env:LOCALAPPDATA 'LXPureDeskData\compose-v1'
+if(Test-Path -LiteralPath $profileDirectory) { throw 'A fresh isolated profile is required.' }
+$ledger=Join-Path $profileDirectory 'sync\playlists.v1.json'
+$playback=Join-Path $profileDirectory 'playback\playback.v1.protected'
+$marker=Join-Path $profileDirectory 'upgrade-keep-synthetic.txt'
+$fixture=(Resolve-Path build/native/24-bit-fixture.flac).Path
+$setupHash=(Get-FileHash -LiteralPath $nextFile -Algorithm SHA256).Hash.ToLower()
+function Hash-File([string]$path) {
+    if(-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw ('Synthetic file missing: '+[IO.Path]::GetFileName($path)) }
+    return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+}
+function Assert-FileHash([string]$path,[string]$expected) {
+    if((Hash-File $path) -ne $expected) { throw ('Synthetic profile bytes changed: '+[IO.Path]::GetFileName($path)) }
+}
+function Find-Launcher([string]$code,[uint32]$scope) {
+    $location=[LxTestWindowsInstaller]::Value($code,$scope,'InstallLocation')
+    $options=@(Join-Path $env:LOCALAPPDATA 'LXPureDeskKotlin\LXPureDeskKotlin.exe')
+    $options+=Join-Path $env:LOCALAPPDATA 'Programs\LXPureDeskKotlin\LXPureDeskKotlin.exe'
+    if($location) { $options+=Join-Path $location 'LXPureDeskKotlin.exe' }
+    $local=[IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\')+'\'
+    $launcher=$options | Where-Object {
+        [IO.Path]::GetFullPath($_).StartsWith($local,[StringComparison]::OrdinalIgnoreCase) -and
+        (Test-Path -LiteralPath $_ -PathType Leaf)
+    } | Select-Object -First 1
+    if(-not $launcher) { throw 'The installed current-user launcher was not found.' }
+    return $launcher
+}
+function Test-Tray([string]$launcher,[string]$save,[bool]$budget) {
+    $env:LX_BENCH_INSTALLED_EXE=$launcher
+    & "$PSScriptRoot/sample-windows-tray.ps1" | Out-Host
+    $bench=Get-Content -LiteralPath build/windows-memory.json -Raw | ConvertFrom-Json
+    if($bench.result -ne 'pass-tray') { throw 'The real installed tray playback did not complete.' }
+    if($budget -and ($bench.targetsPassed -ne $true -or $null -eq $bench.steadyHostCpuP95Percent)) {
+        throw 'The preview did not meet the 200 MB steady / 350 MB peak targets or the CPU sample was missing.'
+    }
+    Copy-Item -LiteralPath build/windows-memory.json -Destination $save
+    return $bench
+}
+try {
+    Run-Setup $previousFile
+    $oldScope=Require-PerUser $old
+    if([LxTestWindowsInstaller]::Value($old,$oldScope,'VersionString') -ne '0.3.6') { throw 'Wrong old installer version.' }
+    $oldLauncher=Find-Launcher $old $oldScope
+    [void](New-Item -Path (Split-Path -Parent $ledger) -ItemType Directory -Force)
+    $data=@{snapshot=@{defaultList=@();loveList=@();userList=@(@{id='lx_ci_migrated_synthetic';name='LX_SYNTHETIC_MIGRATION';list=@()})}}
+    [IO.File]::WriteAllText($ledger,($data|ConvertTo-Json -Compress -Depth 10))
+    [IO.File]::WriteAllText($marker,'synthetic separate profile marker, no user data')
+    $oldStats=Test-Tray $oldLauncher 'build/windows-memory-0.3.6.json' $false
+    $ledgerHash=Hash-File $ledger
+    $playbackHash=Hash-File $playback
+    $markerHash=Hash-File $marker
+    Write-Host 'PASS exact previously delivered 0.3.6 created the real encrypted playback profile on Windows'
+
+    Run-Setup $nextFile
+    $newScope=Require-PerUser $new
+    if((Get-Scope $old 3) -ne 0 -or (Get-Scope $old 4) -ne 0) { throw 'The old product remained installed after the in-place upgrade.' }
+    if([LxTestWindowsInstaller]::Value($new,$newScope,'VersionString') -ne '0.3.7') { throw 'Wrong new installer version.' }
+    Assert-FileHash $ledger $ledgerHash
+    Assert-FileHash $playback $playbackHash
+    Assert-FileHash $marker $markerHash
+    Write-Host 'PASS actual 0.3.6 to 0.3.7 in-place Windows upgrade; only one per-user product; prior profile bytes intact'
+
+    $launcher=Find-Launcher $new $newScope
+    if([IO.Path]::GetFullPath($launcher) -ne [IO.Path]::GetFullPath($oldLauncher)) { throw 'The installer changed the existing launcher path.' }
+    $env:LX_CI_SYNTHETIC='1'
+    $smoke=Start-Process -FilePath $launcher -ArgumentList @('--ci-preview-upgraded-profile-smoke', ('"{0}"' -f $fixture)) -PassThru
+    if(-not $smoke.WaitForExit(45000)) {
+        Stop-Process -Id $smoke.Id -Force
+        throw 'Upgraded app could not finish playback/profile test.'
+    }
+    if($smoke.ExitCode -ne 0) { throw "Upgraded launcher returned $($smoke.ExitCode)." }
+    Assert-FileHash $ledger $ledgerHash
+    Assert-FileHash $playback $playbackHash
+    Assert-FileHash $marker $markerHash
+    Write-Host 'PASS the installed 0.3.7 launcher decrypted the genuine 0.3.6 profile, played a local FLAC, sought and paused'
+
+    $menu=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)) 'LX Pure Desk'
+    $links=@(Get-ChildItem -LiteralPath $menu -Filter '*.lnk' -ErrorAction SilentlyContinue)
+    $shell=New-Object -ComObject WScript.Shell
+    if($links.Count -ne 1 -or [IO.Path]::GetFullPath($shell.CreateShortcut($links[0].FullName).TargetPath) -ne [IO.Path]::GetFullPath($launcher)) {
+        throw 'Start menu does not point uniquely to the new executable.'
+    }
+    $nextStats=Test-Tray $launcher 'build/windows-memory-0.3.7.json' $true
+    $finalPlaybackHash=Hash-File $playback
+    Remove-ExactEphemeralProduct $new
+    Assert-FileHash $ledger $ledgerHash
+    Assert-FileHash $playback $finalPlaybackHash
+    Assert-FileHash $marker $markerHash
+    Assert-FileHash $nextFile $setupHash
+    Write-Host 'PASS preview tray playback; exact uninstall retained the independent profile'
+
+    [ordered]@{
+        preview='0.3.7'; upgradeFrom='0.3.6'; scope='current Windows user'; setupSha256=$setupHash
+        retainedExactProfile=$true; decryptedOldProfile=$true; localFlacPlaySeekPause=$true
+        startMenuIntact=$true; uninstallKeepsIndependentProfile=$true
+        oldSteadyBytes=$oldStats.steadyPrivateWorkingSetP95Bytes; oldPeakBytes=$oldStats.sampledPeakPrivateWorkingSetBytes
+        steadyBytes=$nextStats.steadyPrivateWorkingSetP95Bytes; peakBytes=$nextStats.sampledPeakPrivateWorkingSetBytes
+        cpuP95PercentOfHost=$nextStats.steadyHostCpuP95Percent
+        environment='GitHub-hosted Windows x64, synthetic FLAC and loopback Range fixture, silent sink, no physical game or account'
+    } | ConvertTo-Json | Set-Content build/windows-preview-proof.json -Encoding utf8
+    Get-Content -LiteralPath build/windows-preview-proof.json
+} finally {
+    Remove-Item Env:LX_CI_SYNTHETIC -ErrorAction SilentlyContinue
+    Remove-Item Env:LX_BENCH_INSTALLED_EXE -ErrorAction SilentlyContinue
+    Remove-ExactEphemeralProduct $new
+    Remove-ExactEphemeralProduct $old
+}

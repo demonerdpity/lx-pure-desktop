@@ -1,0 +1,113 @@
+name: 'Verified Windows 0.3.7 preview'
+on:
+  push:
+    branches: ["ci/windows-0.3.7-preview"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-preview:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-0.3.7-preview'
+    runs-on: windows-2025
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Compile and verify native FLAC and AAC decoding
+        shell: pwsh
+        run: ./tools/build-native-windows.ps1
+      - name: Run all Windows regressions with official loopback synchronization and synthetic data
+        shell: pwsh
+        run: ./tools/verify-windows-sync.ps1
+      - name: Verify real Kotlin M4A playback, Win32 hotkeys and Skia rendering
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath 'build/native/合成 AAC 样本.m4a' -Destination build/native/synthetic-e2e.m4a
+          gradle --no-daemon --console=plain run "--args=--m4a-smoke build/native/synthetic-e2e.m4a"
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+          gradle --no-daemon --console=plain run "--args=--hotkey-smoke"
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+          gradle --no-daemon --console=plain run "--args=--render-preview build/windows-preview-frames"
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build and seal the Windows x64 per-user Setup
+        shell: pwsh
+        run: |
+          $wix='C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          if(Test-Path $wix) { $env:PATH="$wix;$env:PATH" }
+          gradle --no-daemon --console=plain createDistributable packageExe
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+          $setups=@(Get-ChildItem build/compose/binaries/main/exe -File -Filter 'LXPureDeskKotlin-0.3.7.exe')
+          if($setups.Count -ne 1 -or $setups[0].Length -gt 200000000) { throw 'Missing Setup or installer over 200 MB.' }
+          $exe=$setups[0]
+          $stream=[IO.File]::OpenRead($exe.FullName)
+          try {
+              $bin=[IO.BinaryReader]::new($stream)
+              if($bin.ReadUInt16() -ne 0x5A4D) { throw 'Not a DOS/PE executable.' }
+              $stream.Position=0x3c
+              $header=$bin.ReadUInt32()
+              if($header -lt 0x40 -or $header -gt 1048576) { throw 'Invalid PE header.' }
+              $stream.Position=$header
+              if($bin.ReadUInt32() -ne 0x4550 -or $bin.ReadUInt16() -ne 0x8664) { throw 'Setup is not x64.' }
+          } finally { $stream.Dispose() }
+          $signature=(Get-AuthenticodeSignature -LiteralPath $exe.FullName).Status.ToString()
+          if($signature -ne 'NotSigned') { throw 'Unexpected preview signature status.' }
+          [ordered]@{
+            file=$exe.Name; bytes=$exe.Length; sha256=(Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLower()
+            signature=$signature; architecture='Windows x64'; source=$env:GITHUB_SHA
+          } | ConvertTo-Json | Set-Content build/windows-preview-installer.json -Encoding utf8
+          Get-Content -LiteralPath build/windows-preview-installer.json
+      - name: Verify actual in-place 0.3.6 upgrade, protected data, playback and resources
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $before=Join-Path $env:RUNNER_TEMP 'sealed-036-preview'
+          gh run download 49786234436 -R "$env:GITHUB_REPOSITORY" -n kotlin-windows-pilot-evidence -D $before
+          if($LASTEXITCODE) { throw 'The exact old Setup could not be downloaded.' }
+          Remove-Item Env:GH_TOKEN
+          $old=@(Get-ChildItem -LiteralPath $before -Recurse -File -Filter 'LXPureDeskKotlin-0.3.6.exe')
+          $new=@(Get-ChildItem -LiteralPath build/compose/binaries/main/exe -File -Filter 'LXPureDeskKotlin-0.3.7.exe')
+          if($old.Count -ne 1 -or $new.Count -ne 1) { throw 'Expected one old and one new installer.' }
+          & ./tools/verify-windows-preview-upgrade.ps1 -Previous $old[0].FullName -Next $new[0].FullName
+      - name: Prepare byte-for-byte exact preview download only after all gates pass
+        shell: pwsh
+        run: |
+          $candidate=Get-Content -LiteralPath build/windows-preview-installer.json -Raw | ConvertFrom-Json
+          $proof=Get-Content -LiteralPath build/windows-preview-proof.json -Raw | ConvertFrom-Json
+          if($candidate.sha256 -ne $proof.setupSha256 -or -not $proof.retainedExactProfile -or -not $proof.decryptedOldProfile) {
+             throw 'The proven installer and the downloadable payload do not match.'
+          }
+          [void](New-Item build/next-preview-delivery -ItemType Directory)
+          $download='build/next-preview-delivery/LXPureDeskKotlin-0.3.7-win-x64-Setup.exe'
+          Copy-Item -LiteralPath build/compose/binaries/main/exe/LXPureDeskKotlin-0.3.7.exe -Destination $download
+          if((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLower() -ne $candidate.sha256) { throw 'Setup delivery hash mismatch.' }
+          Write-Output ("Verified preview download: {0}, {1} B, SHA-256 {2}" -f $download,$candidate.bytes,$candidate.sha256)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: success()
+        with:
+          name: lx-pure-desk-0.3.7-windows-x64-preview
+          path: build/next-preview-delivery/LXPureDeskKotlin-0.3.7-win-x64-Setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: success()
+        with:
+          name: lx-pure-desk-0.3.7-preview-proof
+          path: |
+            build/windows-preview-installer.json
+            build/windows-preview-proof.json
+            build/windows-memory-0.3.6.json
+            build/windows-memory-0.3.7.json
+          if-no-files-found: error
+          retention-days: 7
