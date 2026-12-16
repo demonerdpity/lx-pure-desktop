@@ -212,7 +212,7 @@ internal class DesktopSession(
         val songs=files.distinct().take(250).mapNotNull(LocalMusicReader::track)
         guard.withLock {
             if (songs.isEmpty()) {
-                _notice.value="未选中可播放的 WAV、FLAC 或 MP3。"
+                _notice.value="未选中可播放的 ${LocalMusicReader.supportedDescription}。"
                 return@withLock
             }
             _localSongs.update { (it+songs).distinctBy(Track::id).take(2500) }

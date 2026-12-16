@@ -14,6 +14,7 @@
 #endif
 
 #include "lxaudio_range.inc"
+#include "lxaudio_mf.inc"
 
 typedef struct lx_audio {
     lx_r_vfs vfs;
@@ -24,6 +25,9 @@ typedef struct lx_audio {
     int use_context;
     int has_song;
     float volume;
+#ifdef _WIN32
+    wchar_t *mf_file;
+#endif
 } lx_audio;
 
 LX_EXPORT int lx_audio_abi(void) { return 1; }
@@ -45,6 +49,11 @@ LX_EXPORT lx_audio* lx_audio_new(int silent) {
     resources.decodedSampleRate = 0;
     resources.decodedChannels = 0;
     resources.jobThreadCount = 1;
+#ifdef _WIN32
+    resources.ppCustomDecodingBackendVTables = lx_mf_backends;
+    resources.customDecodingBackendCount = 1;
+    resources.pCustomDecodingBackendUserData = &p->mf_file;
+#endif
     if (lx_range_vfs_init(&p->vfs)!=MA_SUCCESS) {
         if (p->use_context)ma_context_uninit(&p->context);
         free(p);return NULL;
@@ -76,6 +85,9 @@ LX_EXPORT void lx_audio_free(lx_audio *p) {
     if (p->has_song) ma_sound_uninit(&p->song);
     ma_engine_uninit(&p->engine);
     ma_resource_manager_uninit(&p->resources);
+#ifdef _WIN32
+    free(p->mf_file);
+#endif
     if (p->use_context) ma_context_uninit(&p->context);
     free(p);
 }
@@ -84,11 +96,16 @@ LX_EXPORT void lx_audio_unload(lx_audio *p) {
     ma_engine_stop(&p->engine);
     if (p->has_song) { ma_sound_uninit(&p->song); p->has_song = 0; }
     p->vfs.read=NULL;p->vfs.opaque=NULL;p->vfs.length=0;
+#ifdef _WIN32
+    free(p->mf_file);p->mf_file=NULL;
+#endif
 }
 #ifdef _WIN32
 LX_EXPORT int lx_audio_open_w(lx_audio *p, const wchar_t *path) {
     if (!p || !path || !path[0]) return -1;
     lx_audio_unload(p);
+    const wchar_t *extension=wcsrchr(path,L'.');
+    if(extension && _wcsicmp(extension,L".m4a")==0)p->mf_file=_wcsdup(path);
     ma_result result = ma_sound_init_from_file_w(&p->engine, path,
         MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION, NULL, NULL, &p->song);
     p->has_song = (result == MA_SUCCESS);

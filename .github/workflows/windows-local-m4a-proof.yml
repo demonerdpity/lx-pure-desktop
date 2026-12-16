@@ -1,0 +1,36 @@
+name: 'Compile and verify Windows local AAC/M4A'
+on:
+  push:
+    branches: ["ci/windows-local-m4a"]
+permissions:
+  contents: read
+jobs:
+  m4a:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-local-m4a'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Compile Windows native audio and verify untouched FLAC plus new Media Foundation playback
+        shell: pwsh
+        run: ./tools/build-native-windows.ps1
+      - name: Run the actual Kotlin open-file and playback path on synthetic M4A
+        shell: pwsh
+        run: |
+          $m4a='build/native/合成 AAC 样本.m4a'
+          $arg='--m4a-smoke "{0}"' -f $m4a
+          gradle --no-daemon --console=plain run "--args=$arg"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run full Windows desktop regressions with the official isolated sync service
+        shell: pwsh
+        run: ./tools/verify-windows-sync.ps1

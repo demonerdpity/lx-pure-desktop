@@ -96,6 +96,25 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 fun main(args: Array<String>) {
+    if(args.firstOrNull()=="--m4a-smoke") {
+        require(Platform.isWindows() && args.size==2)
+        runBlocking {
+            val test=Path.of(args[1])
+            DesktopSession(silent=true).use { session ->
+                session.open(listOf(test))
+                check(session.state.value.currentTrack?.isLocal==true)
+                check(session.state.value.isPlaying)
+                check(session.state.value.durationMs in 3000..3400)
+                withTimeout(4500) {while(session.progress.value.positionMs<260) delay(50)}
+                session.seek(1550)
+                withTimeout(4500) {while(session.progress.value.positionMs<1480) delay(50)}
+                check(session.state.value.isPlaying)
+            }
+        }
+        println("PASS actual app open-file path, synthetic M4A queue/play/seek")
+        return
+    }
+
     if(args.contentEquals(arrayOf("--ci-migrated-profile-smoke"))) {
         require(Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
             System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
@@ -542,7 +561,7 @@ fun main(args: Array<String>) {
             val result=runCatching {session.scanLocalFolder(path)}
             scanning=false
             result.onSuccess { count->
-                alert=if(count==0)"未发现新的 WAV、FLAC 或 MP3。" else "已添加 $count 首本地音乐，不会上传到同步服务器。"
+                alert=if(count==0)"未发现新的 ${LocalMusicReader.supportedDescription} 音乐。" else "已添加 $count 首本地音乐，不会上传到同步服务器。"
             }.onFailure {alert="没有扫描到文件，请检查目录是否可读。"}
         }
     }
@@ -785,7 +804,7 @@ fun main(args: Array<String>) {
                             }
                             item {
                                 Text("本地音乐",Modifier.padding(top=12.dp,bottom=4.dp),style=MaterialTheme.typography.titleMedium)
-                                if(localTracks.isEmpty()) Text("尚未打开音频 · 支持 WAVE、FLAC、MP3 与同名 LRC。",color=lx.textSecondary)
+                                if(localTracks.isEmpty()) Text("尚未打开音频 · 支持 ${LocalMusicReader.supportedDescription} 与同名 LRC。",color=lx.textSecondary)
                                 if(filter.isNotBlank() && songs.isEmpty() && lists.isEmpty()) Text("没有匹配结果。",color=lx.textSecondary)
                             }
                             itemsIndexed(songs,key={ i,t -> t.id+"-"+i }) { i,t ->

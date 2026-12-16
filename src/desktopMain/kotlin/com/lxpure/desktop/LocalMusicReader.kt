@@ -3,6 +3,7 @@ package com.lxpure.desktop
 import com.lxpure.music.domain.model.ArtistParser
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
+import com.sun.jna.Platform
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.nio.ByteBuffer
@@ -21,7 +22,9 @@ import kotlin.io.path.nameWithoutExtension
 
 /** Reads only selected music paths. No automatic whole-device scan, symlink traversal or network. */
 internal object LocalMusicReader {
-    private val extensions=setOf("wav","mp3","flac")
+    private val basicExtensions=setOf("wav","mp3","flac")
+    val supportedDescription=if(Platform.isWindows())"WAV、FLAC、MP3、M4A（AAC）" else "WAV、FLAC、MP3"
+    private val extensions=if(Platform.isWindows()) basicExtensions+"m4a" else basicExtensions
     private const val MAX_FILES=2500
     private const val MAX_ENTRIES=22_000
     private const val MAX_GAP=6
