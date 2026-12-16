@@ -8,6 +8,19 @@ import kotlin.test.*
 import java.nio.file.Files
 
 class DesktopPlaybackStoreTest {
+    @Test fun neverReplacesAnExistingUnreadableProfileWithAnEmptyOne() {
+        val root=Files.createTempDirectory("lx-profile-guard")
+        try {
+            val cipher=root.resolve("playback.v1.protected")
+            val fingerprint="synthetic unreadable data, do not replace".encodeToByteArray()
+            Files.write(cipher,fingerprint)
+            DesktopSession(silent=true,store=DesktopPlaybackStore(root)).use { session ->
+                assertTrue(session.notice.value.orEmpty().contains("未改动"))
+            }
+            assertContentEquals(fingerprint,Files.readAllBytes(cipher))
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun restoresTrackOrderArtistPrivacyAndNoAutoplayConfiguration() {
         val root=Files.createTempDirectory("lxp-persist")
         try {

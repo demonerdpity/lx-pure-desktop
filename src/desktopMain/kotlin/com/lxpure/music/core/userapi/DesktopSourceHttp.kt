@@ -2,6 +2,12 @@ package com.lxpure.music.core.userapi
 
 import kotlinx.serialization.json.*
 import okhttp3.Dns
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import java.io.IOException
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -135,34 +141,54 @@ internal object DesktopSourceHttp : ScriptRequest {
         }
     }
 
-    /** Bounded staging for decode validation. A private temporary file, never persisted/synced as a user download. */
-    fun stage(candidate: ScriptCandidate, directory: Path): Path? {
+    /** Private bounded staging. Selecting another song cancels the HTTP call and any partial file. */
+    suspend fun stage(candidate: ScriptCandidate, directory: Path): Path? {
         val target = permittedSourceUri(candidate.uri.toString(), candidate.source.hosts) ?: return null
         val request = Request.Builder().url(target.toString().toHttpUrl()).get().build()
-        return mediaHttp.newCall(request).execute().use { response ->
-            val body = response.body ?: return@use null
-            if (!response.isSuccessful || response.code==206 || body.contentLength()>MAX_AUDIO_BYTES) return@use null
-            val mime=body.contentType()?.let { it.type+"/"+it.subtype }?.lowercase(Locale.ROOT)
-            if (mime!=null && !mime.startsWith("audio/") && mime!="application/octet-stream" && mime!="application/flac")
-                return@use null
-            val path = Files.createTempFile(directory,"playing-",".audio")
-            try {
-                body.byteStream().use { input ->
-                    Files.newOutputStream(path).use { out ->
-                        val buffer=ByteArray(32*1024)
-                        var total=0L
-                        while (true) {
-                            val count=input.read(buffer)
-                            if(count<0) break
-                            total+=count
-                            require(total<=MAX_AUDIO_BYTES) {"音频超过临时播放上限"}
-                            out.write(buffer,0,count)
+        return receiveAuthorizedAudio(mediaHttp.newCall(request),directory)
+    }
+
+    internal suspend fun receiveAuthorizedAudio(transfer:Call,directory:Path):Path? =
+        suspendCancellableCoroutine { waiting ->
+            waiting.invokeOnCancellation { transfer.cancel() }
+            transfer.enqueue(object:Callback {
+                override fun onFailure(call:Call,e:IOException) {
+                    if(waiting.isActive)waiting.resume(null)
+                }
+                override fun onResponse(call:Call,response:Response) {
+                    val staged=runCatching {
+                        response.use { reply ->
+                            val body=reply.body ?: return@use null
+                            if(call.isCanceled() || !reply.isSuccessful || reply.code==206 ||
+                                body.contentLength()>MAX_AUDIO_BYTES) return@use null
+                            val mime=body.contentType()?.let { it.type+"/"+it.subtype }?.lowercase(Locale.ROOT)
+                            if(mime!=null && !mime.startsWith("audio/") && mime!="application/octet-stream" && mime!="application/flac")
+                                return@use null
+                            val path=Files.createTempFile(directory,"playing-",".audio")
+                            try {
+                                body.byteStream().use { input ->
+                                    Files.newOutputStream(path).use { out ->
+                                        val buffer=ByteArray(32*1024)
+                                        var total=0L
+                                        while(true) {
+                                            if(call.isCanceled()) throw IOException("Staging cancelled.")
+                                            val count=input.read(buffer)
+                                            if(count<0)break
+                                            total+=count
+                                            require(total<=MAX_AUDIO_BYTES)
+                                            out.write(buffer,0,count)
+                                        }
+                                        require(total>0)
+                                    }
+                                }
+                                path
+                            } catch(error:Throwable) { Files.deleteIfExists(path);throw error }
                         }
-                        require(total>0)
+                    }.getOrNull()
+                    waiting.resume(staged) { _, abandoned, _ ->
+                        abandoned?.let { file->runCatching { Files.deleteIfExists(file) } }
                     }
                 }
-                path
-            } catch (error: Throwable) { Files.deleteIfExists(path); throw error }
+            })
         }
-    }
 }

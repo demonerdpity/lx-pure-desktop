@@ -203,7 +203,7 @@ internal data class ScriptCandidate(val source: DesktopScript, val track: Track,
 internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) {
     suspend fun <T : Any> firstPlayable(
         track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
-        preferredSourceId:String? = null, accept: (ScriptCandidate) -> T?
+        preferredSourceId:String? = null, accept: suspend (ScriptCandidate) -> T?
     ): T? = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         val scripts = ordered.take(20)

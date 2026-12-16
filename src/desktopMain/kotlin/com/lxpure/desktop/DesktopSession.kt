@@ -23,13 +23,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.name
 import kotlin.io.path.nameWithoutExtension
 
 internal class DesktopSession(
     silent: Boolean = false,
     private val scripts: () -> List<DesktopScript> = { emptyList() },
-    private val stage: (ScriptCandidate) -> Path? = { null },
+    private val stage: suspend (ScriptCandidate) -> Path? = { null },
     private val deleteStaged: (Path) -> Unit = { },
     private val store: DesktopPlaybackStore? = null,
     private val offline: (Track)->Path? = { null },
@@ -40,8 +41,30 @@ internal class DesktopSession(
     private val engine = NativeSoundEngine(silent)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val guard = Mutex()
+    private val transition=AtomicReference<Job?>()
+    private fun choose(block:suspend CoroutineScope.()->Unit):Job {
+        val job=scope.launch(start=CoroutineStart.LAZY,block=block)
+        transition.getAndSet(job)?.cancel()
+        job.invokeOnCompletion { transition.compareAndSet(job,null) }
+        job.start()
+        return job
+    }
+    private fun advanceWithoutUserRequest() {
+        val job=scope.launch(start=CoroutineStart.LAZY) { guard.withLock {
+            if(_state.value.isPlaying && engine.ended()) moveLocked(true,auto=true)
+        } }
+        if(!transition.compareAndSet(null,job)) {
+            job.cancel()
+            return
+        }
+        job.invokeOnCompletion {transition.compareAndSet(job,null)}
+        job.start()
+    }
     private val navigator = QueueNavigator()
-    private val stored = MutableStateFlow(runCatching { store?.load() }.getOrNull() ?: DesktopPlaybackProfile())
+    private val readProfile=runCatching { store?.load() }
+    // A profile that could not be decrypted must never be replaced by empty defaults.
+    private val writableStore=store?.takeIf { readProfile.isSuccess }
+    private val stored = MutableStateFlow(readProfile.getOrNull() ?: DesktopPlaybackProfile())
     val settings = stored.asStateFlow()
     private val initial = stored.value
     private val initialSong = initial.queue.getOrNull(initial.queueIndex)
@@ -52,7 +75,7 @@ internal class DesktopSession(
     private val _progress = MutableStateFlow(PlaybackProgress(
         positionMs=initial.resumeMs,durationMs=initialSong?.durationMs ?: 0))
     val progress = _progress.asStateFlow()
-    private val _notice = MutableStateFlow<String?>(null)
+    private val _notice = MutableStateFlow<String?>(if(readProfile.isFailure)"未能安全读取本机音乐库，原有资料未改动。" else null)
     val notice = _notice.asStateFlow()
     private var sleepyUntilNanos: Long? = null
     private var stagedPath: Path? = null
@@ -77,7 +100,7 @@ internal class DesktopSession(
             .distinctBy(Track::id).take(140)) } }
     }
     private fun persistLocked() {
-        try { store?.save(snapshot()) }
+        try { writableStore?.save(snapshot()) }
         catch (_:Exception) { _notice.value="本机播放记录没有保存。" }
     }
     fun toggleLocalFavorite(id:String) = scope.launch { guard.withLock {
@@ -143,9 +166,9 @@ internal class DesktopSession(
                 // No polling while paused or before the user starts audio.
                 _state.first { it.isPlaying }
                 delay(250)
-                guard.withLock {
+                val advance=guard.withLock {
                     val old = _state.value
-                    if (!old.isPlaying) return@withLock
+                    if (!old.isPlaying) return@withLock false
                     _progress.update {
                         it.copy(positionMs=engine.position(),
                             sleepTimerRemainingMs=sleepyUntilNanos?.let { end -> ((end-System.nanoTime())/1_000_000).coerceAtLeast(0) })
@@ -155,8 +178,10 @@ internal class DesktopSession(
                         sleepyUntilNanos=null
                         _progress.update { it.copy(sleepTimerRemainingMs=null) }
                         _state.update { it.copy(isPlaying=false) }
-                    } else if (engine.ended()) moveLocked(true,auto=true)
+                        false
+                    } else engine.ended()
                 }
+                if(advance)advanceWithoutUserRequest()
             }
         }
     }
@@ -173,7 +198,7 @@ internal class DesktopSession(
         }
     }
 
-    suspend fun open(files: List<Path>, play: Boolean = true) = withContext(Dispatchers.IO) {
+    suspend fun open(files: List<Path>, play: Boolean = true) = choose {
         val songs=files.distinct().take(250).mapNotNull(LocalMusicReader::track)
         guard.withLock {
             if (songs.isEmpty()) {
@@ -185,9 +210,9 @@ internal class DesktopSession(
             navigator.onQueueReplaced(songs.size,0,_state.value.repeatMode)
             openIndexLocked(0,play)
         }
-    }
+    }.join()
 
-    fun playRows(rows: List<Track>, index: Int) = scope.launch {
+    fun playRows(rows: List<Track>, index: Int) = choose {
         guard.withLock {
             if (index !in rows.indices) return@withLock
             _state.update { it.copy(queue=rows,currentIndex=index) }
@@ -195,7 +220,7 @@ internal class DesktopSession(
             openIndexLocked(index,true)
         }
     }
-    fun selectQuality(value:AudioQuality) = scope.launch { guard.withLock {
+    fun selectQuality(value:AudioQuality) = choose { guard.withLock {
         _quality.value=value
         val current=_state.value
         if (current.currentTrack?.isLocal==false) {
@@ -204,7 +229,7 @@ internal class DesktopSession(
         }
         persistLocked()
     } }
-    fun trySource(id:String?) = scope.launch { guard.withLock {
+    fun trySource(id:String?) = choose { guard.withLock {
         val selected=_state.value
         val song=selected.currentTrack ?: return@withLock
         if(song.isLocal) return@withLock
@@ -300,7 +325,8 @@ internal class DesktopSession(
             check(active.isNotEmpty()) { "还没有启用自定义音源，请在设置导入。" }
             val linked = (song.alternates + alternateLookup(song)).distinctBy(Track::id)
             val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active,preferredSourceId=prefer) { candidate ->
-                val file = runCatching { stage(candidate) }.getOrNull() ?: return@firstPlayable null
+                val file=try { stage(candidate) } catch(cancel:CancellationException) {throw cancel}
+                    catch (_:Exception) {null} ?: return@firstPlayable null
                 try {
                     val duration=engine.open(file)
                     check(duration>0L)
@@ -333,6 +359,7 @@ internal class DesktopSession(
             persistLocked()
         } catch (cancel:CancellationException) {
             releaseAudio()
+            _state.update { it.copy(isBuffering=false,isPlaying=false) }
             throw cancel
         } catch(e:Exception) {
             releaseAudio()
@@ -340,7 +367,12 @@ internal class DesktopSession(
             _notice.value=e.message ?: "播放自定义音源失败。"
         }
     }
-    fun toggle() = scope.launch { guard.withLock {
+    fun toggle():Job {
+        if(_state.value.isBuffering) return choose { guard.withLock {
+            releaseAudio()
+            _state.update { it.copy(isPlaying=false,isBuffering=false) }
+        } }
+        return scope.launch { guard.withLock {
         val old=_state.value
         try {
             if (old.currentTrack==null) return@withLock
@@ -352,20 +384,22 @@ internal class DesktopSession(
             _state.update { it.copy(isPlaying=!old.isPlaying) }
             if(!old.isPlaying) rememberCurrent()
             persistLocked()
-        } catch(e: Exception) { _notice.value = e.message }
-    } }
+        } catch(cancel:CancellationException) { throw cancel }
+        catch(e: Exception) { _notice.value = e.message }
+        } }
+    }
     fun seek(ms: Long) = scope.launch { guard.withLock {
         if (_state.value.durationMs<=0) return@withLock
         val pos=ms.coerceIn(0,_state.value.durationMs)
         try { engine.seek(pos); _progress.update { it.copy(positionMs=pos) };persistLocked() }
         catch(e: Exception) { _notice.value=e.message }
     } }
-    fun select(index: Int) = scope.launch { guard.withLock {
+    fun select(index: Int) = choose { guard.withLock {
         val s=_state.value
         navigator.onManualSelectIndex(s.queue.size,index,s.repeatMode)
         openIndexLocked(index,true)
     } }
-    fun move(next: Boolean) = scope.launch { guard.withLock { moveLocked(next,auto=false) } }
+    fun move(next: Boolean) = choose { guard.withLock { moveLocked(next,auto=false) } }
     private suspend fun moveLocked(next: Boolean, auto: Boolean) {
         val s = _state.value
         val result = if (next) navigator.navigateNext(s.queue.size,s.currentIndex,s.repeatMode,auto)
@@ -413,7 +447,7 @@ internal class DesktopSession(
         }
         persistLocked()
     } }
-    fun clear() = scope.launch { guard.withLock {
+    fun clear() = choose { guard.withLock {
         releaseAudio(); navigator.reset(); _state.value=PlayerState(repeatMode=_state.value.repeatMode)
         _progress.value=PlaybackProgress()
         persistLocked()

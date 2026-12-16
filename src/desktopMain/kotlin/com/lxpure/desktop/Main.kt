@@ -126,6 +126,42 @@ fun main(args: Array<String>) {
         }
         return
     }
+    if (args.firstOrNull()=="--cancel-switch-smoke") {
+        require(args.size==2)
+        val audio=Path.of(args[1]).toAbsolutePath()
+        val source=DesktopScript("合成双曲","""
+            /** @name 合成双曲 */
+            lx.on(lx.EVENT_NAMES.request,function(){return 'https://audio.synthetic.example/test.flac';});
+            lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:"music",actions:["musicUrl"],qualitys:["flac"]}}});
+        """.trimIndent(),setOf("audio.synthetic.example"))
+        val slow=Track("wy_slow","慢速合成源","构建",source=MusicSource.WY,songmid="slow")
+        val next=Track("wy_next","下一首合成曲","构建",source=MusicSource.WY,songmid="next")
+        val room=Files.createTempDirectory("lx-stage-switch")
+        try {
+            runBlocking {
+                val stageStarted=kotlinx.coroutines.CompletableDeferred<Unit>()
+                val stageStopped=kotlinx.coroutines.CompletableDeferred<Unit>()
+                DesktopSession(silent=true,scripts={listOf(source)},
+                    fallback=DesktopSourceFallback(DesktopScriptRuntime()),
+                    stage={candidate->
+                        if(candidate.track.id==slow.id) {
+                            stageStarted.complete(Unit)
+                            try { kotlinx.coroutines.awaitCancellation() } finally { stageStopped.complete(Unit) }
+                        } else Files.copy(audio,room.resolve("next.flac"),StandardCopyOption.REPLACE_EXISTING)
+                    },deleteStaged={Files.deleteIfExists(it)}).use { session ->
+                    val original=session.playRows(listOf(slow,next),0)
+                    withTimeout(3000){stageStarted.await()}
+                    check(session.state.value.isBuffering)
+                    withTimeout(3000){session.move(true).join()}
+                    withTimeout(1000){stageStopped.await()}
+                    check(original.isCancelled && session.state.value.isPlaying && session.state.value.currentTrack?.id==next.id)
+                    withTimeout(4000){while(session.progress.value.positionMs<500)delay(40)}
+                }
+            }
+        } finally { room.toFile().deleteRecursively() }
+        println("PASS latest playback wins; stalled staging cancelled; next track played without queued timeout; synthetic audio/no live provider")
+        return
+    }
     if (args.firstOrNull()=="--media-library-smoke") {
         require(args.size==2)
         val audio=Path.of(args[1]).toAbsolutePath()

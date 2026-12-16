@@ -32,7 +32,7 @@ import java.security.MessageDigest
 internal class DesktopDownloads(
     profile:Path,
     private val scripts:()->List<DesktopScript>,
-    private val fetch:(ScriptCandidate,Path)->Path?={candidate,root->DesktopSourceHttp.stage(candidate,root)},
+    private val fetch:suspend (ScriptCandidate,Path)->Path?={candidate,root->DesktopSourceHttp.stage(candidate,root)},
     private val resolver:DesktopSourceFallback=DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ):AutoCloseable {
     private val root=privateRoot(profile)
@@ -76,7 +76,8 @@ internal class DesktopDownloads(
                 try {
                     check(done.size<maxCount && done.sumOf { it.size } < maxBytes) { "离线空间已满，请先移除旧下载。" }
                     val resolved=resolver.firstPlayable(track,quality,scripts()) { candidate ->
-                        val path=runCatching { fetch(candidate,cache) }.getOrNull() ?: return@firstPlayable null
+                        val path=try {fetch(candidate,cache)} catch(cancel:CancellationException) {throw cancel}
+                        catch (_:Exception) {null} ?: return@firstPlayable null
                         val length=runCatching {
                             NativeSoundEngine(silent=true).use { decoder -> decoder.open(path) }
                         }.getOrDefault(0)

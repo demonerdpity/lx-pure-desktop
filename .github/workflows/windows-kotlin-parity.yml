@@ -43,6 +43,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           gradle --no-daemon --console=plain run "--args=--media-library-smoke build/native/24-bit-fixture.flac"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gradle --no-daemon --console=plain run "--args=--cancel-switch-smoke build/native/24-bit-fixture.flac"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Test real Win32 hotkey registration and conflicts
         shell: pwsh
         run: gradle --no-daemon --console=plain run "--args=--hotkey-smoke"
