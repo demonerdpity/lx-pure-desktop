@@ -1,0 +1,39 @@
+name: 'Verify sealed Windows in-place upgrade'
+on:
+  push:
+    branches: ["ci/kotlin-desktop-parity"]
+    paths: ['.github/workflows/windows-sealed-upgrade-proof.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  exact-upgrade:
+    if: github.ref == 'refs/heads/ci/kotlin-desktop-parity' && contains(github.event.head_commit.message, '[verify-upgrade]')
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch only the two exact successful CI artifacts and verify their Setup hashes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $before=Join-Path $env:RUNNER_TEMP 'sealed-before'
+          $after=Join-Path $env:RUNNER_TEMP 'sealed-after'
+          $artifactName='kotlin-windows-pilot-evidence'
+          gh run download 49781331896 -R "$env:GITHUB_REPOSITORY" -n $artifactName -D $before
+          if($LASTEXITCODE) { throw 'Previous sealed artifact could not be downloaded.' }
+          gh run download 49783421043 -R "$env:GITHUB_REPOSITORY" -n $artifactName -D $after
+          if($LASTEXITCODE) { throw 'Current sealed artifact could not be downloaded.' }
+          $previous=@(Get-ChildItem -LiteralPath $before -Recurse -File -Filter 'LXPureDeskCompose-0.3.4.exe')
+          $next=@(Get-ChildItem -LiteralPath $after -Recurse -File -Filter 'LXPureDeskCompose-0.3.5.exe')
+          if($previous.Count -ne 1 -or $next.Count -ne 1) { throw 'Unexpected duplicate or absent installer file.' }
+          if((Get-FileHash -LiteralPath $previous[0].FullName -Algorithm SHA256).Hash -ne '85e801d89cf99a2bb5920b84819784fda06000de063c827921530a3c766a5815' -or
+             (Get-FileHash -LiteralPath $next[0].FullName -Algorithm SHA256).Hash -ne 'de911302a610582fb6d26df3768a6f25f6f211abca07f33b759a3a19b7900af3') {
+            throw 'Installer content did not match the two successful CI run digests.'
+          }
+          Remove-Item Env:GH_TOKEN
+          & ./tools/verify-windows-upgrade.ps1 -Previous $previous[0].FullName -Next $next[0].FullName
