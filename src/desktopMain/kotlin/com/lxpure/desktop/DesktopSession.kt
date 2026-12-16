@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -103,6 +104,35 @@ internal class DesktopSession(
         playable=false
     }
 
+    internal data class TemporaryAudioSummary(val bytes:Long=0,val freed:Long=0,val removed:Int=0,val failed:Int=0)
+    /** Only our own staging directory/files; the current decoder and offline files are never touched. */
+    suspend fun inspectTemporaryAudio(directory:Path,clear:Boolean=false):TemporaryAudioSummary=withContext(Dispatchers.IO) {
+        guard.withLock {
+            if(!Files.isDirectory(directory,NOFOLLOW_LINKS)) return@withLock TemporaryAudioSummary()
+            val calledFrom=directory.toAbsolutePath().normalize()
+            if(directory.toRealPath()!=calledFrom) return@withLock TemporaryAudioSummary()
+            val active=stagedPath?.toAbsolutePath()?.normalize()
+            var bytes=0L
+            var freed=0L
+            var removed=0
+            var failed=0
+            Files.newDirectoryStream(calledFrom,"playing-*.audio").use { nodes ->
+                nodes.asSequence().take(256).forEach { file ->
+                    if(Files.isRegularFile(file,NOFOLLOW_LINKS)) {
+                        val length=runCatching {Files.size(file)}.getOrDefault(0)
+                        if(length in 0L..180_000_000L) {
+                            if(clear && file!=active) {
+                                if(runCatching {Files.deleteIfExists(file)}.getOrDefault(false)) {
+                                    removed++;freed+=length
+                                } else { failed++;bytes+=length }
+                            } else bytes+=length
+                        }
+                    }
+                }
+            }
+            TemporaryAudioSummary(bytes,freed,removed,failed)
+        }
+    }
     private fun snapshot():DesktopPlaybackProfile = stored.value.copy(local=_localSongs.value,
         queue=_state.value.queue,queueIndex=_state.value.currentIndex,resumeMs=_progress.value.positionMs,quality=_quality.value)
     private fun rememberCurrent() {

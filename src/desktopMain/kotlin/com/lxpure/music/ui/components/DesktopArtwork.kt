@@ -23,19 +23,26 @@ internal class DesktopArtworkCache(private val domains:Set<String>):ArtworkAcces
     private data class Key(val value:String,val pixels:Int)
     private val cache=LinkedHashMap<Key,ImageBitmap>(12,0.75f,true)
     private var cachedBytes=0
+    private var epoch=0L
+    fun estimatedCacheBytes():Int=synchronized(cache){cachedBytes}
+    fun clearCache()=synchronized(cache){epoch++;cache.clear();cachedBytes=0}
     private val loading=Semaphore(2)
     override suspend fun image(uri:String, thumbnail:Boolean):ImageBitmap? {
         if(permittedSourceUri(uri,domains)==null) return null
         val key=Key(uri,if(thumbnail) 144 else 520)
         synchronized(cache){cache[key]?.let{return it}}
         return loading.withPermit {
-            synchronized(cache){cache[key]?.let{return@withPermit it}}
+            val requestedEpoch=synchronized(cache) {
+                cache[key]?.let { return@withPermit it }
+                epoch
+            }
             val image=withContext(Dispatchers.IO) {
                 val bytes=DesktopSourceHttp.readApprovedImage(uri,domains) ?: return@withContext null
                 runCatching { decodeThumbnail(bytes,key.pixels) }.getOrNull()
             } ?: return@withPermit null
             synchronized(cache) {
                 cache[key]?.let{return@withPermit it}
+                if(requestedEpoch!=epoch) return@withPermit image
                 cache[key]=image
                 cachedBytes+=image.width*image.height*4
                 while(cachedBytes>13_000_000 || cache.size>26) {

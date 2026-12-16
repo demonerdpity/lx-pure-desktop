@@ -519,6 +519,15 @@ fun main(args: Array<String>) {
     }
     var searchSeed by remember { mutableStateOf(if(proofPane=="search") "合成" else "") }
     var scanning by remember { mutableStateOf(false) }
+    var storageBusy by remember {mutableStateOf(false)}
+    var stagingBytes by remember {mutableStateOf(0L)}
+    var artworkBytes by remember {mutableStateOf(0)}
+    fun sizeLabel(bytes:Long):String=when {
+        bytes<=0L -> "0 MB"
+        bytes<1_000_000L -> "${(bytes+999)/1000} KB"
+        else -> java.lang.String.format(java.util.Locale.ROOT,"%.1f MB",bytes/1_000_000.0)
+    }
+
     var filter by remember { mutableStateOf("") }
     var choosePlaylist by remember { mutableStateOf<Track?>(null) }
     var removeSong by remember { mutableStateOf<Pair<String,Track>?>(null) }
@@ -539,6 +548,30 @@ fun main(args: Array<String>) {
     val activeSources=remember(sources){sources?.sources?:MutableStateFlow(emptyList())}
     val sourcesState by activeSources.collectAsState()
     val artwork=remember(sourcesState) { DesktopArtworkCache(sourcesState.filter{it.enabled}.flatMap { it.hosts }.toSet()) }
+    LaunchedEffect(settings,sources,artwork) {
+        if(settings) {
+            artworkBytes=artwork.estimatedCacheBytes()
+            stagingBytes=sources?.let { entry -> runCatching {session.inspectTemporaryAudio(entry.staged).bytes}.getOrDefault(0L) }?:0L
+        }
+    }
+    fun clearTemporaryStorage() {
+        if(storageBusy) return
+        storageBusy=true
+        pending.launch {
+            val stats=sources?.let { entry -> runCatching {session.inspectTemporaryAudio(entry.staged,clear=true)}.getOrNull() }
+            artwork.clearCache()
+            artworkBytes=0
+            if(stats!=null) stagingBytes=stats.bytes
+            storageBusy=false
+            alert=when {
+                sources!=null && stats==null -> "已清理封面缓存，暂时无法读取临时音频目录。"
+                (stats?.failed?:0)>0 -> "已清理可用缓存，仍有临时文件未能移除。正在播放和离线下载未动。"
+                (stats?.removed?:0)>0 -> "已清理 ${sizeLabel(requireNotNull(stats).freed)} 临时文件；正在播放和离线下载未动。"
+                else -> "已清理封面缓存；没有需要清理的闲置音频。"
+            }
+        }
+    }
+
     val playerSources=remember(sourcesState) {
         sourcesState.filter{it.enabled}.mapIndexed { index,entry ->
             UserApiSource(entry.script.id,entry.name,"","","","","",null,true,index)
@@ -717,6 +750,25 @@ fun main(args: Array<String>) {
                             if(shortcuts!=null && keyPrefs!=null) {
                                 HorizontalDivider(color=lx.hairline)
                                 TextButton({showKeys=true}) { Text("Windows 自定义全局快捷键") }
+                            }
+                            HorizontalDivider(color=lx.hairline)
+                            GlassCard(Modifier.fillMaxWidth(),cornerRadius=20.dp) {
+                                Column(Modifier.padding(15.dp),verticalArrangement=Arrangement.spacedBy(9.dp)) {
+                                    Text("本地与离线存储",style=MaterialTheme.typography.titleMedium)
+                                    TextButton(::scanFolder,enabled=!scanning) {
+                                        Text(if(scanning) "扫描中…" else "扫描本机音乐文件夹")
+                                    }
+                                    if(downloads!=null) {
+                                        val offlineSize=downloadRows.filter {
+                                            it.status==DownloadStatus.COMPLETED && it.filePath!=null
+                                        }.sumOf {it.totalBytes.coerceAtLeast(0)}
+                                        Text("离线下载：${sizeLabel(offlineSize)}",color=lx.textSecondary)
+                                        TextButton({settings=false;collection="离线下载";filter=""}){Text("管理离线下载")}
+                                    }
+                                    Text("临时音频 ${sizeLabel(stagingBytes)}；封面缓存约 ${sizeLabel(artworkBytes.toLong())}",
+                                        color=lx.textSecondary)
+                                    TextButton(::clearTemporaryStorage,enabled=!storageBusy){Text("清理临时缓存")}
+                                }
                             }
                             HorizontalDivider(color=lx.hairline)
                             val sync=syncHost?.sync ?: proofSync
