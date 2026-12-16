@@ -1,0 +1,114 @@
+package com.lxpure.music.core.userapi
+
+import com.lxpure.music.core.sync.DesktopProfileProtection
+import com.lxpure.music.core.sync.privateRoot
+import com.lxpure.music.core.sync.readBoundedFile
+import com.lxpure.music.core.sync.writeAtomic
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.util.Locale
+
+@Serializable internal data class StoredSource(
+    val name: String, val code: String, val hosts: Set<String>, val enabled: Boolean = true
+) {
+    val script by lazy { DesktopScript(name, code, hosts) }
+}
+internal data class PendingSource(val name: String, val version: String, val raw: String)
+internal class DesktopSourceLibrary(profile: Path) {
+    private val root = privateRoot(profile)
+    private val protection = DesktopProfileProtection(root)
+    private val file = root.resolve("sources.v1.protected")
+    val staged = privateRoot(root.resolve("staged-audio"))
+    private val maxStored = 12_750_000L  // JSON escaping can expand the source text.
+    private val json = Json { ignoreUnknownKeys=true }
+    private val state = MutableStateFlow(load())
+    val sources = state.asStateFlow()
+
+    init {
+        Files.newDirectoryStream(staged,"playing-*.audio").use { items ->
+            items.filter { !Files.isSymbolicLink(it) && Files.isRegularFile(it,NOFOLLOW_LINKS) }
+                .forEach { runCatching { Files.deleteIfExists(it) } }
+        }
+    }
+    fun active() = state.value.asSequence().filter { it.enabled }.map { it.script }.toList()
+
+    fun read(path: Path): List<PendingSource> {
+        require(Files.isRegularFile(path,NOFOLLOW_LINKS)) {"只接受本机 .js／音源包文件。"}
+        val fileName=path.fileName.toString()
+        val raw=readBoundedFile(path,LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES.toLong())
+            ?.decodeToString(throwOnInvalidSequence=true) ?: error("文件不存在。")
+        return parse(raw,fileName)
+    }
+    fun parse(raw: String, fallback: String = "自定义音源"): List<PendingSource> {
+        require(raw.toByteArray().size <= LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES) {"音源文件过大。"}
+        return when(val bundle=LxScriptParser.parseScriptBundle(raw)) {
+            is ScriptBundleParseResult.ValidBundle -> bundle.entries.map { entry -> pending(entry.script,entry.fallbackName) }
+            is ScriptBundleParseResult.InvalidBundle -> error(bundle.errorMessage)
+            ScriptBundleParseResult.NotBundle -> listOf(pending(raw,fallback))
+        }
+    }
+
+    private fun pending(raw: String, fallback: String): PendingSource {
+        val normalized=LxScriptParser.normalizeScript(raw)
+        require('\u0000' !in normalized && normalized.toByteArray().size <= LxScriptParser.MAX_SINGLE_SCRIPT_BYTES &&
+            LxScriptParser.hasLxScriptMarkers(normalized)) {"不是有效的洛雪音源脚本。"}
+        val meta=LxScriptParser.parse(normalized,fallback)
+        return PendingSource(meta.name.take(60),meta.version.take(24),normalized)
+    }
+
+    @Synchronized fun import(items: List<PendingSource>, hosts: Set<String>): Int {
+        require(items.isNotEmpty() && items.size<=30) {"一次最多导入 30 个音源。"}
+        require(hosts.isNotEmpty() && hosts.size<=24 && hosts.all(::admissibleHost)) {"请明确授权音源能访问的 HTTPS 域名。"}
+        val prior=state.value
+        val incoming=items.map { first -> StoredSource(first.name,first.raw,hosts) }.distinctBy { it.script.id }
+            .filter { item -> prior.none { it.script.id==item.script.id } }
+        require(prior.size+incoming.size<=30) {"最多保存 30 个音源。"}
+        if(incoming.isNotEmpty()) save(prior+incoming)
+        return incoming.size
+    }
+    @Synchronized fun order(id: String, delta: Int) {
+        val list=state.value.toMutableList()
+        val from=list.indexOfFirst { it.script.id==id }
+        val to=from+delta
+        if(from !in list.indices || to !in list.indices) return
+        val entry=list.removeAt(from);list.add(to,entry);save(list)
+    }
+    @Synchronized fun enabled(id: String, active: Boolean) {
+        save(state.value.map { if(it.script.id==id) it.copy(enabled=active) else it })
+    }
+    @Synchronized fun remove(id: String) { save(state.value.filter { it.script.id!=id }) }
+    private fun load():List<StoredSource> {
+        val encrypted=readBoundedFile(file,maxStored) ?: return emptyList()
+        val raw=protection.protect(encrypted,false)
+        return try { json.decodeFromString<List<StoredSource>>(raw.decodeToString()).also { require(it.size<=30) } }
+        finally { raw.fill(0) }
+    }
+    private fun save(list: List<StoredSource>) {
+        val raw=json.encodeToString(list).encodeToByteArray()
+        try {
+            require(raw.size+1024<=maxStored) {"音源合计体积超限。"}
+            writeAtomic(file,protection.protect(raw,true))
+            state.value=list
+        } finally { raw.fill(0) }
+    }
+
+    companion object {
+        private fun admissibleHost(value:String) =
+            value.length in 4..253 && value.count { it=='.' }>0 && value.split('.').all {
+                it.length in 1..63 && it.matches(Regex("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"))
+            } && !value.all { it.isDigit() || it=='.' } &&
+                value.substringAfterLast('.').any { it in 'a'..'z' }
+        fun parseHosts(raw:String):Set<String> = raw.lowercase(Locale.ROOT).split(Regex("[\\s,，]+"))
+            .filter(String::isNotBlank).toSet().also {
+                require(it.isNotEmpty() && it.size<=24 && it.all(::admissibleHost)) {
+                    "只填真实 HTTPS 域名，用逗号或换行分开，不填网址、IP 或通配符。"
+                }
+            }
+    }
+}

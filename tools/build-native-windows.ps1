@@ -15,6 +15,17 @@ $line = 'call "{0}" && cl.exe /nologo /O2 /MT /std:c11 /D_CRT_SECURE_NO_WARNINGS
 & cmd.exe /D /S /C $line
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Copy-Item (Join-Path $native 'lxaudio.dll') $res
+& python tools/fetch-quickjs.py
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$qjs = Join-Path $root 'build\quickjs-source'
+$files = @((Join-Path $root 'native\lxsandbox.c'))
+$files += @('quickjs.c','libregexp.c','libunicode.c','dtoa.c') | ForEach-Object { Join-Path $qjs $_ }
+$inputs = ($files | ForEach-Object { '"' + $_ + '"' }) -join ' '
+$line = 'call "{0}" && cl.exe /nologo /O2 /MT /std:c11 /experimental:c11atomics /D_CRT_SECURE_NO_WARNINGS /D_GNU_SOURCE /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0601 /I"{1}" /LD {2} /Fo"{3}\\" /Fe"{3}\lxsandbox.dll" /link /INCREMENTAL:NO' -f $vars,$qjs,$inputs,$native
+& cmd.exe /D /S /C $line
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+Copy-Item (Join-Path $native 'lxsandbox.dll') $res
+
 $file = Join-Path $native '24-bit-fixture.flac'
 [IO.File]::WriteAllBytes($file,[Convert]::FromBase64String((Get-Content native/tests/24-bit-fixture.flac.b64 -Raw)))
 & python native/tests/verify_flac.py (Join-Path $native 'lxaudio.dll') $file

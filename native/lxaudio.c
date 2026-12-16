@@ -71,10 +71,25 @@ LX_EXPORT void lx_audio_free(lx_audio *p) {
     if (p->use_context) ma_context_uninit(&p->context);
     free(p);
 }
-LX_EXPORT int lx_audio_open(lx_audio *p, const char *path) {
-    if (!p || !path || !path[0]) return -1;
+LX_EXPORT void lx_audio_unload(lx_audio *p) {
+    if (!p) return;
     ma_engine_stop(&p->engine);
     if (p->has_song) { ma_sound_uninit(&p->song); p->has_song = 0; }
+}
+#ifdef _WIN32
+LX_EXPORT int lx_audio_open_w(lx_audio *p, const wchar_t *path) {
+    if (!p || !path || !path[0]) return -1;
+    lx_audio_unload(p);
+    ma_result result = ma_sound_init_from_file_w(&p->engine, path,
+        MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION, NULL, NULL, &p->song);
+    p->has_song = (result == MA_SUCCESS);
+    if (p->has_song) ma_sound_set_volume(&p->song,p->volume);
+    return result;
+}
+#endif
+LX_EXPORT int lx_audio_open(lx_audio *p, const char *path) {
+    if (!p || !path || !path[0]) return -1;
+    lx_audio_unload(p);
     ma_result result = ma_sound_init_from_file(&p->engine, path,
         MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION, NULL, NULL, &p->song);
     p->has_song = (result == MA_SUCCESS);

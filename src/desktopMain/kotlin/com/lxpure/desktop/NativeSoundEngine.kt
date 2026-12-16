@@ -3,6 +3,8 @@ package com.lxpure.desktop
 import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.Pointer
+import com.sun.jna.Platform
+import com.sun.jna.WString
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.absolutePathString
@@ -12,6 +14,8 @@ internal interface NativeAudioApi: Library {
     fun lx_audio_new(silent: Int): Pointer?
     fun lx_audio_free(audio: Pointer)
     fun lx_audio_open(audio: Pointer, path: String): Int
+    fun lx_audio_open_w(audio: Pointer, path: WString): Int
+    fun lx_audio_unload(audio: Pointer)
     fun lx_audio_play(audio: Pointer): Int
     fun lx_audio_pause(audio: Pointer): Int
     fun lx_audio_rate(audio: Pointer): Int
@@ -40,9 +44,12 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
     @Synchronized fun open(path: Path): Long {
         require(Files.isRegularFile(path)) { "音频文件不存在" }
         val item=current()
-        check(api.lx_audio_open(item,path.absolutePathString())==0) { "无法打开音频（当前验证 WAV / MP3 / FLAC）" }
+        val code = if(Platform.isWindows()) api.lx_audio_open_w(item,WString(path.absolutePathString()))
+            else api.lx_audio_open(item,path.absolutePathString())
+        check(code==0) { "无法打开音频（当前验证 WAV / MP3 / FLAC）" }
         return api.lx_audio_length(item)
     }
+    @Synchronized fun unload() { pointer?.let(api::lx_audio_unload) }
     @Synchronized fun play() = check(api.lx_audio_play(current())==0) { "无法播放音频" }
     @Synchronized fun pause() { pointer?.let(api::lx_audio_pause) }
     @Synchronized fun seek(ms: Long) = check(api.lx_audio_seek(current(),ms.coerceAtLeast(0))==0) { "无法跳转音频" }

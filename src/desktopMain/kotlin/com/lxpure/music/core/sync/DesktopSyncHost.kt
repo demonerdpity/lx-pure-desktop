@@ -18,6 +18,7 @@ internal class DesktopSyncHost : AutoCloseable {
     val hotkeyFile:Path get()=root.resolve("hotkeys.v1.json")
     val ledger:DesktopLxLedger
     val sync:LxAutoSync
+    val sourceLibrary by lazy { com.lxpure.music.core.userapi.DesktopSourceLibrary(root.resolve("source-library")) }
     init {
         try {
             lease=guard.tryLock() ?: throw LxSyncException("轻雪桌面已经打开。")

@@ -1,0 +1,92 @@
+package com.lxpure.music.core.userapi
+
+import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.MusicSource
+import com.lxpure.music.domain.model.Track
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlin.test.*
+
+class DesktopScriptRuntimeTest {
+    private val track = Track("wy-fixture", "合成测试曲", "测试乐手", source = MusicSource.WY, songmid = "fixture-0123")
+    private val url = "https://audio.synthetic.example/fixture.flac"
+    private val hosts = setOf("audio.synthetic.example")
+    private fun js(name: String, body: String, qualities: String = "'flac','320k'") = DesktopScript(name, """
+        /** @name $name */
+        lx.on(lx.EVENT_NAMES.request, function(o) {
+            if (o.source !== 'wy' || o.action !== 'musicUrl') throw Error('unexpected');
+            if (o.info.musicInfo.songmid !== 'fixture-0123') throw Error('song identity changed');
+            $body
+        });
+        lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:'music', actions:['musicUrl'], qualitys:[$qualities]}}});
+    """.trimIndent(), hosts)
+
+    @Test fun firstScriptErrorFallsBackThroughOriginalPreload() = runBlocking {
+        val one = js("一号","throw Error('unavailable');")
+        val two = js("二号","return '$url';")
+        val candidate = DesktopSourceFallback(DesktopScriptRuntime()).firstPlayable(track,AudioQuality.FLAC,listOf(one,two)) { it }
+        assertNotNull(candidate)
+        assertEquals(two.id,candidate.source.id)
+        assertEquals(AudioQuality.FLAC,candidate.quality)
+        assertEquals(url,candidate.uri.toString())
+    }
+
+    @Test fun rejectsFailedDecoderAndContinuesWithoutLowerQuality() = runBlocking {
+        val one = js("一号","return '$url?from=1';")
+        val two = js("二号","return '$url?from=2';")
+        val attempted = mutableListOf<String>()
+        val candidate = DesktopSourceFallback(DesktopScriptRuntime()).firstPlayable(track,AudioQuality.FLAC,listOf(one,two)) {
+            attempted.add(it.source.id)
+            it.takeUnless { it.source.id == one.id }
+        }
+        assertEquals(two.id,candidate?.source?.id)
+        assertEquals(AudioQuality.FLAC,candidate?.quality)
+        assertEquals(listOf(one.id,two.id),attempted)
+    }
+
+    @Test fun fallsBackToLowerQualityAndHonorsSourcePriority() = runBlocking {
+        val one = js("一号","return '$url';","'320k'")
+        val two = js("二号","throw Error('unavailable');","'flac'")
+        val candidate = DesktopSourceFallback(DesktopScriptRuntime()).firstPlayable(track,AudioQuality.FLAC24,listOf(one,two)) { it }
+        assertEquals(one.id,candidate?.source?.id)
+        assertEquals(AudioQuality.Q320K,candidate?.quality)
+    }
+
+    @Test fun bridgeTimerAndCryptoAndNoUnapprovedHost() = runBlocking {
+        val mockRequests = mutableListOf<String>()
+        val bridge = ScriptRequest { _, requestUrl, _ ->
+            mockRequests += requestUrl
+            buildJsonObject {
+                put("statusCode",200);put("statusMessage","OK");put("binary",false);put("body","fixture")
+                put("headers", buildJsonObject {});put("finalUrl",requestUrl)
+            }
+        }
+        val malicious = js("没授权","return 'https://audio.synthetic.example.invalid/x';")
+        val good = js("静态测试", """
+            if (typeof require !== 'undefined' || typeof process !== 'undefined') throw Error('unexpected access');
+            if (lx.utils.crypto.md5('local-test').length !== 32) throw Error('crypto shim');
+            return new Promise(function(resolve,reject) {
+                setTimeout(function() {
+                    lx.request('$url',{method:'get'},function(e,r,b) { if (e || b !== 'fixture') reject(Error('fixture')); else resolve('$url'); });
+                },20);
+            });
+        """.trimIndent())
+        val winner = DesktopSourceFallback(DesktopScriptRuntime(bridge)).firstPlayable(track,AudioQuality.FLAC,listOf(malicious,good)) { it }
+        assertEquals(good.id,winner?.source?.id)
+        assertEquals(listOf(url),mockRequests)
+    }
+
+    @Test fun successDoesNotRunSecondScriptAndPrivateAddressesDenied() = runBlocking {
+        val one = js("一号","return '$url';")
+        val two = js("二号","lx.request('$url',{},function(){}); throw Error('should not be asked');")
+        var requests=0
+        val candidate = DesktopSourceFallback(DesktopScriptRuntime(ScriptRequest { _,_,_ -> requests++; error("not needed") }))
+            .firstPlayable(track,AudioQuality.FLAC,listOf(one,two)) { it }
+        assertEquals(one.id,candidate?.source?.id)
+        assertEquals(0,requests)
+        assertNull(permittedSourceUri("https://192.0.2.44/a",setOf("192.0.2.44")))
+        assertNull(permittedSourceUri("https://hello:secret@audio.synthetic.example/a",hosts))
+        assertNull(permittedSourceUri("http://audio.synthetic.example/a",hosts))
+    }
+}

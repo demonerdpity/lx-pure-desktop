@@ -1,0 +1,233 @@
+package com.lxpure.music.core.userapi
+
+import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.Track
+import com.sun.jna.Callback
+import com.sun.jna.Library
+import com.sun.jna.Native
+import com.sun.jna.Pointer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Base64
+import java.util.Locale
+import java.util.UUID
+import kotlin.coroutines.coroutineContext
+import kotlin.io.path.absolutePathString
+
+internal fun interface ScriptUtility : Callback {
+    fun invoke(kind: Int, input: Pointer, output: Pointer, capacity: Int): Int
+}
+
+internal interface NativeScriptApi : Library {
+    fun lxq_open(preload: String, metadata: String, script: String, key: String, callback: ScriptUtility): Pointer?
+    fun lxq_call(runtime: Pointer, action: String, json: String): Int
+    fun lxq_pump(runtime: Pointer): Int
+    fun lxq_event_action(runtime: Pointer): Pointer?
+    fun lxq_event_data(runtime: Pointer): Pointer?
+    fun lxq_pop(runtime: Pointer)
+    fun lxq_close(runtime: Pointer)
+}
+
+/** Only hosts individually approved at import time; permission is per script, never global. */
+internal data class DesktopScript(val name: String, val code: String, val hosts: Set<String>) {
+    val id = java.security.MessageDigest.getInstance("SHA-256").digest(code.toByteArray())
+        .joinToString("") { "%02x".format(it) }
+}
+internal fun interface ScriptRequest { fun request(source: DesktopScript, url: String, options: JsonObject): JsonObject }
+
+private fun JsonElement?.obj() = this as? JsonObject
+private fun JsonElement?.atom() = (this as? JsonPrimitive)?.contentOrNull
+private fun JsonElement?.items() = (this as? JsonArray).orEmpty()
+internal fun permittedSourceUri(raw: String, hosts: Set<String>): URI? {
+    val parsed = runCatching { URI(raw) }.getOrNull() ?: return null
+    val host = parsed.host?.lowercase(Locale.ROOT) ?: return null
+    if (raw.length > 2048 || !parsed.scheme.equals("https", true) || parsed.rawUserInfo != null ||
+        parsed.rawFragment != null || parsed.port !in listOf(-1,443) || host !in hosts ||
+        !host.contains('.') || host.endsWith('.') || host.all { it.isDigit() || it == '.' } ||
+        !host.matches(Regex("[a-z0-9.-]+"))) return null
+    return parsed
+}
+
+internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
+    private val api: NativeScriptApi by lazy {
+        val library = System.mapLibraryName("lxsandbox")
+        val packaged = System.getProperty("compose.application.resources.dir")?.let { Path.of(it).resolve(library) }
+        val local = Path.of("build", "native", library)
+        val file = listOfNotNull(packaged, local).firstOrNull(Files::isRegularFile)
+            ?: error("找不到本机脚本组件")
+        Native.load(file.absolutePathString(), NativeScriptApi::class.java,
+            mapOf(Library.OPTION_STRING_ENCODING to "UTF-8"))
+    }
+    private val preload by lazy {
+        requireNotNull(javaClass.getResourceAsStream("/lx/user-api-preload.js")).bufferedReader().use { it.readText() }
+    }
+    private val utility = ScriptUtility { kind, input, output, capacity ->
+        runCatching {
+            val args = Json.parseToJsonElement(input.getString(0, "UTF-8")).jsonArray
+            fun arg(i: Int) = args.getOrNull(i).atom().orEmpty()
+            val value = when (kind) {
+                0 -> LxCrypto.str2b64(arg(0))
+                1 -> LxCrypto.b64ToJsonByteArray(arg(0))
+                2 -> LxCrypto.md5Hex(runCatching { URLDecoder.decode(arg(0), Charsets.UTF_8) }.getOrDefault(arg(0)))
+                3 -> LxCrypto.aesEncryptBase64(arg(0), arg(1), arg(2), arg(3))
+                4 -> LxCrypto.rsaEncryptBase64(arg(0), arg(1), arg(2))
+                5 -> LxCrypto.zlibInflateBase64(arg(0))
+                6 -> LxCrypto.zlibDeflateBase64(arg(0))
+                7 -> Base64.getEncoder().encodeToString(arg(0).toByteArray(Charsets.ISO_8859_1))
+                8 -> String(LxCrypto.decodeBase64Flexible(arg(0)) ?: byteArrayOf(), Charsets.ISO_8859_1)
+                else -> error("不支持脚本功能")
+            }.toByteArray(Charsets.UTF_8)
+            require(value.size < capacity)
+            output.write(0, value, 0, value.size)
+            value.size
+        }.getOrDefault(-1)
+    }
+
+    private data class RuntimeEvent(val action: String, val body: JsonElement)
+    internal fun <T> use(source: DesktopScript, action: SourceSession.() -> T): T {
+        val code = LxScriptParser.normalizeScript(source.code)
+        require('\u0000' !in code && code.toByteArray().size <= LxScriptParser.MAX_SINGLE_SCRIPT_BYTES)
+        val tags = LxScriptParser.parse(code, source.name)
+        val metadata = JsonArray(listOf(tags.name, tags.description, tags.version, tags.author, tags.homepage, tags.id)
+            .map { JsonPrimitive(it.take(900)) })
+        val key = UUID.randomUUID().toString().replace("-", "")
+        val runtime = api.lxq_open(preload, metadata.toString(), code, key, utility)
+            ?: error("音源脚本未能初始化")
+        return try { SourceSession(runtime, source).action() } finally { api.lxq_close(runtime) }
+    }
+
+    // A runtime is opened, used, and closed on one IO worker. No calls are made concurrently.
+    internal inner class SourceSession(private val pointer: Pointer, private val source: DesktopScript) {
+        private val timers = mutableMapOf<Long, Long>()
+        private var httpRemaining = 3
+        private fun call(action: String, value: JsonElement) {
+            check(api.lxq_call(pointer, action, value.toString()) == 0) { "脚本执行失败或超时" }
+        }
+        private fun waitFor(action: String, deadline: Long, key: String? = null): JsonObject? {
+            var events = 0
+            while (System.nanoTime() < deadline && events < 128) {
+                if (api.lxq_pump(pointer) < 0) return null
+                while (events < 128) {
+                    val name = api.lxq_event_action(pointer)?.getString(0, "UTF-8") ?: break
+                    val data = api.lxq_event_data(pointer)?.getString(0, "UTF-8")
+                    api.lxq_pop(pointer)
+                    events++
+                    val event = RuntimeEvent(name, runCatching { Json.parseToJsonElement(data.orEmpty()) }.getOrNull() ?: continue)
+                    if (event.action == action) {
+                        event.body.obj()?.let { if (key == null || it["requestKey"].atom() == key) return it }
+                    }
+                    when (event.action) {
+                        "timer_add" -> {
+                            val args = event.body.items()
+                            val id = args.getOrNull(0).atom()?.toLongOrNull()
+                            val milliseconds = args.getOrNull(1).atom()?.toLongOrNull()
+                            if (id != null && milliseconds != null && timers.size < 12)
+                                timers[id] = System.nanoTime() + milliseconds.coerceIn(0, 2000) * 1_000_000L
+                        }
+                        "timer_clear" -> event.body.items().firstOrNull().atom()?.toLongOrNull()?.let(timers::remove)
+                        "request" -> {
+                            val body = event.body.obj() ?: continue
+                            val requestKey = body["requestKey"].atom()?.takeIf { it.length <= 128 } ?: continue
+                            val url = body["url"].atom().orEmpty()
+                            val options = body["options"].obj() ?: JsonObject(emptyMap())
+                            val reply = if (httpRemaining-- > 0 && permittedSourceUri(url, source.hosts) != null &&
+                                deadline - System.nanoTime() > 250_000_000L) {
+                                runCatching { bridge?.request(source, url, options) }.getOrNull()
+                            } else null
+                            call("response", buildJsonObject {
+                                put("requestKey", requestKey)
+                                put("error", if (reply == null) JsonPrimitive("音源地址未授权或请求失败") else JsonNull)
+                                put("response", reply ?: JsonNull)
+                            })
+                        }
+                    }
+                }
+                val timer = timers.minByOrNull { it.value }
+                if (timer == null) {
+                    // Non-network requests and their Promise chains are processed by the next quick pump.
+                    if (events == 0) return null
+                    if (api.lxq_event_action(pointer) == null) {
+                        if (api.lxq_pump(pointer) < 0 || api.lxq_event_action(pointer) == null) return null
+                    }
+                } else if (timer.value <= System.nanoTime()) {
+                    timers.remove(timer.key)
+                    call("__set_timeout__", JsonPrimitive(timer.key))
+                } else {
+                    Thread.sleep(10)
+                }
+            }
+            return null
+        }
+        fun supported(): Map<String, List<String>> {
+            val init = waitFor("init", System.nanoTime() + 1_000_000_000L) ?: return emptyMap()
+            if (init["status"].atom() != "true") return emptyMap()
+            return init["info"].obj()?.get("sources").obj().orEmpty().mapNotNull { (platform, item) ->
+                val support = item.obj() ?: return@mapNotNull null
+                if (support["actions"].items().none { it.atom() == "musicUrl" }) return@mapNotNull null
+                platform to support["qualitys"].items().mapNotNull { it.atom() }
+            }.toMap()
+        }
+        fun musicUrl(track: Track, quality: AudioQuality): URI? {
+            val key = UUID.randomUUID().toString()
+            call("request", buildJsonObject {
+                put("requestKey", key)
+                put("data", buildJsonObject {
+                    put("source", track.source.code)
+                    put("action", "musicUrl")
+                    put("info", buildJsonObject {
+                        put("type", quality.lxType)
+                        put("musicInfo", track.toLxMusicInfoJson())
+                    })
+                })
+            })
+            val reply = waitFor("response", System.nanoTime() + 3_500_000_000L, key) ?: return null
+            if (reply["status"].atom() != "true") return null
+            val url = reply["result"].obj()?.get("data").obj()?.get("url").atom() ?: return null
+            return permittedSourceUri(url, source.hosts)
+        }
+    }
+}
+internal data class ScriptCandidate(val source: DesktopScript, val track: Track, val quality: AudioQuality, val uri: URI)
+/**
+ * Same LX request IDs/payload and descending quality order as Android. Desktop intentionally probes
+ * scripts in priority order at a given quality rather than racing many HTTP requests while gaming.
+ * Will only use pre-linked alternatives from caller; it does not silently select a different song.
+ */
+internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) {
+    suspend fun <T : Any> firstPlayable(
+        track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
+        accept: (ScriptCandidate) -> T?
+    ): T? = withContext(Dispatchers.IO) {
+        val started = System.nanoTime()
+        val scripts = ordered.take(20)
+        val failed = mutableSetOf<String>()
+        val candidates = if (allowAlternates) listOf(track) + track.alternates.distinctBy { it.id }.take(8) else listOf(track)
+        for (candidate in candidates) for (quality in AudioQuality.fallbackChain(preferred)) for (source in scripts) {
+            coroutineContext.ensureActive()
+            if (System.nanoTime() - started > 12_000_000_000L) return@withContext null
+            if (source.id in failed) continue
+            val result = try {
+                runtime.use(source) {
+                    val declared = supported()
+                    if (declared.isEmpty()) failed.add(source.id)
+                    val available = declared[candidate.source.code] ?: return@use null
+                    if (quality.lxType !in available && !(available.isEmpty() && quality == AudioQuality.Q128K)) return@use null
+                    musicUrl(candidate, quality)
+                }
+            } catch (stop: CancellationException) {
+                throw stop
+            } catch (_: Exception) {
+                failed.add(source.id); null
+            } ?: continue
+            accept(ScriptCandidate(source, candidate, quality, result))?.let { return@withContext it }
+        }
+        null
+    }
+}

@@ -8,3 +8,8 @@ Exact verified Android Git tree: 395b611f4910dfe73ca617beb5d6b0fc5c175fe0
 The imported Kotlin sources retain their original package and design. Changes for keyboard,
 desktop layout, media, storage or platform rendering are explicitly tracked in this branch.
 No bundled provider scripts, network credentials, or user music are included.
+
+The shared LX custom-source preload was derived by LX Pure from lyswhut/lx-music-mobile
+(Apache-2.0); the original attribution is retained within the script.
+https://github.com/lyswhut/lx-music-mobile
+The desktop sandbox uses the MIT-licensed QuickJS-NG runtime, pinned in native/vendor/QUICKJS-SOURCE.txt.

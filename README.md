@@ -8,3 +8,10 @@ Windows x64 可行性切片：从轻雪 Android 1.1.19 **复用**播放器、歌
 - 本地 Linux 用 python3 tools/fetch-native-audio.py 下载并校验依赖，再执行 cc -std=c11 -O2 -fPIC -fvisibility=hidden -shared native/lxaudio.c -o build/native/liblxaudio.so -lm -ldl -pthread。
 - 实际桌面入口烟测：gradle run "--args=--audio-smoke build/native/24-bit-fixture.flac"；截图：gradle run "--args=--render-preview build/windows-frames"。
 - 试验无声 FLAC 可用 ffmpeg -f lavfi -i anullsrc=r=96000:cl=stereo -t 8 -c:a flac -sample_fmt s32 -metadata_header_padding -1 生成。仅在测试时使用，应用不携带音频。
+
+### 自定义音源和音乐库（试验分支）
+
+- 「设置 → 自定义音源」可导入手机导出的 JSON 音源包、单个 .js 文件或粘贴脚本；示例使用的 .js 由 CI 临时生成，不会预装任何第三方音源。脚本及配置只保存在本机的加密资料区。
+- 每次导入需指定你有权使用的 HTTPS 域名。独立 QuickJS-NG 运行时没有操作系统、文件、进程或直接网络接口，网络由限时、限量的代理处理；不访问局域网、IP 字面量或其他未授权域名，也不自动跟随跳转。分支上的合成源测试无需外部音乐服务或账号。使用 Windows 的 Unicode 音频路径。
+- 已同步歌单中的曲目可直接播放；同等音质依序尝试已启用的音源，遇到请求或解码失败即试下一个，再按手机的音质等级降级。桌面验证版先在独立文件暂存并验证再播放，不是边下边播；尚不含手机完整的在线曲库发现、歌词及离线下载。
+- 「设置 → 同步」兼容官方洛雪同步 v2.1.2；本机私有音频不会上传，远程歌曲的稳定 ID、未知字段和服务端现有修改会尽量保留。不会使用全量写入替代增量。此前的 Avalonia 仓库主分支和安卓项目不受影响。

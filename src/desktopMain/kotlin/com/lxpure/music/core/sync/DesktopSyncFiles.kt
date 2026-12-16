@@ -73,12 +73,11 @@ internal interface DesktopDeviceStore {
 internal class DesktopSyncDeviceStore(private val home:Path): DesktopDeviceStore {
     private val profile=privateRoot(home)
     private val data = profile.resolve(if(Platform.isWindows())"device.dpapi" else "device.aes")
-    private val key = profile.resolve("desktop.key")
-    private val random=SecureRandom()
+    private val protection = DesktopProfileProtection(profile)
     private val json=Json { ignoreUnknownKeys=true }
     override fun load(): LxSyncDevice? {
         val encrypted=readBoundedFile(data,64*1024)?:return null
-        val bytes=protect(encrypted,false)
+        val bytes=protection.protect(encrypted,false)
         return try {
             val source=json.decodeFromString<PersistedDevice>(bytes.decodeToString())
             LxSyncDevice(source.address,source.serverId,source.clientId,source.secret,source.serverName)
@@ -87,11 +86,16 @@ internal class DesktopSyncDeviceStore(private val home:Path): DesktopDeviceStore
     override fun save(device: LxSyncDevice) {
         val encoded=json.encodeToString(PersistedDevice(device.address,device.serverId,device.clientId,device.secret,device.serverName))
             .encodeToByteArray()
-        try { writeAtomic(data,protect(encoded,true)) }
+        try { writeAtomic(data,protection.protect(encoded,true)) }
         finally { encoded.fill(0) }
     }
     override fun forget() { Files.deleteIfExists(data) }
-    private fun protect(value:ByteArray, encrypt:Boolean):ByteArray {
+}
+
+internal class DesktopProfileProtection(profile: Path) {
+    private val key = privateRoot(profile).resolve("desktop.key")
+    private val random=SecureRandom()
+    fun protect(value:ByteArray, encrypt:Boolean):ByteArray {
         if (Platform.isWindows()) return if(encrypt) Crypt32Util.cryptProtectData(value) else Crypt32Util.cryptUnprotectData(value)
         check(Platform.isLinux()) { "该平台未配置安全密钥存储。" }
         val k=readBoundedFile(key,32) ?: if(encrypt) ByteArray(32).also { random.nextBytes(it);writeAtomic(key,it) }

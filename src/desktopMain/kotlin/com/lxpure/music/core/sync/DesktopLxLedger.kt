@@ -113,13 +113,28 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
         }
     }
     suspend fun setFavorite(song:Track,active:Boolean) {
+        if(active) addTrack("love",song,true) else removeTrack("love",song.id)
+    }
+    suspend fun addTrack(target:String,song:Track,prepend:Boolean=false) {
         if(song.isLocal) throw LxSyncException("本地音频不上传到洛雪服务器。")
-        edit("love") { state ->
+        edit(target) { state ->
             val item=parseLxPreview(state).lists.asSequence().flatMap { it.tracks.asSequence() }
                 .firstOrNull { it.string("id")==song.id } ?: toLxTrack(song)
                 ?: throw LxSyncException("这首歌没有可同步的平台 ID。")
-            val id=item.string("id")?:throw LxSyncException("该歌曲 ID 无效。")
-            (if(active) lxTrackAdd("love",listOf(item),true) else lxTrackRemove("love",listOf(id))) to null
+            lxTrackAdd(target,listOf(item),prepend) to null
+        }
+    }
+    suspend fun removeTrack(target:String,trackId:String) {
+        edit(target) { lxTrackRemove(target,listOf(trackId)) to null }
+    }
+    suspend fun shiftTrack(target:String,trackId:String,delta:Int) {
+        require(delta==1 || delta==-1)
+        edit(target) { state ->
+            val ids=lxTrackIds(lxList(state,target) ?: throw LxSyncException("该歌单不存在。"))
+            val index=ids.indexOf(trackId)
+            val next=(index+delta).coerceIn(0,ids.lastIndex.coerceAtLeast(0))
+            if(index<0) throw LxSyncException("该曲目已不在歌单里。")
+            lxMove(target,next,listOf(trackId)) to lxListFingerprint(target,ids)
         }
     }
     private suspend fun edit(target:String,build:(JsonObject)->Pair<JsonObject,String?>) = lock.withLock {
