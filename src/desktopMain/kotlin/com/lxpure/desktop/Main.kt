@@ -86,7 +86,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.awt.Desktop
 import java.awt.FileDialog
+import java.net.URI
+import java.time.LocalDate
 import java.awt.Dimension
 import java.awt.Frame
 import java.awt.SystemTray
@@ -409,6 +412,7 @@ fun main(args: Array<String>) {
     } else null
     val keyPrefs=host?.takeIf { shortcuts!=null }?.let { HotkeyPreferences(it.hotkeyFile) }
     if (keyPrefs!=null) runCatching { shortcuts?.configure(keyPrefs.load()) }
+    if(bench==null) session.applyStartupPlayback()
     try {
         application {
             var visible by remember { mutableStateOf(true) }
@@ -483,6 +487,16 @@ fun main(args: Array<String>) {
         readySources=readySources,onSelectSource=onSource,onSwitchAlternateSource=onSwap,onArtistClick=onArtist)
 }
 
+@Composable private fun DesktopPlaybackSetting(title:String,description:String,enabled:Boolean,change:(Boolean)->Unit) {
+    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title)
+            Text(description,color=LocalLxColors.current.textSecondary)
+        }
+        Switch(enabled,change)
+    }
+}
+
 @Composable internal fun DesktopBackupSummary(proposal:LxBackupPreview) {
     Column(Modifier.heightIn(max=270.dp).verticalScroll(rememberScrollState()),
         verticalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -494,6 +508,7 @@ fun main(args: Array<String>) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun DesktopApp(session: DesktopSession, syncHost:DesktopSyncHost?,
     shortcuts:WindowsHotkeys?, keyPrefs:HotkeyPreferences?,
     sources:com.lxpure.music.core.userapi.DesktopSourceLibrary?,downloads:DesktopDownloads?,
@@ -512,6 +527,12 @@ fun main(args: Array<String>) {
     var settings by remember { mutableStateOf(proofPane=="settings") }
     var sourcesVisible by remember { mutableStateOf(proofPane=="sources") }
     var searchVisible by remember { mutableStateOf(proofPane=="search") }
+    var discoveryVisible by remember { mutableStateOf(proofPane?.startsWith("discover")==true) }
+    var shareVisible by remember {mutableStateOf(false)}
+    var localListId by remember {mutableStateOf<String?>(null)}
+    var removeLocalList by remember {mutableStateOf<DesktopLocalPlaylist?>(null)}
+    var m3uProposal by remember {mutableStateOf<LocalPlaylistProposal?>(null)}
+    var m3uBusy by remember {mutableStateOf(false)}
     var qqPane by remember { mutableStateOf<QqCatalogPaneMode?>(null) }
     val qqAccount=if(qqPane!=null) remember(syncHost) { runCatching { syncHost?.qqCatalogue }.getOrNull() } else null
     if(qqPane!=null && qqAccount==null) LaunchedEffect(qqPane) {
@@ -583,12 +604,43 @@ fun main(args: Array<String>) {
     val remoteFavorites = remember(cloud) { cloud.lists.firstOrNull { it.id=="love" }?.importableTracks().orEmpty() }
     val loved = remember(remoteFavorites) { remoteFavorites.map(Track::id).toSet() }
     val localFavorites = remember(localTracks,favorites) { localTracks.filter { it.id in favorites } }
+    val localPlaylist=profile.localPlaylists.firstOrNull { it.id==localListId }
+    fun browseOfficial(page:String) {
+        pending.launch {
+            val opened=withContext(Dispatchers.IO) {
+                runCatching {
+                    val desktop=Desktop.getDesktop()
+                    if(desktop.isSupported(Desktop.Action.BROWSE)){desktop.browse(URI.create(page));true} else false
+                }.getOrDefault(false)
+            }
+            if(!opened) alert="系统没有可用的浏览器。"
+        }
+    }
+    fun pickM3u() {
+        if(m3uBusy)return
+        val chooser=JFileChooser().apply {
+            dialogTitle="选择 UTF-8 本地歌单（只导入同目录或子目录的相对音频）"
+            fileFilter=FileNameExtensionFilter("本地歌单 (.m3u、.m3u8)","m3u","m3u8")
+            isAcceptAllFileFilterUsed=false
+        }
+        if(chooser.showOpenDialog(null)!=JFileChooser.APPROVE_OPTION)return
+        val path=chooser.selectedFile?.toPath() ?: return
+        m3uBusy=true
+        pending.launch {
+            val result=withContext(Dispatchers.IO){runCatching {readLocalPlaylist(path)}}
+            m3uBusy=false
+            result.onSuccess { m3uProposal=it }.onFailure {
+                alert=if(it is IllegalArgumentException || it is IllegalStateException) it.message
+                    else "无法读取此本地歌单；音乐库未修改。"
+            }
+        }
+    }
     fun isMatch(track:Track) = filter.isBlank() || listOf(track.title,track.artist,track.album).any { it.contains(filter.trim(),ignoreCase=true) }
     fun syncEdit(edit:suspend()->Unit) { pending.launch { runCatching { edit() }.onFailure { alert=it.message?: "无法保存这项歌单修改。" } } }
     fun download(track:Track?) {
         if(track==null || track.isLocal) return
         if(downloads==null) {alert="本机离线资料无法安全打开。";return}
-        downloads.enqueue(track,preference)
+        downloads.enqueue(track,preference,profile.automaticCrossPlatform)
     }
     fun scanFolder() {
         val dialog=JFileChooser().apply {
@@ -643,7 +695,7 @@ fun main(args: Array<String>) {
             if(qqStart!=null && qqAccount!=null) {
                 DesktopQqCatalogPane(qqAccount,qqStart,searchSeed,state.currentTrack,state.isPlaying,
                     onBack={qqPane=null},
-                    onPlay={rows,index -> session.playRows(rows,index);qqPane=null;searchVisible=false;player=true},
+                    onPlay={rows,index -> session.playRows(rows,index);qqPane=null;searchVisible=false;discoveryVisible=false;player=true},
                     onImport={ id,selected ->
                         if(syncHost!=null) {
                             val songs=selected.songs.mapNotNull { toLxTrack(it.track) }
@@ -655,11 +707,45 @@ fun main(args: Array<String>) {
                                 }
                                 result.onSuccess {
                                     if(it.created.isEmpty()) alert="这份歌单已经导入。"
-                                    else { qqPane=null;searchVisible=false;settings=false;collection=null;requestedList=it.created.first();filter="" }
+                                    else { qqPane=null;searchVisible=false;discoveryVisible=false;settings=false;collection=null;requestedList=it.created.first();filter="" }
                                 }.onFailure {alert="没有导入这份歌单，现有歌单未修改。"}
                             }
                         }
                     })
+            } else if(localPlaylist!=null) {
+                val songs=remember(localTracks,localPlaylist) {
+                    val lookup=localTracks.associateBy(Track::id)
+                    localPlaylist.trackIds.mapNotNull(lookup::get)
+                }
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f)) {
+                        DesktopLocalTrackListPane(localPlaylist.id,localPlaylist.title,"仅本机 · 不参与洛雪同步",
+                            songs,state.currentTrack,state.isPlaying,
+                            onBack={localListId=null},onDelete={removeLocalList=localPlaylist},
+                            onPlay={rows,index->session.playRows(rows,index);localListId=null;discoveryVisible=false;player=true},
+                            onMore={trackMenu=null to it})
+                    }
+                    if(state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
+                        onExpand={localListId=null;discoveryVisible=false;player=true},onTogglePlayPause={session.toggle()},
+                        onNext={session.move(true)},onPrevious={session.move(false)},onOpenQueue={queue=true})
+                }
+            } else if(discoveryVisible) {
+                val sections=remember(localTracks,profile.recent,localFavorites,remoteFavorites,cloud) {
+                    val synced=cloud.lists.asSequence().flatMap {it.importableTracks().asSequence()}.take(6_000).toList()
+                    desktopLocalDiscovery(localTracks,profile.recent,localFavorites+remoteFavorites,synced,LocalDate.now())
+                }
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f)) {
+                        DesktopDiscoveryPane(sections,profile.localPlaylists,syncHost!=null,state.currentTrack,state.isPlaying,
+                            {discoveryVisible=false},::pickM3u,{localListId=it},
+                            {searchSeed="";qqPane=QqCatalogPaneMode.Discover},::browseOfficial,
+                            {rows,index->session.playRows(rows,index);discoveryVisible=false;player=true},
+                            {trackMenu=null to it})
+                    }
+                    if(state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
+                        onExpand={discoveryVisible=false;player=true},onTogglePlayPause={session.toggle()},
+                        onNext={session.move(true)},onPrevious={session.move(false)},onOpenQueue={queue=true})
+                }
             } else if (sourcesVisible && sources!=null) {
                 Box(Modifier.fillMaxSize().padding(24.dp)) { DesktopSourceScreen(sources) { sourcesVisible=false } }
             } else if (player && state.currentTrack!=null) {
@@ -716,8 +802,8 @@ fun main(args: Array<String>) {
                             }) { Text("返回音乐库") }
                             if(!settings) {
                                 IconButton({searchSeed="";searchVisible=true}) { Icon(Icons.Rounded.Search,"搜索全部曲目") }
-                                if(syncHost!=null && activeList==null && collection==null)
-                                    TextButton({searchSeed="";qqPane=QqCatalogPaneMode.Discover}){Text("发现")}
+                                if(activeList==null && collection==null)
+                                    TextButton({discoveryVisible=true}){Text("发现")}
                                 IconButton({settings=true}) { Icon(Icons.Rounded.Settings,"设置") }
                             }
                             if (!settings && collection=="本地音乐") Button(::pick) { Text("打开本地音频") }
@@ -725,6 +811,21 @@ fun main(args: Array<String>) {
                     }
                     if (settings) {
                         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(16.dp)) {
+                            GlassCard(Modifier.fillMaxWidth(),cornerRadius=20.dp) {
+                                Column(Modifier.fillMaxWidth().padding(15.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                                    Text("播放与音质",style=MaterialTheme.typography.titleMedium)
+                                    FlowRow(horizontalArrangement=Arrangement.spacedBy(7.dp)) {
+                                        AudioQuality.entries.forEach { quality ->
+                                            FilterChip(quality==preference,{session.selectQuality(quality)},label={Text(quality.badge)})
+                                        }
+                                    }
+                                    DesktopPlaybackSetting("无感自动换源兜底",
+                                        "尝试现有歌单里的同曲其他平台版本；关闭后仍可更换同平台音源。",
+                                        profile.automaticCrossPlatform,{session.setAutomaticCrossPlatform(it)})
+                                    DesktopPlaybackSetting("启动时不自动播放","默认只恢复队列与进度。关闭后，下次启动将继续播放。",
+                                        profile.noAutoStart,{session.setNoAutoStart(it)})
+                                }
+                            }
                             Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
                                 Text("外观")
                                 ThemeMode.entries.forEach { setting ->
@@ -854,6 +955,7 @@ fun main(args: Array<String>) {
                             leadingIcon={Icon(Icons.Rounded.Search,null)}, label={Text("筛选歌单和本地音乐")})
                         val songs=localTracks.filter(::isMatch)
                         val lists=cloud.lists.filter { filter.isBlank() || it.name.contains(filter.trim(),ignoreCase=true) }
+                        val privateLists=profile.localPlaylists.filter { filter.isBlank() || it.title.contains(filter.trim(),ignoreCase=true) }
                         LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(16.dp),
                             contentPadding=PaddingValues(vertical=14.dp)) {
                             if(filter.isBlank() && sources!=null && sourcesState.none{it.enabled}) item {
@@ -883,11 +985,13 @@ fun main(args: Array<String>) {
                                     verticalAlignment=Alignment.CenterVertically) {
                                     Text("我的歌单",style=MaterialTheme.typography.titleLarge)
                                     if(syncHost!=null || proofPane=="library") Row(horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-                                        if(syncHost!=null) TextButton({searchSeed="";qqPane=QqCatalogPaneMode.Share}){Text("导入链接")}
                                         SmallActionPill(Icons.Rounded.FolderOpen,if(backupBusy) "导入中" else "导入") {pickBackup()}
                                         SmallActionPill(Icons.Rounded.Add,"新建") {naming="new";titleInput=""}
                                     }
                                 }
+                            }
+                            item {
+                                TextButton({shareVisible=true}) {Text("识别分享链接")}
                             }
                             itemsIndexed(lists,key={ i,l -> l.id+"-"+i }) { _,item ->
                                 PlaylistLibraryRow(item.name,item.tracks.size,item.importableTracks().firstOrNull()?.coverUrl,false) {
@@ -895,9 +999,19 @@ fun main(args: Array<String>) {
                                 }
                             }
                             item {
+                                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+                                    verticalAlignment=Alignment.CenterVertically) {
+                                    Text("本地歌单",style=MaterialTheme.typography.titleMedium)
+                                    TextButton(::pickM3u,enabled=!m3uBusy) {Text(if(m3uBusy)"读取中…" else "导入 M3U")}
+                                }
+                            }
+                            itemsIndexed(privateLists,key={_,list->"local-"+list.id}) {_,list->
+                                PlaylistLibraryRow(list.title,list.trackIds.size,null,false){localListId=list.id}
+                            }
+                            item {
                                 Text("本地音乐",Modifier.padding(top=12.dp,bottom=4.dp),style=MaterialTheme.typography.titleMedium)
                                 if(localTracks.isEmpty()) Text("尚未打开音频 · 支持 ${LocalMusicReader.supportedDescription} 与同名 LRC。",color=lx.textSecondary)
-                                if(filter.isNotBlank() && songs.isEmpty() && lists.isEmpty()) Text("没有匹配结果。",color=lx.textSecondary)
+                                if(filter.isNotBlank() && songs.isEmpty() && lists.isEmpty() && privateLists.isEmpty()) Text("没有匹配结果。",color=lx.textSecondary)
                             }
                             itemsIndexed(songs,key={ i,t -> t.id+"-"+i }) { i,t ->
                                 TrackListItem(t,state.currentTrack?.id==t.id,state.isPlaying,
@@ -909,6 +1023,35 @@ fun main(args: Array<String>) {
                         onExpand={player=true},onTogglePlayPause={session.toggle()},onNext={session.move(true)},
                         onPrevious={session.move(false)},onOpenQueue={queue=true})
                 }
+            }
+            if(shareVisible) DesktopRecognizedShareDialog({shareVisible=false},syncHost!=null,
+                {page->shareVisible=false;browseOfficial(page)},
+                {id->shareVisible=false;searchSeed=id.toString();qqPane=QqCatalogPaneMode.Share})
+            m3uProposal?.let { proposal -> AlertDialog(
+                onDismissRequest={m3uProposal=null},title={Text("导入本地歌单")},
+                text={DesktopLocalPlaylistSummary(proposal)},confirmButton={TextButton({
+                    m3uProposal=null;m3uBusy=true
+                    pending.launch {
+                        val outcome=runCatching {session.saveLocalPlaylist(proposal)}
+                        m3uBusy=false
+                        outcome.onSuccess {
+                            localListId=proposal.playlist.id
+                            if(!it)alert="这个本地歌单已经在库中，没有重复导入。"
+                        }.onFailure {alert=it.message ?: "没有导入本地歌单。"}
+                    }
+                }){Text("导入到本机")}},dismissButton={TextButton({m3uProposal=null}){Text("取消")}})
+            }
+            removeLocalList?.let { wanted -> AlertDialog(
+                onDismissRequest={removeLocalList=null},title={Text("移除本地歌单？")},
+                text={Text("只移除应用里的歌单名称和顺序。不删除音频、M3U 文件、音乐库曲目或同步歌单。")},
+                confirmButton={TextButton({
+                    removeLocalList=null
+                    pending.launch {
+                        runCatching {session.removeLocalPlaylist(wanted.id)}
+                            .onSuccess {localListId=null}
+                            .onFailure {alert="没有移除本地歌单。"}
+                    }
+                }){Text("移除")}},dismissButton={TextButton({removeLocalList=null}){Text("取消")}})
             }
             trackMenu?.let { (list,track) -> TrackActionSheet(track,track.id in favorites || track.id in loved,
                 onDismiss={trackMenu=null},onPlayNext={session.enqueue(track,true)},onAddToQueue={session.enqueue(track,false)},

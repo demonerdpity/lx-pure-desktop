@@ -45,8 +45,8 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
     val configured by account.configured.collectAsState()
     val scope=rememberCoroutineScope()
     var mode by remember(start){mutableStateOf(start)}
-    var query by remember(seed){mutableStateOf(seed.take(160))}
-    var share by remember {mutableStateOf("")}
+    var query by remember(start,seed){mutableStateOf(seed.take(160).takeIf {start==QqCatalogPaneMode.Search}.orEmpty())}
+    var share by remember(start,seed){mutableStateOf(seed.take(2048).takeIf {start==QqCatalogPaneMode.Share}.orEmpty())}
     var currentShare by remember {mutableStateOf<Long?>(null)}
     var page by remember {mutableStateOf<CatalogPage?>(null)}
     var pageIndex by remember {mutableStateOf(0)}

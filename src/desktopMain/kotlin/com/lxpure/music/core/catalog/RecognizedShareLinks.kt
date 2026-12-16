@@ -1,0 +1,56 @@
+package com.lxpure.music.core.catalog
+
+import com.lxpure.music.domain.model.MusicSource
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+internal data class RecognizedPlaylistShare(val site:MusicSource,val page:String,val qqId:Long?=null)
+internal data class OfficialDiscoverPage(val site:MusicSource,val name:String,val page:String)
+
+// Fixed public web entries, not reverse-engineered catalogue endpoints. System browser, only when clicked.
+internal val officialDiscoverPages=listOf(
+    OfficialDiscoverPage(MusicSource.WY,"网易云 · 发现音乐","https://music.163.com/#/discover/playlist"),
+    OfficialDiscoverPage(MusicSource.TX,"QQ 音乐 · 排行榜","https://y.qq.com/n/ryqq/toplist/4"),
+    OfficialDiscoverPage(MusicSource.KW,"酷我 · 排行榜","https://m.kuwo.cn/newh5app/ranklist"),
+    OfficialDiscoverPage(MusicSource.KG,"酷狗 · 排行榜","https://www.kugou.com/yy/rank/home/1-8888.html"),
+    OfficialDiscoverPage(MusicSource.SODA,"汽水音乐 · 官网","https://qishui.douyin.com/")
+)
+private val numericId=Regex("[1-9][0-9]{0,18}")
+private fun String.asPlaylistId()=takeIf(numericId::matches)?.takeIf{it.toLongOrNull()!=null}
+private fun HttpUrl.numericalParameter(key:String):String? =
+    queryParameterValues(key).singleOrNull()?.asPlaylistId()
+private val shareToken=Regex("https://[^\\s<>\"'，。；）》]+",RegexOption.IGNORE_CASE)
+
+/** Read only paste text and construct canonical official links. Never resolve arbitrary short URL redirects. */
+internal fun recognizePlaylistShare(raw:String):RecognizedPlaylistShare? {
+    val input=raw.trim().takeIf {it.length in 1..2048} ?:return null
+    val matches=shareToken.findAll(input).take(9).toList()
+    if(matches.size !in 1..8) return null
+    return matches.mapNotNull { hit ->
+        val url=hit.value.trimEnd(')',']',',').toHttpUrlOrNull()?:return@mapNotNull null
+        if(!url.isHttps || url.port!=443 || url.username.isNotEmpty() || url.password.isNotEmpty())
+            return@mapNotNull null
+        when(url.host) {
+            "i2.y.qq.com","y.qq.com" -> {
+                val id=QqPersonalCatalog.playlistId(url.toString()) ?:return@mapNotNull null
+                RecognizedPlaylistShare(MusicSource.TX,"https://i2.y.qq.com/a/playlist/$id",id)
+            }
+            "music.163.com","y.music.163.com" -> {
+                val id=when(url.encodedPath) {
+                    "/playlist","/m/playlist" -> url.numericalParameter("id")
+                    "/" -> url.fragment?.takeIf {it.startsWith("/playlist?") }
+                        ?.let { ("https://music.163.com"+it).toHttpUrlOrNull()?.numericalParameter("id") }
+                    else -> null
+                }?:return@mapNotNull null
+                RecognizedPlaylistShare(MusicSource.WY,"https://music.163.com/#/playlist?id=$id")
+            }
+            "www.kuwo.cn","kuwo.cn","m.kuwo.cn" -> {
+                val id=if(url.pathSegments.size==2 && url.pathSegments.first()=="playlist_detail")
+                    url.pathSegments.last().asPlaylistId() else null
+                if(id==null) return@mapNotNull null
+                RecognizedPlaylistShare(MusicSource.KW,"https://www.kuwo.cn/playlist_detail/$id")
+            }
+            else -> null
+        }
+    }.distinct().singleOrNull()
+}

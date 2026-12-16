@@ -6,6 +6,7 @@ import com.lxpure.music.core.sync.readBoundedFile
 import com.lxpure.music.core.sync.writeAtomic
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.ThemeMode
+import com.lxpure.music.domain.model.RepeatMode
 import com.lxpure.music.domain.model.Track
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -17,11 +18,15 @@ internal data class DesktopPlaybackProfile(
     val local: List<Track> = emptyList(),
     val recent: List<Track> = emptyList(),
     val searchHistory: List<String> = emptyList(),
+    val localPlaylists: List<DesktopLocalPlaylist> = emptyList(),
     val localLoved: Set<String> = emptySet(),
     val queue: List<Track> = emptyList(),
     val queueIndex: Int = -1,
     val resumeMs: Long = 0L,
     val quality: AudioQuality = AudioQuality.FLAC,
+    val repeatMode: RepeatMode = RepeatMode.LIST_LOOP,
+    val automaticCrossPlatform: Boolean = true,
+    val noAutoStart: Boolean = true,
     val theme: ThemeMode = ThemeMode.DARK,
     val showLyricTranslation: Boolean = true,
     val onlineLyrics: Boolean = false,
@@ -34,6 +39,8 @@ internal data class DesktopPlaybackProfile(
             recent = recent.distinctBy(Track::id).take(140),
             searchHistory=searchHistory.mapNotNull(::safeSearchTerm).distinctBy(String::lowercase).take(30),
             localLoved=localLoved.take(2500).toSet(),
+            localPlaylists=localPlaylists.mapNotNull(DesktopLocalPlaylist::valid)
+                .distinctBy(DesktopLocalPlaylist::id).take(MAX_LOCAL_PLAYLISTS),
             queue=safe,queueIndex=queueIndex.coerceIn(-1,safe.lastIndex),resumeMs=resumeMs.coerceAtLeast(0),
             gain=if(gain.isFinite())gain.coerceIn(0f,1f) else 1f)
     }

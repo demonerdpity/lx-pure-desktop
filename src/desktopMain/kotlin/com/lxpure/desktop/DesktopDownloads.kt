@@ -61,7 +61,7 @@ internal class DesktopDownloads(
         it.trackId==track.id && it.status==DownloadStatus.COMPLETED
     }?.filePath?.let { Path.of(it) }?.takeIf { Files.isRegularFile(it,NOFOLLOW_LINKS) }
 
-    fun enqueue(track:Track,quality:AudioQuality):Job {
+    fun enqueue(track:Track,quality:AudioQuality,allowAlternates:Boolean=true):Job {
         if(track.isLocal || available(track)!=null ||
             state.value.any { it.trackId==track.id && it.status in listOf(DownloadStatus.QUEUED,DownloadStatus.DOWNLOADING) }) {
             return completedJob()
@@ -75,7 +75,7 @@ internal class DesktopDownloads(
                 var published:Path?=null
                 try {
                     check(done.size<maxCount && done.sumOf { it.size } < maxBytes) { "离线空间已满，请先移除旧下载。" }
-                    val resolved=resolver.firstPlayable(track,quality,scripts()) { candidate ->
+                    val resolved=resolver.firstPlayable(track,quality,scripts(),allowAlternates=allowAlternates) { candidate ->
                         val path=try {fetch(candidate,cache)} catch(cancel:CancellationException) {throw cancel}
                         catch (_:Exception) {null} ?: return@firstPlayable null
                         val length=runCatching {

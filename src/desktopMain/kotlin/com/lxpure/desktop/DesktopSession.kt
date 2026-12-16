@@ -74,9 +74,10 @@ internal class DesktopSession(
     val settings = stored.asStateFlow()
     private val initial = stored.value
     private val initialSong = initial.queue.getOrNull(initial.queueIndex)
+    private val startupApplied=java.util.concurrent.atomic.AtomicBoolean()
     private var pendingResume = initialSong?.id?.let { it to initial.resumeMs }
     private val _state = MutableStateFlow(PlayerState(queue=initial.queue,currentIndex=initial.queueIndex,
-        durationMs=initialSong?.durationMs ?: 0))
+        durationMs=initialSong?.durationMs ?: 0,repeatMode=initial.repeatMode))
     val state = _state.asStateFlow()
     private val _progress = MutableStateFlow(PlaybackProgress(
         positionMs=initial.resumeMs,durationMs=initialSong?.durationMs ?: 0))
@@ -134,7 +135,8 @@ internal class DesktopSession(
         }
     }
     private fun snapshot():DesktopPlaybackProfile = stored.value.copy(local=_localSongs.value,
-        queue=_state.value.queue,queueIndex=_state.value.currentIndex,resumeMs=_progress.value.positionMs,quality=_quality.value)
+        queue=_state.value.queue,queueIndex=_state.value.currentIndex,resumeMs=_progress.value.positionMs,
+        quality=_quality.value,repeatMode=_state.value.repeatMode)
     private fun rememberCurrent() {
         _state.value.currentTrack?.let { song -> stored.update { it.copy(recent=(listOf(song)+it.recent)
             .distinctBy(Track::id).take(140)) } }
@@ -163,6 +165,21 @@ internal class DesktopSession(
     fun setTheme(mode:ThemeMode) = scope.launch { guard.withLock {
         stored.update { it.copy(theme=mode) };persistLocked()
     } }
+    fun setAutomaticCrossPlatform(enabled:Boolean)=scope.launch {guard.withLock {
+        stored.update {it.copy(automaticCrossPlatform=enabled)};persistLocked()
+    }}
+    fun setNoAutoStart(stayPaused:Boolean)=scope.launch {guard.withLock {
+        stored.update {it.copy(noAutoStart=stayPaused)};persistLocked()
+    }}
+    /** Called only by the user's normal application launcher. Resumes once, never silently by default. */
+    fun applyStartupPlayback():Job? {
+        if(!startupApplied.compareAndSet(false,true) || initial.noAutoStart || initialSong==null)return null
+        return choose {guard.withLock {
+            val now=_state.value
+            if(now.currentTrack?.id==initialSong.id && !now.isPlaying && !playable)
+                openIndexLocked(now.currentIndex,true)
+        }}
+    }
     fun setAnimation(enabled:Boolean) = scope.launch { guard.withLock {
         stored.update { it.copy(animatedCover=enabled) };persistLocked()
     } }
@@ -251,6 +268,38 @@ internal class DesktopSession(
         }
     }
 
+    /** A local import has no dependency on (and no path into) the sync ledger. */
+    suspend fun saveLocalPlaylist(proposal:LocalPlaylistProposal):Boolean=withContext(Dispatchers.IO) {
+        guard.withLock {
+            val target=writableStore ?: error("本机音乐库无法安全保存。")
+            val playlist=proposal.playlist.valid() ?: error("本地歌单无效。")
+            val local=snapshot()
+            if(local.localPlaylists.any { it.id==playlist.id }) return@withLock false
+            require(local.localPlaylists.size<MAX_LOCAL_PLAYLISTS) {"最多保留 $MAX_LOCAL_PLAYLISTS 个本地歌单。"}
+            require(proposal.songs.map(Track::id)==playlist.trackIds &&
+                proposal.songs.all {it.isLocal && it.source==MusicSource.LOCAL && !it.localUri.isNullOrBlank()})
+            val songs=(local.local+proposal.songs).distinctBy(Track::id)
+            require(songs.size<=2500) {"本机音乐库已满，未导入任何曲目。"}
+            val updated=local.copy(local=songs,localPlaylists=local.localPlaylists+playlist)
+            target.save(updated)
+            _localSongs.value=songs
+            stored.value=updated
+            true
+        }
+    }
+    suspend fun removeLocalPlaylist(id:String):Boolean=withContext(Dispatchers.IO) {
+        guard.withLock {
+            val target=writableStore ?: error("本机音乐库无法安全保存。")
+            val local=snapshot()
+            val lists=local.localPlaylists.filterNot {it.id==id}
+            if(lists.size==local.localPlaylists.size)return@withLock false
+            val updated=local.copy(localPlaylists=lists)
+            target.save(updated)
+            stored.value=updated
+            true
+        }
+    }
+
     suspend fun open(files: List<Path>, play: Boolean = true) = choose {
         val songs=files.distinct().take(250).mapNotNull(LocalMusicReader::track)
         guard.withLock {
@@ -320,7 +369,8 @@ internal class DesktopSession(
             return
         }
         try {
-            val path = Path.of(song.localUri ?: error("本地文件地址已失效。"))
+            val path = Path.of(song.localUri ?: error("本地文件地址已失效。")).toAbsolutePath().normalize()
+            check(Files.isRegularFile(path,NOFOLLOW_LINKS) && path.toRealPath()==path) {"本地文件不再可用。"}
             val duration = engine.open(path)
             val summary = when {
                 path.name.endsWith(".flac",true) -> "FLAC · "+(engine.rate()/1000)+" kHz"
@@ -333,7 +383,7 @@ internal class DesktopSession(
             val stem=path.nameWithoutExtension
             fun sidecar(name: String): String? = runCatching {
                 val text=path.resolveSibling(name)
-                if (Files.isRegularFile(text) && Files.size(text)<=262144) Files.readString(text) else null
+                com.lxpure.music.core.sync.readBoundedFile(text,262_144)?.decodeToString()
             }.getOrNull()
             val lyrics=LrcParser.parse(sidecar(stem+".lrc"),sidecar(stem+".tr.lrc"))
             if (play) engine.play()
@@ -396,8 +446,10 @@ internal class DesktopSession(
                 if(failedStreamIds.isNotEmpty())"当前音源已中断，没有其他已授权音源可接续。"
                 else "还没有启用自定义音源，请在设置导入。"
             }
-            val linked = (song.alternates + alternateLookup(song)).distinctBy(Track::id)
-            val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active,preferredSourceId=prefer) { candidate ->
+            val crossPlatform=stored.value.automaticCrossPlatform
+            val linked=if(crossPlatform) (song.alternates+alternateLookup(song)).distinctBy(Track::id) else emptyList()
+            val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active,
+                allowAlternates=crossPlatform,preferredSourceId=prefer) { candidate ->
                 val reader=try {range(candidate)} catch (cancel:CancellationException) {throw cancel}
                     catch (_:Exception) {null}
                 if(reader!=null) {
@@ -514,13 +566,17 @@ internal class DesktopSession(
         val next=s.repeatMode.next()
         navigator.onModeChanged(s.queue.size,s.currentIndex,next)
         _state.update { it.copy(repeatMode=next) }
+        persistLocked()
     } }
     fun sleep(minutes: Int?) = scope.launch { guard.withLock {
         sleepyUntilNanos=minutes?.let { System.nanoTime()+it.coerceIn(1,720)*60_000_000_000L }
         _progress.update { it.copy(sleepTimerRemainingMs=minutes?.times(60_000L)) }
     } }
     fun volume(value: Float) = scope.launch { guard.withLock {
-        stored.update { it.copy(gain=value.coerceIn(0f,1f)) };engine.volume(value)
+        if(value.isFinite()) {
+            val gain=value.coerceIn(0f,1f)
+            stored.update { it.copy(gain=gain) };engine.volume(gain)
+        }
     } }
     fun remove(index: Int) = scope.launch { guard.withLock {
         val s=_state.value
