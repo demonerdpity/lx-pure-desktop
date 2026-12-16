@@ -1,6 +1,7 @@
 package com.lxpure.desktop
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -19,6 +20,11 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.player.PlayerState
+import com.lxpure.music.core.sync.DesktopSyncHost
+import com.lxpure.music.core.sync.LxListPreview
+import com.lxpure.music.core.sync.LxRemoteList
+import com.lxpure.music.core.sync.emptyLxSnapshot
+import com.lxpure.music.ui.settings.LxSyncSettingsRow
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.ui.components.FloatingMiniPlayer
@@ -26,8 +32,12 @@ import com.lxpure.music.ui.player.FullPlayerScreen
 import com.lxpure.music.ui.player.QueueBottomSheet
 import com.lxpure.music.ui.theme.LocalLxColors
 import com.lxpure.music.ui.theme.LxPureTheme
+import com.sun.jna.Platform
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -38,6 +48,20 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 fun main(args: Array<String>) {
+    if (args.contentEquals(arrayOf("--hotkey-smoke"))) {
+        require(Platform.isWindows())
+        val key=mapOf(MediaKey.NEXT to "Ctrl+Alt+Shift+F10")
+        WindowsHotkeys {}.use { one ->
+            WindowsHotkeys {}.use { two ->
+                one.configure(key)
+                check(runCatching { two.configure(key) }.isFailure){"Expected a Win32 registration conflict."}
+                one.configure(emptyMap())
+                two.configure(key)
+            }
+        }
+        println("PASS Windows RegisterHotKey: initial register, conflict, release, and re-registration (no keyboard injection)")
+        return
+    }
     if (args.firstOrNull()=="--render-preview") {
         require(args.size==2)
         renderPreview(Path.of(args[1]))
@@ -69,6 +93,16 @@ fun main(args: Array<String>) {
     } else null
     if(args.isNotEmpty() && bench==null) error("Unsupported arguments.")
     val session=DesktopSession(silent=bench!=null)
+    val host = if(bench==null) runCatching { DesktopSyncHost() }.getOrNull() else null
+    val shortcuts=if (host!=null && Platform.isWindows()) WindowsHotkeys { action ->
+        when (action) {
+            MediaKey.PREVIOUS -> session.move(false)
+            MediaKey.TOGGLE -> session.toggle()
+            MediaKey.NEXT -> session.move(true)
+        }
+    } else null
+    val keyPrefs=host?.takeIf { shortcuts!=null }?.let { HotkeyPreferences(it.hotkeyFile) }
+    if (keyPrefs!=null) runCatching { shortcuts?.configure(keyPrefs.load()) }
     try {
         application {
             var visible by remember { mutableStateOf(true) }
@@ -104,9 +138,9 @@ fun main(args: Array<String>) {
             if (visible) Window(
                 onCloseRequest={ if (tray) visible=false else exitApplication() },
                 title="轻雪音乐",icon=icon,state=rememberWindowState(width=1120.dp,height=704.dp)
-            ) { DesktopApp(session) }
+            ) { DesktopApp(session,host,shortcuts,keyPrefs) }
         }
-    } finally { session.close() }
+    } finally { shortcuts?.close(); host?.close(); session.close() }
 }
 
 @Composable internal fun SharedMobilePlayer(
@@ -128,7 +162,8 @@ fun main(args: Array<String>) {
         onOpenQueue=onQueue,onSelectQuality=onQuality,onSetSleepTimer=onSleep)
 }
 
-@Composable private fun DesktopApp(session: DesktopSession) {
+@Composable private fun DesktopApp(session: DesktopSession, syncHost:DesktopSyncHost?,
+    shortcuts:WindowsHotkeys?, keyPrefs:HotkeyPreferences?) {
     val state by session.state.collectAsState()
     val notice by session.notice.collectAsState()
     val pending=rememberCoroutineScope()
@@ -137,6 +172,18 @@ fun main(args: Array<String>) {
     var alert by remember { mutableStateOf<String?>(null) }
     var favorites by remember { mutableStateOf<Set<String>>(emptySet()) }
     var mode by remember { mutableStateOf(ThemeMode.DARK) }
+    var settings by remember { mutableStateOf(false) }
+    var requestedList by remember { mutableStateOf<String?>(null) }
+    var naming by remember { mutableStateOf<String?>(null) }
+    var titleInput by remember { mutableStateOf("") }
+    var deleteAsk by remember { mutableStateOf<String?>(null) }
+    var showKeys by remember { mutableStateOf(false) }
+    var keyStatus by remember { mutableStateOf<String?>(null) }
+    var keyFields by remember { mutableStateOf(runCatching { keyPrefs?.load().orEmpty() }.getOrDefault(emptyMap())) }
+    val empty = remember { MutableStateFlow(LxListPreview(emptyList(),null,emptyLxSnapshot)) }
+    val cloud by (syncHost?.ledger?.view?:empty).collectAsState()
+    val activeList = cloud.lists.firstOrNull { it.id==requestedList }
+    fun syncEdit(edit:suspend()->Unit) { pending.launch { runCatching { edit() }.onFailure { alert=it.message?: "无法保存这项歌单修改。" } } }
     fun pick() {
         val found=FileDialog(null as Frame?,"选择本地音乐",FileDialog.LOAD).apply {
             isMultipleMode=true
@@ -168,24 +215,67 @@ fun main(args: Array<String>) {
                 Column(Modifier.fillMaxSize().padding(24.dp)) {
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
                         verticalAlignment=Alignment.CenterVertically) {
-                        Text("音乐库", style=MaterialTheme.typography.headlineMedium)
+                        Text(if(settings) "设置" else activeList?.name ?: "音乐库", style=MaterialTheme.typography.headlineMedium)
                         Row(horizontalArrangement=Arrangement.spacedBy(12.dp),verticalAlignment=Alignment.CenterVertically) {
                             TextButton({mode=if(mode==ThemeMode.DARK)ThemeMode.LIGHT else ThemeMode.DARK}) { Text(mode.label) }
-                            Button(::pick) { Text("打开本地音频") }
+                            TextButton({settings=!settings}) { Text(if(settings) "音乐库" else "设置") }
+                            if (!settings) Button(::pick) { Text("打开本地音频") }
                         }
                     }
-                    if (state.queue.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center) {
-                        Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(16.dp)) {
-                            Icon(Icons.Rounded.MusicNote,null, Modifier.size(44.dp),tint=lx.accent)
-                            Text("还没有本地音乐",style=MaterialTheme.typography.titleLarge)
-                            Text("播放 WAVE、FLAC 或 MP3，也可读取同名 LRC。",color=lx.textSecondary)
-                            TextButton(::pick) { Text("选择音频文件") }
+                    if (settings) {
+                        Column(Modifier.weight(1f).fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(18.dp)) {
+                            if (syncHost!=null) LxSyncSettingsRow(syncHost.sync)
+                            else Text("本机同步资料无法安全打开，这次没有自动连接。",color=lx.textSecondary)
+                            if(shortcuts!=null && keyPrefs!=null) {
+                                HorizontalDivider(color=lx.hairline)
+                                TextButton({showKeys=true}) { Text("Windows 自定义全局快捷键") }
+                            }
+                            HorizontalDivider(color=lx.hairline)
+                            Text("关于轻雪音乐",style=MaterialTheme.typography.titleMedium)
+                            Text("桌面原版界面验证版本",color=lx.textSecondary)
                         }
-                    } else LazyColumn(Modifier.weight(1f)) {
-                        itemsIndexed(state.queue,key={ i,t -> t.id+"-"+i }) { i,t ->
-                            ListItem(headlineContent={Text(t.title)},supportingContent={Text(t.artist)},
-                                leadingContent={Icon(Icons.Rounded.MusicNote,null)},
-                                trailingContent={IconButton({session.select(i);player=true}){Icon(Icons.Rounded.PlayCircle,"播放")}})
+                    } else if (activeList!=null) {
+                        Row(verticalAlignment=Alignment.CenterVertically) {
+                            TextButton({requestedList=null}) { Text("返回音乐库") }
+                            if(activeList.id !in listOf("love","default")) {
+                                TextButton({naming=activeList.id;titleInput=activeList.name}){Text("重命名")}
+                                TextButton({deleteAsk=activeList.id}){Text("删除歌单")}
+                            }
+                        }
+                        val tracks = remember(activeList) { activeList.importableTracks() }
+                        val loved = remember(cloud) { cloud.lists.firstOrNull { it.id=="love" }?.importableTracks()?.map { it.id }?.toSet().orEmpty() }
+                        LazyColumn(Modifier.weight(1f)) {
+                            if(tracks.isEmpty()) item { Text("这个歌单还没有可显示的曲目。",Modifier.padding(14.dp),color=lx.textSecondary) }
+                            itemsIndexed(tracks,key={ i,t -> t.id+"-"+i }) { _,t ->
+                                ListItem(headlineContent={Text(t.title)},supportingContent={Text(t.artist)},
+                                    leadingContent={Icon(Icons.Rounded.MusicNote,null)},
+                                    trailingContent={TextButton({
+                                        if(syncHost!=null) syncEdit { syncHost.ledger.setFavorite(t,t.id !in loved) }
+                                    }){Text(if(t.id in loved) "取消收藏" else "收藏")}})
+                            }
+                        }
+                    } else {
+                        LazyColumn(Modifier.weight(1f)) {
+                            item {
+                                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+                                    verticalAlignment=Alignment.CenterVertically) {
+                                    Text("我的歌单",style=MaterialTheme.typography.titleMedium)
+                                    if(syncHost!=null) TextButton({naming="new";titleInput=""}) { Text("新建歌单") }
+                                }
+                            }
+                            itemsIndexed(cloud.lists,key={ i,l -> l.id+"-"+i }) { _,item ->
+                                ListItem(headlineContent={Text(item.name)},supportingContent={Text(item.tracks.size.toString()+" 首")},
+                                    modifier=Modifier.clickable { requestedList=item.id })
+                            }
+                            item {
+                                Text("本地音乐",Modifier.padding(top=12.dp,bottom=4.dp),style=MaterialTheme.typography.titleMedium)
+                                if(state.queue.isEmpty()) Text("尚未打开音频 · 支持 WAVE、FLAC、MP3 与同名 LRC。",color=lx.textSecondary)
+                            }
+                            itemsIndexed(state.queue,key={ i,t -> t.id+"-"+i }) { i,t ->
+                                ListItem(headlineContent={Text(t.title)},supportingContent={Text(t.artist)},
+                                    leadingContent={Icon(Icons.Rounded.MusicNote,null)},
+                                    trailingContent={IconButton({session.select(i);player=true}){Icon(Icons.Rounded.PlayCircle,"播放")}})
+                            }
                         }
                     }
                     if(state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
@@ -193,6 +283,52 @@ fun main(args: Array<String>) {
                         onPrevious={session.move(false)},onOpenQueue={queue=true})
                 }
             }
+            naming?.let { id -> AlertDialog(
+                onDismissRequest={naming=null},title={Text(if(id=="new") "新建歌单" else "重命名歌单")},
+                text={OutlinedTextField(titleInput,{titleInput=it},singleLine=true,label={Text("歌单名")})},
+                confirmButton={TextButton({
+                    val edited=titleInput
+                    naming=null
+                    if(syncHost!=null && edited.isNotBlank()) syncEdit {
+                        if(id=="new") requestedList=syncHost.ledger.create(edited) else syncHost.ledger.rename(id,edited)
+                    }
+                }){Text("保存")}},dismissButton={TextButton({naming=null}){Text("取消")}})
+            }
+            deleteAsk?.let { id -> AlertDialog(
+                onDismissRequest={deleteAsk=null},title={Text("删除歌单？")},
+                text={Text("删除会同步给其他设备。不会删除你电脑上的音频文件。")},
+                confirmButton={TextButton({
+                    deleteAsk=null
+                    if(syncHost!=null) syncEdit { syncHost.ledger.removeList(id);requestedList=null }
+                }){Text("删除")}},dismissButton={TextButton({deleteAsk=null}){Text("取消")}})
+            }
+            if(showKeys && shortcuts!=null && keyPrefs!=null) AlertDialog(
+                onDismissRequest={showKeys=false},title={Text("Windows 自定义全局快捷键")},
+                text={Column(verticalArrangement=Arrangement.spacedBy(9.dp)) {
+                    Text("留空即不占用按键。例如 Ctrl+Alt+P。")
+                    MediaKey.entries.forEach { action ->
+                        OutlinedTextField(keyFields[action].orEmpty(),{value -> keyFields=keyFields+(action to value)},
+                            label={Text(action.caption)},singleLine=true,modifier=Modifier.fillMaxWidth())
+                    }
+                    keyStatus?.let { Text(it,color=lx.danger) }
+                }},
+                confirmButton={TextButton({
+                    val edited=keyFields
+                    pending.launch {
+                        val result=withContext(Dispatchers.IO) {
+                            runCatching {
+                                val previous=keyPrefs.load()
+                                shortcuts.configure(edited)
+                                try { keyPrefs.save(edited) }
+                                catch (e:Exception) { runCatching { shortcuts.configure(previous) };throw e }
+                            }
+                        }
+                        if(result.isSuccess) {keyStatus=null;showKeys=false}
+                        else keyStatus=result.exceptionOrNull()?.message?:"无法设置快捷键。"
+                    }
+                }){Text("保存")}},
+                dismissButton={TextButton({showKeys=false}){Text("取消")}}
+            )
             if(queue) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
                 onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()})
             (alert?:notice)?.let { warning -> if (alert!=null) AlertDialog(

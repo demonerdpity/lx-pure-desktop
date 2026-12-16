@@ -28,6 +28,9 @@ jobs:
       - name: Run actual Kotlin entry point against synthetic FLAC
         shell: pwsh
         run: gradle --no-daemon --console=plain run "--args=--audio-smoke build/native/24-bit-fixture.flac"
+      - name: Test real Win32 hotkey registration and conflicts
+        shell: pwsh
+        run: gradle --no-daemon --console=plain run "--args=--hotkey-smoke"
       - name: Render original mobile components with Windows Skia
         shell: pwsh
         run: gradle --no-daemon --console=plain run "--args=--render-preview build/windows-frames"
@@ -43,6 +46,7 @@ jobs:
           $installer = $setups[0]
           "$($installer.Name) $($installer.Length) bytes" | Set-Content build/windows-installer-size.txt
           (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLower() | Add-Content build/windows-installer-size.txt
+          Get-Content build/windows-installer-size.txt
           if ($installer.Length -gt 200000000) { throw 'Installer exceeded 200 MB target' }
       - name: Sample packaged app in the hosted Windows session
         shell: pwsh

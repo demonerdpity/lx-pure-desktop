@@ -23,11 +23,13 @@ kotlin {
             dependencies {
                 implementation(compose.desktop.currentOs)
                 implementation("net.java.dev.jna:jna:5.17.0")
+                implementation("net.java.dev.jna:jna-platform:5.17.0")
+                implementation("com.squareup.okhttp3:okhttp:4.12.0")
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
             }
         }
         val desktopTest by getting {
-            dependencies { implementation(kotlin("test-junit")) }
+            dependencies { implementation(kotlin("test-junit")); implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2") }
         }
     }
 }
