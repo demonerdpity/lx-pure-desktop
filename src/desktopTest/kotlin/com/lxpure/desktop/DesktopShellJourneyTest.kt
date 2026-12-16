@@ -11,6 +11,7 @@ import com.lxpure.music.core.userapi.DesktopSourceLibrary
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.ui.theme.LxPureTheme
 import java.awt.Dimension
+import java.awt.Insets
 import java.awt.Rectangle
 import java.nio.file.Files
 import java.nio.file.Path
@@ -79,6 +80,12 @@ class DesktopShellJourneyTest {
                 } finally {scene.close()}
             }
         } finally {directory.toFile().deleteRecursively()}
+    }
+
+    @Test fun maximizedWorkAreaRespectsTaskbarAndNegativeMonitorCoordinates() {
+        val monitor=Rectangle(-1920,40,1920,1040)
+        assertEquals(Rectangle(-1920,40,1920,996),desktopWorkArea(monitor,Insets(0,0,44,0)))
+        assertEquals(Rectangle(-1850,50,1846,1010),desktopWorkArea(monitor,Insets(10,70,20,4)))
     }
 
     @Test fun resizingKeepsTheOppositeEdgeAndMinimumDimensions() {

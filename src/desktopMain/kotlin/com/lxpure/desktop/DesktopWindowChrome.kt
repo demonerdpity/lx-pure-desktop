@@ -14,6 +14,10 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -21,25 +25,99 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowScope
 import androidx.compose.ui.window.WindowState
 import com.lxpure.music.ui.theme.LocalLxColors
 import java.awt.Cursor
+import com.sun.jna.Native
+import com.sun.jna.Platform
+import com.sun.jna.platform.win32.User32
+import com.sun.jna.platform.win32.WinDef.HWND
+import com.sun.jna.platform.win32.WinUser
 import java.awt.Dimension
+import java.awt.Frame
+import java.awt.Insets
+import java.awt.Toolkit
 import java.awt.MouseInfo
 import java.awt.Point
 import java.awt.Rectangle
 
 internal const val DESKTOP_PREVIEW_VERSION = "0.3.8"
 
+/**
+ * A borderless AWT frame on Windows ignores Frame.MAXIMIZED_BOTH. Fit the current
+ * monitor's logical work area and retain the actual floating rectangle instead.
+ * Only the application's own HWND is used, for native minimize/restore.
+ */
+internal class DesktopWindowPlacement {
+    var maximized by mutableStateOf(false)
+        private set
+    private var floatingBounds:Rectangle?=null
+    private var fittedFrame:Frame?=null
+
+    fun toggle(frame:Frame) {
+        if(maximized) {
+            floatingBounds?.let { frame.bounds=Rectangle(it) }
+            floatingBounds=null
+            fittedFrame=null
+            maximized=false
+        } else {
+            floatingBounds=Rectangle(frame.bounds)
+            frame.bounds=desktopMonitorWorkArea(frame)
+            fittedFrame=frame
+            maximized=true
+        }
+    }
+
+    fun reapplyOnRemount(frame:Frame) {
+        if(maximized && fittedFrame!==frame) {
+            frame.bounds=desktopMonitorWorkArea(frame)
+            fittedFrame=frame
+        }
+    }
+
+    fun release(frame:Frame) {
+        if(fittedFrame===frame)fittedFrame=null
+    }
+}
+
+internal fun desktopWorkArea(bounds:Rectangle,insets:Insets):Rectangle = Rectangle(
+    bounds.x+insets.left,bounds.y+insets.top,
+    (bounds.width-insets.left-insets.right).coerceAtLeast(1),
+    (bounds.height-insets.top-insets.bottom).coerceAtLeast(1)
+)
+
+internal fun desktopMonitorWorkArea(frame:Frame):Rectangle {
+    val config=frame.graphicsConfiguration
+    return desktopWorkArea(config.bounds,Toolkit.getDefaultToolkit().getScreenInsets(config))
+}
+
+internal fun minimizeDesktopWindow(frame:Frame,state:WindowState,minimized:Boolean) {
+    state.isMinimized=minimized
+    if(Platform.isWindows() && frame.isDisplayable) {
+        User32.INSTANCE.ShowWindow(HWND(Native.getWindowPointer(frame)),
+            if(minimized)WinUser.SW_MINIMIZE else WinUser.SW_RESTORE)
+    }
+}
+
+internal fun isDesktopWindowMinimized(frame:Frame):Boolean {
+    if(Platform.isWindows() && frame.isDisplayable) {
+        val placement=WinUser.WINDOWPLACEMENT()
+        if(User32.INSTANCE.GetWindowPlacement(HWND(Native.getWindowPointer(frame)),placement).booleanValue())
+            return placement.showCmd==WinUser.SW_SHOWMINIMIZED
+    }
+    return frame.extendedState and Frame.ICONIFIED != 0
+}
+
 @Composable internal fun WindowScope.DesktopTitleBar(
-    state:WindowState,menuVisible:Boolean,onMenu:(Boolean)->Unit,onClose:()->Unit
+    state:WindowState,placement:DesktopWindowPlacement,menuVisible:Boolean,onMenu:(Boolean)->Unit,onClose:()->Unit
 ) {
-    val maximized=state.placement==WindowPlacement.Maximized
-    DesktopTitleStrip(maximized,menuVisible,onMenu,{state.isMinimized=true},
-        {state.placement=if(maximized)WindowPlacement.Floating else WindowPlacement.Maximized},
-        onClose) { modifier,content -> WindowDraggableArea(modifier) {content()} }
+    val frame=window as Frame
+    SideEffect {if(frame.isShowing)placement.reapplyOnRemount(frame)}
+    DesktopTitleStrip(placement.maximized,menuVisible,onMenu,{minimizeDesktopWindow(frame,state,true)},
+        {placement.toggle(frame)},onClose) { modifier,content ->
+        if(placement.maximized)Box(modifier){content()} else WindowDraggableArea(modifier) {content()}
+    }
 }
 
 @Composable internal fun DesktopTitleStrip(
@@ -50,14 +128,13 @@ internal const val DESKTOP_PREVIEW_VERSION = "0.3.8"
     Row(Modifier.fillMaxWidth().height(46.dp).background(colors.background).padding(start=14.dp,end=6.dp),
         verticalAlignment=Alignment.CenterVertically) {
         dragArea(Modifier.weight(1f).fillMaxHeight()) {
-            Row(Modifier.fillMaxSize(),verticalAlignment=Alignment.CenterVertically,
-                horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxSize().pointerInput(maximized) { detectTapGestures(onDoubleTap={maximize()}) },
+                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(24.dp).clip(RoundedCornerShape(8.dp)).background(colors.accent.copy(alpha=.16f)),
                     contentAlignment=Alignment.Center) {
                     Icon(Icons.Rounded.MusicNote,null,Modifier.size(15.dp),tint=colors.accent)
                 }
-                Text("轻雪音乐",Modifier.pointerInput(maximized){detectTapGestures(onDoubleTap={maximize()})},
-                    color=colors.textPrimary,style=MaterialTheme.typography.labelLarge)
+                Text("轻雪音乐",color=colors.textPrimary,style=MaterialTheme.typography.labelLarge)
                 Spacer(Modifier.weight(1f))
             }
         }
@@ -96,9 +173,9 @@ internal fun resizedDesktopBounds(start:Rectangle,minimum:Dimension,edge:Desktop
 }
 
 /** Eight narrow invisible grips for the app's own undecorated window. No polling or global mouse hook. */
-@Composable internal fun WindowScope.DesktopResizeOverlay(state:WindowState) {
+@Composable internal fun WindowScope.DesktopResizeOverlay(placement:DesktopWindowPlacement) {
     val frame=window as? java.awt.Frame ?:return
-    if(state.placement!=WindowPlacement.Floating || !frame.isResizable)return
+    if(placement.maximized || !frame.isResizable)return
     Box(Modifier.fillMaxSize()) {
         @Composable fun grip(edge:DesktopResizeEdge,shape:Modifier) {
             Box(shape.pointerHoverIcon(PointerIcon(Cursor.getPredefinedCursor(edge.cursor)))

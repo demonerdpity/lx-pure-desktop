@@ -451,9 +451,16 @@ fun main(args: Array<String>) {
             val tray=remember { SystemTray.isSupported() }
             val chrome=remember {Platform.isWindows()}
             val appWindow=rememberWindowState(width=1120.dp,height=704.dp)
+            val windowPlacement=remember {DesktopWindowPlacement()}
+            var mountedFrame by remember {mutableStateOf<java.awt.Frame?>(null)}
             val icon=rememberVectorPainter(Icons.Rounded.MusicNote)
             val closeWindow={windowMenu=false;if(tray)visible=false else exitApplication()}
-            val showWindow={appWindow.isMinimized=false;visible=true}
+            val showWindow={
+                appWindow.isMinimized=false
+                mountedFrame?.takeIf {chrome && it.isShowing && isDesktopWindowMinimized(it)}
+                    ?.let {minimizeDesktopWindow(it,appWindow,false)}
+                visible=true
+            }
             if (bench!=null) LaunchedEffect(Unit) {
                 val marker=bench.second
                 try {
@@ -495,16 +502,24 @@ fun main(args: Array<String>) {
             ) {
                 SideEffect { window.minimumSize=Dimension(425,440) }
                 if(chrome) {
+                    val frame=window as java.awt.Frame
+                    DisposableEffect(frame) {
+                        mountedFrame=frame
+                        onDispose {
+                            if(mountedFrame===frame)mountedFrame=null
+                            windowPlacement.release(frame)
+                        }
+                    }
                     val windowPrefs by session.settings.collectAsState()
                     LxPureTheme(windowPrefs.theme) {
                         Box(Modifier.fillMaxSize()) {
                             Column(Modifier.fillMaxSize()) {
-                                DesktopTitleBar(appWindow,windowMenu,{windowMenu=it},closeWindow)
+                                DesktopTitleBar(appWindow,windowPlacement,windowMenu,{windowMenu=it},closeWindow)
                                 Box(Modifier.weight(1f).fillMaxWidth()) {
                                     DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads)
                                 }
                             }
-                            DesktopResizeOverlay(appWindow)
+                            DesktopResizeOverlay(windowPlacement)
                         }
                     }
                 } else DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads)

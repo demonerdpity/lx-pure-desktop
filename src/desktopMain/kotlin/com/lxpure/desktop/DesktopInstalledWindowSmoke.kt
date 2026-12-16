@@ -3,10 +3,10 @@ package com.lxpure.desktop
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
-import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.lxpure.music.domain.model.ThemeMode
@@ -37,6 +37,7 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
     },"lx-preview-window-proof-watchdog").apply {isDaemon=true;start()}
     application {
         val state=rememberWindowState(width=900.dp,height=580.dp)
+        val placement=remember {DesktopWindowPlacement()}
         Window(onCloseRequest={
             Files.writeString(output,"FAIL installed window: closed unexpectedly during "+stage.get())
             exitApplication()
@@ -45,8 +46,8 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
             SideEffect {frame.minimumSize=Dimension(425,440)}
             LxPureTheme(ThemeMode.DARK) {
                 Box(Modifier.fillMaxSize()) {
-                    Column {DesktopTitleBar(state,false,{},{exitApplication()})}
-                    DesktopResizeOverlay(state)
+                    Column {DesktopTitleBar(state,placement,false,{},{exitApplication()})}
+                    DesktopResizeOverlay(placement)
                 }
             }
             LaunchedEffect(frame) {
@@ -60,18 +61,21 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
                     val resized=resizedDesktopBounds(before,frame.minimumSize,DesktopResizeEdge.BottomRight,67,39)
                     frame.bounds=resized
                     withTimeout(5000){while(frame.width!=resized.width || frame.height!=resized.height)delay(30)}
-                    phase("maximizing actual Windows frame")
-                    state.placement=WindowPlacement.Maximized
-                    withTimeout(6500){while((frame.extendedState and Frame.MAXIMIZED_BOTH)!=Frame.MAXIMIZED_BOTH)delay(40)}
-                    phase("restoring from maximize")
-                    state.placement=WindowPlacement.Floating
-                    withTimeout(6500){while((frame.extendedState and Frame.MAXIMIZED_BOTH)!=0)delay(40)}
+                    phase("maximizing into the actual Windows work area")
+                    val normal=Rectangle(frame.bounds)
+                    val workArea=desktopMonitorWorkArea(frame)
+                    check(normal!=workArea) {"Fixture window unexpectedly covers the entire work area."}
+                    placement.toggle(frame)
+                    withTimeout(6500){while(!placement.maximized || frame.bounds!=workArea)delay(40)}
+                    phase("restoring the exact original window rectangle")
+                    placement.toggle(frame)
+                    withTimeout(6500){while(placement.maximized || frame.bounds!=normal)delay(40)}
                     phase("minimizing actual Windows frame")
-                    state.isMinimized=true
-                    withTimeout(6500){while((frame.extendedState and Frame.ICONIFIED)==0)delay(40)}
+                    minimizeDesktopWindow(frame,state,true)
+                    withTimeout(6500){while(!isDesktopWindowMinimized(frame))delay(40)}
                     phase("restoring from minimize")
-                    state.isMinimized=false
-                    withTimeout(6500){while((frame.extendedState and Frame.ICONIFIED)!=0)delay(40)}
+                    minimizeDesktopWindow(frame,state,false)
+                    withTimeout(6500){while(isDesktopWindowMinimized(frame)||!frame.isShowing)delay(40)}
                     stage.set("exiting after successful window checks")
                     Files.writeString(output,"PASS installed 0.3.8 undecorated window, resize, maximize/restore and minimize/restore")
                 } catch(error:Exception) {
