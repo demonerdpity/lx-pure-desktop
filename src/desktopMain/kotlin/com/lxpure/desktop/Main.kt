@@ -81,6 +81,7 @@ import java.awt.FileDialog
 import java.awt.Dimension
 import java.awt.Frame
 import java.awt.SystemTray
+import javax.swing.JFileChooser
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -123,6 +124,51 @@ fun main(args: Array<String>) {
                 println("PASS app main(): FLAC native decode, clock, seek, pause and resume through DesktopSession")
             }
         }
+        return
+    }
+    if (args.firstOrNull()=="--media-library-smoke") {
+        require(args.size==2)
+        val audio=Path.of(args[1]).toAbsolutePath()
+        val tmp=Files.createTempDirectory("lx-media-library-smoke")
+        val music=Files.createDirectory(tmp.resolve("我的合成音乐"))
+        Files.copy(audio,music.resolve("合成文件.flac"))
+        val midi=Track("wy_library_119","线上合成曲","合成乐手",album="合成专辑",source=MusicSource.WY,songmid="library_119")
+        val script=DesktopScript("合成授权源","""
+            /** @name 合成授权源 */
+            lx.on(lx.EVENT_NAMES.request, function() { return 'https://audio.synthetic.example/test.flac'; });
+            lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:"music",actions:["musicUrl"],qualitys:["flac"]}}});
+        """.trimIndent(),setOf("audio.synthetic.example"))
+        val requests=java.util.concurrent.atomic.AtomicInteger()
+        val stub=DesktopOnlineLyrics { url->
+            requests.incrementAndGet()
+            require(url.host=="lrclib.net" && url.queryParameter("track_name")=="线上合成曲")
+            val seconds=url.queryParameter("duration")?.toInt() ?: error("Missing synthetic duration")
+            DesktopOnlineLyrics.Reply(200,"""{"trackName":"线上合成曲","artistName":"合成乐手","duration":$seconds,"syncedLyrics":"[00:01.00]测试歌词"}""")
+        }
+        try {
+            runBlocking {
+                DesktopSession(silent=true,scripts={listOf(script)},store=DesktopPlaybackStore(tmp.resolve("state")),
+                    fallback=DesktopSourceFallback(DesktopScriptRuntime()),lyricLookup=stub,
+                    stage={Files.copy(audio,tmp.resolve("staged-audio.audio"),StandardCopyOption.REPLACE_EXISTING)},
+                    deleteStaged={Files.deleteIfExists(it)}).use { session->
+                    check(session.scanLocalFolder(music)==1)
+                    check(session.scanLocalFolder(music)==0)
+                    check(session.localSongs.value.single().title=="合成文件")
+                    session.playRows(listOf(midi),0).join()
+                    check(session.state.value.isPlaying)
+                    delay(300)
+                    check(requests.get()==0) { "Default-off lyrics sent a query." }
+                    session.setOnlineLyrics(true).join()
+                    withTimeout(2500) { while(session.state.value.lyrics.lines.isEmpty())delay(40) }
+                    check(session.state.value.lyrics.lines.single().text=="测试歌词")
+                    session.playRows(session.localSongs.value,0).join()
+                    check(session.state.value.isPlaying)
+                    delay(300)
+                    check(requests.get()==1 && session.state.value.lyrics.lines.isEmpty()) { "Local playback queried or retained online lyrics." }
+                }
+            }
+        } finally { tmp.toFile().deleteRecursively() }
+        println("PASS selected folder scan/dedup, original player real audio, opt-in synchronized lyrics, local playback sends no song data")
         return
     }
     if (args.firstOrNull()=="--offline-smoke") {
@@ -359,6 +405,7 @@ fun main(args: Array<String>) {
     var sourcesVisible by remember { mutableStateOf(proofPane=="sources") }
     var searchVisible by remember { mutableStateOf(proofPane=="search") }
     var searchSeed by remember { mutableStateOf(if(proofPane=="search") "合成" else "") }
+    var scanning by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf("") }
     var choosePlaylist by remember { mutableStateOf<Track?>(null) }
     var removeSong by remember { mutableStateOf<Pair<String,Track>?>(null) }
@@ -393,6 +440,22 @@ fun main(args: Array<String>) {
         if(track==null || track.isLocal) return
         if(downloads==null) {alert="本机离线资料无法安全打开。";return}
         downloads.enqueue(track,preference)
+    }
+    fun scanFolder() {
+        val dialog=JFileChooser().apply {
+            dialogTitle="选择本机音乐文件夹";fileSelectionMode=JFileChooser.DIRECTORIES_ONLY
+            isMultiSelectionEnabled=false
+        }
+        if(dialog.showOpenDialog(null)!=JFileChooser.APPROVE_OPTION) return
+        val path=dialog.selectedFile?.toPath() ?: return
+        scanning=true
+        pending.launch {
+            val result=runCatching {session.scanLocalFolder(path)}
+            scanning=false
+            result.onSuccess { count->
+                alert=if(count==0)"未发现新的 WAV、FLAC 或 MP3。" else "已添加 $count 首本地音乐，不会上传到同步服务器。"
+            }.onFailure {alert="没有扫描到文件，请检查目录是否可读。"}
+        }
     }
     fun pick() {
         val found=FileDialog(null as Frame?,"选择本地音乐",FileDialog.LOAD).apply {
@@ -480,6 +543,15 @@ fun main(args: Array<String>) {
                                 Text("显示歌词翻译")
                                 Switch(profile.showLyricTranslation,{session.setTranslation(it)})
                             }
+                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(14.dp),
+                                verticalAlignment=Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("在线歌词（LRCLIB）")
+                                    Text("默认关闭。开启后，只将在线播放曲目的歌名、歌手、专辑和时长发给 LRCLIB。",
+                                        color=lx.textSecondary)
+                                }
+                                Switch(profile.onlineLyrics,{session.setOnlineLyrics(it)})
+                            }
                             if(sources!=null) TextButton({sourcesVisible=true}) { Text("自定义音源") }
                             if(shortcuts!=null && keyPrefs!=null) {
                                 HorizontalDivider(color=lx.hairline)
@@ -515,6 +587,10 @@ fun main(args: Array<String>) {
                             }
                         }
                     } else if(collection!=null) {
+                        if(collection=="本地音乐") TextButton(::scanFolder,enabled=!scanning) {
+                            Icon(Icons.Rounded.FolderOpen,null);Spacer(Modifier.width(8.dp))
+                            Text(if(scanning)"扫描中…" else "扫描音乐文件夹")
+                        }
                         val rows=when(collection) {
                             "我喜欢的" -> (localFavorites+remoteFavorites).distinctBy(Track::id)
                             "最近播放" -> profile.recent

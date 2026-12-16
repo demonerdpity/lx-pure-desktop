@@ -21,10 +21,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.security.MessageDigest
 import kotlin.io.path.name
 import kotlin.io.path.nameWithoutExtension
 
@@ -36,6 +34,7 @@ internal class DesktopSession(
     private val store: DesktopPlaybackStore? = null,
     private val offline: (Track)->Path? = { null },
     private val alternateLookup: (Track)->List<Track> = { emptyList() },
+    private val lyricLookup:DesktopOnlineLyrics=DesktopOnlineLyrics(),
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
     private val engine = NativeSoundEngine(silent)
@@ -58,11 +57,13 @@ internal class DesktopSession(
     private var sleepyUntilNanos: Long? = null
     private var stagedPath: Path? = null
     private var playable = false
+    private var lyricWorker:Job? = null
     private val _localSongs = MutableStateFlow(initial.local)
     val localSongs = _localSongs.asStateFlow()
     private val _quality = MutableStateFlow(initial.quality)
     val preferredQuality = _quality.asStateFlow()
     private fun releaseAudio() {
+        lyricWorker?.cancel();lyricWorker=null
         engine.unload()
         stagedPath?.let { runCatching { deleteStaged(it) } }
         stagedPath=null
@@ -92,6 +93,27 @@ internal class DesktopSession(
     fun setTranslation(enabled:Boolean) = scope.launch { guard.withLock {
         stored.update { it.copy(showLyricTranslation=enabled) };persistLocked()
     } }
+    fun setOnlineLyrics(enabled:Boolean) = scope.launch { guard.withLock {
+        stored.update { it.copy(onlineLyrics=enabled) }
+        val current=_state.value
+        if(!enabled) {
+            lyricWorker?.cancel();lyricWorker=null
+            if(current.currentTrack?.isLocal==false) _state.update { it.copy(lyrics=LrcParser.parse(null,null)) }
+        } else if(current.isPlaying && current.activeProviderName!="离线下载") {
+            current.currentTrack?.takeUnless(Track::isLocal)?.let(::requestLyrics)
+        }
+        persistLocked()
+    } }
+    private fun requestLyrics(track:Track) {
+        if(track.isLocal || !stored.value.onlineLyrics)return
+        lyricWorker?.cancel()
+        lyricWorker=scope.launch {
+            val ready=lyricLookup.lookup(track) ?: return@launch
+            guard.withLock {
+                if(_state.value.currentTrack?.id==track.id && stored.value.onlineLyrics) _state.update { it.copy(lyrics=ready) }
+            }
+        }
+    }
     fun enqueue(song:Track,next:Boolean) = scope.launch { guard.withLock {
         val old=_state.value
         val order=old.queue.toMutableList()
@@ -139,16 +161,25 @@ internal class DesktopSession(
         }
     }
 
-    suspend fun open(files: List<Path>, play: Boolean = true) = withContext(Dispatchers.IO) {
+    suspend fun scanLocalFolder(folder:Path):Int=withContext(Dispatchers.IO) {
+        val scanned=LocalMusicReader.collect(folder).mapNotNull(LocalMusicReader::track)
         guard.withLock {
-            val songs = files.distinct().take(250).filter { Files.isRegularFile(it) }.map { path ->
-                val absolute=path.toAbsolutePath().normalize()
-                val id = MessageDigest.getInstance("SHA-256").digest(absolute.toString().toByteArray(StandardCharsets.UTF_8))
-                    .take(10).joinToString("") { "%02x".format(it.toInt() and 255) }
-                Track(id="local_$id",title=path.nameWithoutExtension,artist="本地音乐",
-                    source=MusicSource.LOCAL,localUri=absolute.toString())
+            val original=_localSongs.value
+            val seen=original.mapTo(hashSetOf(),Track::id)
+            val keep=(original+scanned).distinctBy(Track::id).take(2500)
+            _localSongs.value=keep
+            persistLocked()
+            keep.count { it.id !in seen }
+        }
+    }
+
+    suspend fun open(files: List<Path>, play: Boolean = true) = withContext(Dispatchers.IO) {
+        val songs=files.distinct().take(250).mapNotNull(LocalMusicReader::track)
+        guard.withLock {
+            if (songs.isEmpty()) {
+                _notice.value="未选中可播放的 WAV、FLAC 或 MP3。"
+                return@withLock
             }
-            if (songs.isEmpty()) return@withLock
             _localSongs.update { (it+songs).distinctBy(Track::id).take(2500) }
             _state.update { it.copy(queue=songs,currentIndex=0) }
             navigator.onQueueReplaced(songs.size,0,_state.value.repeatMode)
@@ -295,7 +326,10 @@ internal class DesktopSession(
                     canSkipPrevious=navigator.canSkipPrevious(rows.size,index,now.repeatMode),
                     canSkipNext=navigator.canSkipNext(rows.size,index,now.repeatMode))
             }
-            if(play) rememberCurrent()
+            if(play) {
+                rememberCurrent()
+                requestLyrics(song.copy(durationMs=resolved.duration))
+            }
             persistLocked()
         } catch (cancel:CancellationException) {
             releaseAudio()

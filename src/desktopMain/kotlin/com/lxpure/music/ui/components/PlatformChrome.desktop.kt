@@ -32,9 +32,10 @@ import com.lxpure.music.ui.theme.LocalLxColors
 ) {
     val colors=LocalLxColors.current
     val loader=LocalDesktopArtwork.current
-    val image by produceState<ImageBitmap?>(null,url,isThumbnail,loader) {
+    val thumbnail=isThumbnail || size.value<=144f
+    val image by produceState<ImageBitmap?>(null,url,thumbnail,loader) {
         value=null
-        if(url!=null && loader!=null) value=loader.image(url,isThumbnail)
+        if(url!=null && loader!=null) value=loader.image(url,thumbnail)
     }
     Box(
         modifier.size(size).clip(RoundedCornerShape(cornerRadius)).background(

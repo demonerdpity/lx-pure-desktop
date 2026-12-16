@@ -23,6 +23,7 @@ internal data class DesktopPlaybackProfile(
     val quality: AudioQuality = AudioQuality.FLAC,
     val theme: ThemeMode = ThemeMode.DARK,
     val showLyricTranslation: Boolean = true,
+    val onlineLyrics: Boolean = false,
     val animatedCover: Boolean = true,
     val gain: Float = 1f
 ) {
