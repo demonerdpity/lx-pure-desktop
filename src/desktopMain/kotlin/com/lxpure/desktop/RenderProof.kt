@@ -17,6 +17,12 @@ import com.lxpure.music.core.player.AmbientPalette
 import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.domain.model.Track
+import com.lxpure.music.domain.model.MusicSource
+import com.lxpure.music.core.sync.DesktopLxLedger
+import com.lxpure.music.core.sync.DesktopDeviceStore
+import com.lxpure.music.core.sync.LxSyncDevice
+import com.lxpure.music.core.sync.LxAutoSync
+import com.lxpure.music.core.userapi.DesktopSourceLibrary
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.ui.theme.LxPureTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,4 +80,48 @@ internal fun renderPreview(directory: Path) {
             }
         } finally { scene.close() }
     }
+    val temp=Files.createTempDirectory("lx-app-ui-proof")
+    try {
+        val host=DesktopSourceLibrary(temp.resolve("sources"))
+        val script=host.parse("/** @name 合成静音源 */\nlx.send(lx.EVENT_NAMES.inited,{sources:{}});").single()
+        host.import(listOf(script),setOf("audio.synthetic.example"))
+        val ledger=DesktopLxLedger(temp.resolve("ledger"))
+        val a=Track("local_mock","合成曲 · 月光洒在长长的海平面上","合成乐手",
+            album="宽屏排布验证",source=MusicSource.LOCAL,localUri="fixtures/silent-example.flac")
+        val b=Track("wy_118209","合成曲 · 灯塔", "合成乐手",album="验证",source=MusicSource.WY,songmid="118209")
+        kotlinx.coroutines.runBlocking {
+            val list=ledger.create("我的宽屏演示歌单")
+            ledger.addTrack(list,b)
+            ledger.setFavorite(b,true)
+        }
+        val store=DesktopPlaybackStore(temp.resolve("playback"))
+        store.save(DesktopPlaybackProfile(local=listOf(a),recent=listOf(b,a),localLoved=setOf(a.id)))
+        val previewSync=LxAutoSync(ledger,object: DesktopDeviceStore {
+            override fun load():LxSyncDevice?=null
+            override fun save(device:LxSyncDevice)=error("Synthetic render must not contact an account.")
+            override fun forget()=Unit
+        })
+        try { DesktopSession(silent=true,store=store).use { session ->
+            listOf("library","settings","sources","search").forEachIndexed { index,pane ->
+                val width=if(index%2==0)1080 else 900
+                val height=if(index%2==0)710 else 880
+                val scene=ImageComposeScene(width,height,Density(if(index%2==0)1f else 1.5f)) {
+                    DesktopApp(session,null,null,null,host,null,proofPane=pane,proofCloud=ledger.view.value,proofSync=previewSync)
+                }
+                try {
+                    repeat(10) { pass->
+                        scene.render(pass*26_000_000L).close()
+                        Thread.sleep(28)
+                    }
+                    scene.render(290_000_000L).use { image->
+                        val output=directory.resolve("lx-app-proof-"+pane+".png")
+                        requireNotNull(image.encodeToData(EncodedImageFormat.PNG)).use {Files.write(output,it.bytes)}
+                        check(Files.size(output)>10_000) {"App screen proof unexpectedly blank."}
+                        println("PASS exact mounted application pane "+pane+" "+width+"×"+height)
+                    }
+                } finally {scene.close()}
+            }
+        } } finally { previewSync.close() }
+    } finally { temp.toFile().deleteRecursively() }
+
 }

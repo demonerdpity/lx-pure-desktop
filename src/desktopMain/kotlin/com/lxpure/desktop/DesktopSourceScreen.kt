@@ -14,6 +14,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.userapi.DesktopSourceLibrary
+import com.lxpure.music.core.userapi.DesktopSourceHttp
+import com.lxpure.music.core.userapi.LxScriptParser
 import com.lxpure.music.core.userapi.PendingSource
 import com.lxpure.music.core.userapi.StoredSource
 import com.lxpure.music.ui.theme.LocalLxColors
@@ -39,6 +42,9 @@ import java.awt.Frame
     var removing by remember { mutableStateOf<StoredSource?>(null) }
     var showPaste by remember { mutableStateOf(false) }
     var paste by remember { mutableStateOf("") }
+    var showUrl by remember { mutableStateOf(false) }
+    var remote by remember { mutableStateOf("") }
+    var export by remember { mutableStateOf<Set<String>?>(null) }
     var allowed by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -71,6 +77,12 @@ import java.awt.Frame
                     },enabled=!saving) { Icon(Icons.Rounded.FolderOpen,null);Spacer(Modifier.width(8.dp));Text("从文件导入") }
                     TextButton({paste="";showPaste=true},enabled=!saving) {
                         Icon(Icons.Rounded.Code,null);Spacer(Modifier.width(8.dp));Text("粘贴脚本")
+                    }
+                    TextButton({remote="";showUrl=true},enabled=!saving) {
+                        Icon(Icons.Rounded.Link,null);Spacer(Modifier.width(8.dp));Text("链接导入")
+                    }
+                    TextButton({export=emptySet()},enabled=entries.isNotEmpty() && !saving) {
+                        Icon(Icons.Rounded.IosShare,null);Spacer(Modifier.width(8.dp));Text("导出")
                     }
                 }
             }
@@ -117,11 +129,57 @@ import java.awt.Frame
         },enabled=paste.isNotBlank()){Text("下一步")}},
         dismissButton={TextButton({showPaste=false}){Text("取消")}}
     )
+    if(showUrl) AlertDialog(onDismissRequest={if(!saving)showUrl=false},title={Text("从链接导入音源")},
+        text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            Text("只读取你填写的 HTTPS 链接。不会自动跟随跳转，也不会立即运行脚本。")
+            OutlinedTextField(remote,{if(it.length<=2048)remote=it},singleLine=true,label={Text("HTTPS 脚本链接")})
+        }},confirmButton={TextButton({
+            val url=remote
+            scope.launch {
+                saving=true
+                val result=withContext(Dispatchers.IO) {runCatching {
+                    library.parse(DesktopSourceHttp.readUserChosenScript(url))
+                }}
+                saving=false
+                result.onSuccess {items->showUrl=false;allowed="";pending=items}
+                    .onFailure {message=it.message?:"未读到音源。"}
+            }
+        },enabled=!saving && remote.isNotBlank()){Text(if(saving)"读取中" else "下一步")}},
+        dismissButton={TextButton({showUrl=false},enabled=!saving){Text("取消")}})
+    export?.let { checked ->
+        AlertDialog(onDismissRequest={if(!saving)export=null},title={Text("导出音源包")},
+            text={Column(Modifier.heightIn(max=380.dp).verticalScroll(rememberScrollState())) {
+                Text("导出的 JSON 可导入手机。脚本原文外流可能泄露你写入的访问凭据，请只在信任的设备之间使用。")
+                entries.forEach { item ->
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                        Checkbox(item.script.id in checked,{active-> export=if(active) checked+item.script.id else checked-item.script.id})
+                        Text(item.name)
+                    }
+                }
+            }},confirmButton={TextButton({
+                val chosen=FileDialog(null as Frame?,"保存音源包",FileDialog.SAVE).apply {
+                    file=LxScriptParser.defaultExportFileName()
+                    isVisible=true
+                }.files.firstOrNull()?.toPath()
+                if(chosen!=null) scope.launch {
+                    saving=true
+                    val result=withContext(Dispatchers.IO) {runCatching {library.writeExport(chosen,checked)}}
+                    saving=false
+                    result.onSuccess { export=null;message="已保存 $it 个音源。" }
+                        .onFailure { message=it.message ?: "未能保存此文件。" }
+                }
+            },enabled=checked.isNotEmpty()&&!saving){Text("另存为")}},
+            dismissButton={TextButton({export=null},enabled=!saving){Text("取消")}})
+    }
     pending?.let { items ->
+        val suggested=remember(items){DesktopSourceLibrary.suggestHosts(items)}
         AlertDialog(onDismissRequest={if(!saving)pending=null},title={Text("确认音源访问范围")},
             text={Column(Modifier.heightIn(max=386.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                 Text(items.take(5).joinToString("、") { it.name }+(if(items.size>5)" 等 ${items.size} 个音源" else ""))
                 Text("只授权你信任且有权使用的域名。脚本不能访问本地文件、局域网、其他域名，或自动跟随跳转。域名权限会用于本次导入的每份脚本。")
+                if(suggested.isNotEmpty()) TextButton({
+                    allowed=suggested.joinToString(", ")
+                }){Text("填入脚本内检测到的候选域名")}
                 OutlinedTextField(allowed,{if(it.length<=4000)allowed=it},label={
                     Text("HTTPS 域名（用逗号或换行分隔）")
                 },leadingIcon={Icon(Icons.Rounded.Link,null)},maxLines=4)

@@ -1,0 +1,75 @@
+package com.lxpure.music.ui.components
+
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import com.lxpure.music.core.userapi.DesktopSourceHttp
+import com.lxpure.music.core.userapi.permittedSourceUri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.jetbrains.skia.Image
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import javax.imageio.ImageIO
+import javax.imageio.stream.MemoryCacheImageInputStream
+
+internal fun interface ArtworkAccess { suspend fun image(uri:String,thumbnail:Boolean):ImageBitmap? }
+internal val LocalDesktopArtwork=staticCompositionLocalOf<ArtworkAccess?> {null}
+
+/** No public CDN is contacted unless the user has explicitly approved its exact HTTPS domain. */
+internal class DesktopArtworkCache(private val domains:Set<String>):ArtworkAccess {
+    private data class Key(val value:String,val pixels:Int)
+    private val cache=LinkedHashMap<Key,ImageBitmap>(12,0.75f,true)
+    private var cachedBytes=0
+    private val loading=Semaphore(2)
+    override suspend fun image(uri:String, thumbnail:Boolean):ImageBitmap? {
+        if(permittedSourceUri(uri,domains)==null) return null
+        val key=Key(uri,if(thumbnail) 144 else 520)
+        synchronized(cache){cache[key]?.let{return it}}
+        return loading.withPermit {
+            synchronized(cache){cache[key]?.let{return@withPermit it}}
+            val image=withContext(Dispatchers.IO) {
+                val bytes=DesktopSourceHttp.readApprovedImage(uri,domains) ?: return@withContext null
+                runCatching { decodeThumbnail(bytes,key.pixels) }.getOrNull()
+            } ?: return@withPermit null
+            synchronized(cache) {
+                cache[key]?.let{return@withPermit it}
+                cache[key]=image
+                cachedBytes+=image.width*image.height*4
+                while(cachedBytes>13_000_000 || cache.size>26) {
+                    val first=cache.entries.iterator()
+                    val old=first.next().value
+                    cachedBytes-=old.width*old.height*4
+                    first.remove()
+                }
+            }
+            image
+        }
+    }
+    companion object {
+        internal fun decodeThumbnail(raw:ByteArray,maxPx:Int):ImageBitmap? {
+            if(raw.size !in 12..2_000_000 || maxPx !in 48..1024) return null
+            val small=MemoryCacheImageInputStream(ByteArrayInputStream(raw)).use{ input->
+                val readers=ImageIO.getImageReaders(input)
+                if(!readers.hasNext()) return null
+                val decoder=readers.next()
+                try {
+                    if(decoder.formatName.lowercase() !in listOf("png","jpeg","gif")) return null
+                    decoder.setInput(input,true,true)
+                    val w=decoder.getWidth(0)
+                    val h=decoder.getHeight(0)
+                    if(w !in 1..8192 || h !in 1..8192 || w.toLong()*h>18_000_000L) return null
+                    val factor=((maxOf(w,h)+maxPx-1)/maxPx).coerceAtLeast(1)
+                    decoder.read(0,decoder.defaultReadParam.apply{setSourceSubsampling(factor,factor,0,0)})
+                } finally {decoder.dispose()}
+            }
+            val transformed=ByteArrayOutputStream().use { out->
+                if(!ImageIO.write(small,"png",out))return null
+                out.toByteArray()
+            }
+            return Image.makeFromEncoded(transformed).use { it.toComposeImageBitmap() }
+        }
+    }
+}

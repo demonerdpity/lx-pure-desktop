@@ -31,9 +31,9 @@ jobs:
       - name: Run source fallback through native decoder and Unicode path
         shell: pwsh
         run: gradle --no-daemon --console=plain run "--args=--source-smoke build/native/24-bit-fixture.flac"
-      - name: Test source bounds and approved domain rules
+      - name: Verify all Windows regressions using the official loopback sync fixture
         shell: pwsh
-        run: gradle --no-daemon --console=plain desktopTest --tests "*DesktopScriptRuntimeTest*" --tests "*DesktopSourceLibraryTest*"
+        run: ./tools/verify-windows-sync.ps1
       - name: Retest playback resume and completed offline library
         shell: pwsh
         run: |
@@ -74,3 +74,12 @@ jobs:
             build/windows-frames/*.png
             build/windows-installer-size.txt
             build/compose/binaries/main/exe/*.exe
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        if: always()
+        with:
+          name: kotlin-windows-visual-evidence
+          if-no-files-found: warn
+          retention-days: 5
+          path: |
+            build/windows-frames/*.png
+            build/windows-memory.json

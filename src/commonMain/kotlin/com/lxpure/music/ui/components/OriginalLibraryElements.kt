@@ -364,3 +364,24 @@ fun SmallActionPill(
         }
     }
 }
+
+/** Android library playlist row, with data passed without the Android storage ViewModel. */
+@Composable
+fun PlaylistLibraryRow(title:String,count:Int,coverUrl:String?,external:Boolean,onClick:()->Unit) {
+    val lxColors = LocalLxColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick=onClick).padding(horizontal=20.dp,vertical=6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AlbumArtwork(coverUrl,title,56.dp,14.dp,isThumbnail=true)
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title,style=MaterialTheme.typography.titleMedium,color=lxColors.textPrimary,maxLines=1,
+                overflow=TextOverflow.Ellipsis)
+            Spacer(Modifier.height(2.dp))
+            Text("$count 首歌曲"+if(external)" · 外部导入" else "",style=MaterialTheme.typography.bodyMedium,
+                color=lxColors.textSecondary)
+        }
+        Icon(Icons.Rounded.ChevronRight,null,tint=lxColors.textTertiary)
+    }
+}

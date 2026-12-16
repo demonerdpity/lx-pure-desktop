@@ -46,6 +46,18 @@ class DesktopScriptRuntimeTest {
         assertEquals(listOf(one.id,two.id),attempted)
     }
 
+    @Test fun manualChoiceTriesItsLowerQualityButNeverBindingFutureSongs() = runBlocking {
+        val regular = js("常用","return '$url?preferred=0';","'flac'")
+        val manual = js("手选","return '$url?preferred=1';","'320k'")
+        val fallback = DesktopSourceFallback(DesktopScriptRuntime())
+        val selected = fallback.firstPlayable(track,AudioQuality.FLAC,listOf(regular,manual),preferredSourceId=manual.id){it}
+        assertEquals(manual.id,selected?.source?.id)
+        assertEquals(AudioQuality.Q320K,selected?.quality)
+        val next = fallback.firstPlayable(track,AudioQuality.FLAC,listOf(regular,manual)){it}
+        assertEquals(regular.id,next?.source?.id)
+        assertEquals(AudioQuality.FLAC,next?.quality)
+    }
+
     @Test fun fallsBackToLowerQualityAndHonorsSourcePriority() = runBlocking {
         val one = js("一号","return '$url';","'320k'")
         val two = js("二号","throw Error('unavailable');","'flac'")

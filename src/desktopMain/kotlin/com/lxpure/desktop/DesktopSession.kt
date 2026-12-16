@@ -17,6 +17,7 @@ import com.lxpure.music.domain.model.Track
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -117,8 +118,9 @@ internal class DesktopSession(
             canSkipNext=navigator.canSkipNext(it.queue.size,it.currentIndex,it.repeatMode)) }
         scope.launch {
             while (isActive) {
-                val playing = _state.value.isPlaying
-                delay(if (playing) 250 else 650)
+                // No polling while paused or before the user starts audio.
+                _state.first { it.isPlaying }
+                delay(250)
                 guard.withLock {
                     val old = _state.value
                     if (!old.isPlaying) return@withLock
@@ -171,7 +173,18 @@ internal class DesktopSession(
         }
         persistLocked()
     } }
-    private suspend fun openIndexLocked(index: Int, play: Boolean) {
+    fun trySource(id:String?) = scope.launch { guard.withLock {
+        val selected=_state.value
+        val song=selected.currentTrack ?: return@withLock
+        if(song.isLocal) return@withLock
+        if(id==null && scripts().none { it.id!=selected.activeStreamSourceId }) {
+            _notice.value="没有其他已授权的音源。"
+            return@withLock
+        }
+        pendingResume=song.id to _progress.value.positionMs
+        openIndexLocked(selected.currentIndex,true,prefer=id,exclude=if(id==null)selected.activeStreamSourceId else null,forceSource=true)
+    } }
+    private suspend fun openIndexLocked(index: Int, play: Boolean, prefer:String?=null, exclude:String?=null,forceSource:Boolean=false) {
         val s = _state.value
         val song = s.queue.getOrNull(index) ?: return
         val resume=pendingResume?.takeIf { it.first==song.id }?.second ?: 0L
@@ -180,11 +193,11 @@ internal class DesktopSession(
         _notice.value=null
         _progress.value=PlaybackProgress()
         _state.update { it.copy(currentIndex=index,isPlaying=false,isBuffering=true,durationMs=0,
-            lyrics=LrcParser.parse(null,null),activeProviderName=null,activeQualityBadge=null) }
+            lyrics=LrcParser.parse(null,null),activeProviderName=null,activeQualityBadge=null,activeStreamSourceId=null) }
         if (!song.isLocal) {
-            val downloaded=offline(song)
+            val downloaded=if(forceSource)null else offline(song)
             if(downloaded!=null && openDownloaded(song,index,play,resume,downloaded)) return
-            openSourceTrack(song,index,play,resume)
+            openSourceTrack(song,index,play,resume,prefer,exclude)
             return
         }
         try {
@@ -250,12 +263,12 @@ internal class DesktopSession(
     }
 
     private data class StagedAudio(val path:Path,val duration:Long,val candidate:ScriptCandidate)
-    private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long) {
-        val active = runCatching(scripts).getOrDefault(emptyList())
+    private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long,prefer:String?,exclude:String?) {
+        val active = runCatching(scripts).getOrDefault(emptyList()).filter { it.id!=exclude }
         try {
             check(active.isNotEmpty()) { "还没有启用自定义音源，请在设置导入。" }
             val linked = (song.alternates + alternateLookup(song)).distinctBy(Track::id)
-            val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active) { candidate ->
+            val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active,preferredSourceId=prefer) { candidate ->
                 val file = runCatching { stage(candidate) }.getOrNull() ?: return@firstPlayable null
                 try {
                     val duration=engine.open(file)
@@ -277,6 +290,7 @@ internal class DesktopSession(
                 rows[index]=song.copy(durationMs=resolved.duration)
                 now.copy(queue=rows,currentIndex=index,isPlaying=play,isBuffering=false,durationMs=resolved.duration,
                     activeProviderName=resolved.candidate.source.name,
+                    activeStreamSourceId=resolved.candidate.source.id,
                     activeQualityBadge=resolved.candidate.quality.badge,
                     canSkipPrevious=navigator.canSkipPrevious(rows.size,index,now.repeatMode),
                     canSkipNext=navigator.canSkipNext(rows.size,index,now.repeatMode))

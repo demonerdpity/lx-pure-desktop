@@ -203,13 +203,16 @@ internal data class ScriptCandidate(val source: DesktopScript, val track: Track,
 internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) {
     suspend fun <T : Any> firstPlayable(
         track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
-        accept: (ScriptCandidate) -> T?
+        preferredSourceId:String? = null, accept: (ScriptCandidate) -> T?
     ): T? = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         val scripts = ordered.take(20)
         val failed = mutableSetOf<String>()
         val candidates = if (allowAlternates) listOf(track) + track.alternates.distinctBy { it.id }.take(8) else listOf(track)
-        for (candidate in candidates) for (quality in AudioQuality.fallbackChain(preferred)) for (source in scripts) {
+        val preferredSources = scripts.filter { it.id==preferredSourceId }
+        val others=scripts.filterNot { it.id==preferredSourceId }
+        val bands=listOf(preferredSources,others).filter { it.isNotEmpty() }
+        for (candidate in candidates) for (band in bands) for (quality in AudioQuality.fallbackChain(preferred)) for (source in band) {
             coroutineContext.ensureActive()
             if (System.nanoTime() - started > 12_000_000_000L) return@withContext null
             if (source.id in failed) continue

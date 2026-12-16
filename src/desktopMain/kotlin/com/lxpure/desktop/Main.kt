@@ -20,10 +20,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import com.lxpure.music.ui.components.BentoCollectionCard
+import com.lxpure.music.ui.components.DesktopArtworkCache
+import com.lxpure.music.ui.components.LocalDesktopArtwork
 import com.lxpure.music.ui.components.GlassCard
 import com.lxpure.music.ui.components.SmallActionPill
 import com.lxpure.music.ui.components.TrackActionSheet
 import com.lxpure.music.ui.components.TrackListItem
+import com.lxpure.music.ui.components.PlaylistLibraryRow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.MoreVert
@@ -34,6 +37,7 @@ import com.lxpure.music.core.userapi.DesktopScriptRuntime
 import com.lxpure.music.core.userapi.DesktopSourceFallback
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
+import com.lxpure.music.domain.model.UserApiSource
 import java.nio.file.StandardCopyOption
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material3.*
@@ -51,6 +55,7 @@ import com.lxpure.music.core.musicsdk.LxTrackMatch
 import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.core.sync.DesktopSyncHost
 import com.lxpure.music.core.sync.LxListPreview
+import com.lxpure.music.core.sync.LxAutoSync
 import com.lxpure.music.core.sync.LxRemoteList
 import com.lxpure.music.core.sync.emptyLxSnapshot
 import com.lxpure.music.ui.settings.LxSyncSettingsRow
@@ -73,6 +78,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.awt.FileDialog
+import java.awt.Dimension
 import java.awt.Frame
 import java.awt.SystemTray
 import java.nio.file.Files
@@ -228,6 +234,14 @@ fun main(args: Array<String>) {
     } else null
     if(args.isNotEmpty() && bench==null) error("Unsupported arguments.")
     val host = if(bench==null) runCatching { DesktopSyncHost() }.getOrNull() else null
+    val benchmarkPath=bench?.let { Files.createTempDirectory("lx-bench-synthetic") }
+    val benchmarkSource=bench?.let {
+        DesktopScript("合成测试源", """
+            /** @name 合成测试源 */
+            lx.on(lx.EVENT_NAMES.request,function() { return 'https://audio.synthetic.example/silent.flac'; });
+            lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:"music", actions:["musicUrl"],qualitys:["flac"]}}});
+        """.trimIndent(),setOf("audio.synthetic.example"))
+    }
     val sources = runCatching { host?.sourceLibrary }.getOrNull()
     val store=runCatching { host?.playbackStore }.getOrNull()
     val downloads=runCatching { host?.downloads }.getOrNull()
@@ -238,8 +252,12 @@ fun main(args: Array<String>) {
                 .flatMap { it.importableTracks().asSequence() }.take(4_000)
                 .filter { it.source != track.source && !it.isLocal && LxTrackMatch.isTrackMatch(track,it) }
                 .distinctBy(Track::source).sortedByDescending { LxTrackMatch.platformPriority(it.source) }.take(7).toList()
-        },scripts={sources?.active().orEmpty()},
-        stage={ candidate -> sources?.let { DesktopSourceHttp.stage(candidate,it.staged) } },
+        },scripts={if(benchmarkSource!=null) listOf(benchmarkSource) else sources?.active().orEmpty()},
+        stage={ candidate ->
+            if(bench!=null && benchmarkPath!=null && candidate.uri.host=="audio.synthetic.example")
+                Files.copy(bench.first,benchmarkPath.resolve("合成 托盘.flac"),StandardCopyOption.REPLACE_EXISTING)
+            else sources?.let { DesktopSourceHttp.stage(candidate,it.staged) }
+        },
         deleteStaged={ path -> Files.deleteIfExists(path) })
     val shortcuts=if (host!=null && Platform.isWindows()) WindowsHotkeys { action ->
         when (action) {
@@ -259,7 +277,9 @@ fun main(args: Array<String>) {
                 val marker=bench.second
                 try {
                     Files.writeString(marker,"starting")
-                    session.open(listOf(bench.first))
+                    session.playRows(listOf(Track("wy_bench-fixture","合成托盘","隔离",
+                        source=MusicSource.WY,songmid="bench-fixture")),0).join()
+                    check(session.state.value.activeProviderName==benchmarkSource?.name)
                     check(session.state.value.isPlaying) { session.notice.value ?: "Fixture did not play." }
                     withTimeout(5000) { while(session.progress.value.positionMs<400) delay(50) }
                     Files.writeString(marker,"playing-visible")
@@ -285,9 +305,15 @@ fun main(args: Array<String>) {
             if (visible) Window(
                 onCloseRequest={ if (tray) visible=false else exitApplication() },
                 title="轻雪音乐",icon=icon,state=rememberWindowState(width=1120.dp,height=704.dp)
-            ) { DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads) }
+            ) {
+                SideEffect { window.minimumSize=Dimension(425,440) }
+                DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads)
+            }
         }
-    } finally { shortcuts?.close(); session.close(); downloads?.close(); host?.close() }
+    } finally {
+        shortcuts?.close();session.close();downloads?.close();host?.close()
+        benchmarkPath?.let { runCatching { it.toFile().deleteRecursively() } }
+    }
 }
 
 @Composable internal fun SharedMobilePlayer(
@@ -301,19 +327,23 @@ fun main(args: Array<String>) {
     onCollapse: ()->Unit = {}, onToggle: ()->Unit = {}, onNext: ()->Unit = {}, onPrevious: ()->Unit = {},
     onSeek: (Long)->Unit = {}, onRepeat: ()->Unit = {}, onFavorite: ()->Unit = {},
     onAddToPlaylist: ()->Unit = {}, onDownload: ()->Unit = {}, onQueue: ()->Unit = {},
-    onQuality: (AudioQuality)->Unit = {}, onSleep: (Int?)->Unit = {}
+    onQuality: (AudioQuality)->Unit = {}, onSleep: (Int?)->Unit = {},
+    readySources: List<UserApiSource> = emptyList(),
+    onSource:(String)->Unit = {}, onSwap:()->Unit = {}, onArtist:(String)->Unit = {}
 ) {
     FullPlayerScreen(state=state,progressFlow=progress,isFavorite=isFavorite,downloadRecord=downloadRecord,
         preferredQuality=preferredQuality,fluidAmbientEnabled=animatedBackground,
         showTranslationDefault=showingTranslation,onCollapse=onCollapse,onTogglePlayPause=onToggle,
         onNext=onNext,onPrevious=onPrevious,onSeek=onSeek,onCycleRepeat=onRepeat,
         onToggleFavorite={onFavorite()},onAddToPlaylist={onAddToPlaylist()},onDownload={onDownload()},
-        onOpenQueue=onQueue,onSelectQuality=onQuality,onSetSleepTimer=onSleep)
+        onOpenQueue=onQueue,onSelectQuality=onQuality,onSetSleepTimer=onSleep,
+        readySources=readySources,onSelectSource=onSource,onSwitchAlternateSource=onSwap,onArtistClick=onArtist)
 }
 
-@Composable private fun DesktopApp(session: DesktopSession, syncHost:DesktopSyncHost?,
+@Composable internal fun DesktopApp(session: DesktopSession, syncHost:DesktopSyncHost?,
     shortcuts:WindowsHotkeys?, keyPrefs:HotkeyPreferences?,
-    sources:com.lxpure.music.core.userapi.DesktopSourceLibrary?,downloads:DesktopDownloads?) {
+    sources:com.lxpure.music.core.userapi.DesktopSourceLibrary?,downloads:DesktopDownloads?,
+    proofPane:String?=null,proofCloud:LxListPreview?=null,proofSync:LxAutoSync?=null) {
     val localTracks by session.localSongs.collectAsState()
     val profile by session.settings.collectAsState()
     val preference by session.preferredQuality.collectAsState()
@@ -325,8 +355,10 @@ fun main(args: Array<String>) {
     var alert by remember { mutableStateOf<String?>(null) }
     val favorites=profile.localLoved
     val mode=profile.theme
-    var settings by remember { mutableStateOf(false) }
-    var sourcesVisible by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(proofPane=="settings") }
+    var sourcesVisible by remember { mutableStateOf(proofPane=="sources") }
+    var searchVisible by remember { mutableStateOf(proofPane=="search") }
+    var searchSeed by remember { mutableStateOf(if(proofPane=="search") "合成" else "") }
     var filter by remember { mutableStateOf("") }
     var choosePlaylist by remember { mutableStateOf<Track?>(null) }
     var removeSong by remember { mutableStateOf<Pair<String,Track>?>(null) }
@@ -339,10 +371,16 @@ fun main(args: Array<String>) {
     var showKeys by remember { mutableStateOf(false) }
     var keyStatus by remember { mutableStateOf<String?>(null) }
     var keyFields by remember { mutableStateOf(runCatching { keyPrefs?.load().orEmpty() }.getOrDefault(emptyMap())) }
-    val empty = remember { MutableStateFlow(LxListPreview(emptyList(),null,emptyLxSnapshot)) }
+    val empty = remember(proofCloud) { MutableStateFlow(proofCloud ?: LxListPreview(emptyList(),null,emptyLxSnapshot)) }
     val cloud by (syncHost?.ledger?.view?:empty).collectAsState()
     val activeSources=remember(sources){sources?.sources?:MutableStateFlow(emptyList())}
     val sourcesState by activeSources.collectAsState()
+    val artwork=remember(sourcesState) { DesktopArtworkCache(sourcesState.filter{it.enabled}.flatMap { it.hosts }.toSet()) }
+    val playerSources=remember(sourcesState) {
+        sourcesState.filter{it.enabled}.mapIndexed { index,entry ->
+            UserApiSource(entry.script.id,entry.name,"","","","","",null,true,index)
+        }
+    }
     val downloadFlow=remember(downloads){downloads?.records?:MutableStateFlow(emptyList())}
     val downloadRows by downloadFlow.collectAsState()
     val activeList = cloud.lists.firstOrNull { it.id==requestedList }
@@ -368,7 +406,7 @@ fun main(args: Array<String>) {
     }
     LxPureTheme(mode) {
         val lx=LocalLxColors.current
-        CompositionLocalProvider(LocalContentColor provides lx.textPrimary) {
+        CompositionLocalProvider(LocalContentColor provides lx.textPrimary,LocalDesktopArtwork provides artwork) {
         Box(Modifier.fillMaxSize().background(lx.background)) {
             if (sourcesVisible && sources!=null) {
                 Box(Modifier.fillMaxSize().padding(24.dp)) { DesktopSourceScreen(sources) { sourcesVisible=false } }
@@ -377,6 +415,10 @@ fun main(args: Array<String>) {
                     isFavorite=state.currentTrack?.id in favorites || state.currentTrack?.id in loved,
                     preferredQuality=preference,animatedBackground=profile.animatedCover,
                     showingTranslation=profile.showLyricTranslation,
+                    readySources=playerSources,
+                    onSource={session.trySource(it)},
+                    onSwap={session.trySource(null)},
+                    onArtist={name->searchSeed=name;searchVisible=true;player=false},
                     downloadRecord=downloadRows.firstOrNull { it.trackId==state.currentTrack?.id },
                     onCollapse={ player=false },
                     onToggle={ session.toggle() },
@@ -393,6 +435,21 @@ fun main(args: Array<String>) {
                     } },
                     onDownload={ download(state.currentTrack) },
                     onQuality={ if(state.currentTrack?.isLocal==true) alert="本地文件使用原始音质。" else session.selectQuality(it) })
+            } else if(searchVisible) {
+                val allTracks=remember(cloud,localTracks,profile.recent) {
+                    (localTracks.asSequence()+cloud.lists.asSequence().flatMap { it.importableTracks().asSequence() }+
+                        profile.recent.asSequence()).take(6_000).distinctBy(Track::id).toList()
+                }
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f)) {
+                        DesktopSearchPane(searchSeed,allTracks,state.currentTrack,state.isPlaying, {searchVisible=false},
+                            onPlay={ rows,index -> session.playRows(rows,index);player=true },
+                            onMore={trackMenu=null to it})
+                    }
+                    if(state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
+                        onExpand={player=true},onTogglePlayPause={session.toggle()},onNext={session.move(true)},
+                        onPrevious={session.move(false)},onOpenQueue={queue=true})
+                }
             } else {
                 Column(Modifier.fillMaxSize().padding(24.dp)) {
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
@@ -402,7 +459,10 @@ fun main(args: Array<String>) {
                             if(settings || activeList!=null || collection!=null) TextButton({
                                 settings=false;requestedList=null;collection=null;filter=""
                             }) { Text("返回音乐库") }
-                            if(!settings) IconButton({settings=true}) { Icon(Icons.Rounded.Settings,"设置") }
+                            if(!settings) {
+                                IconButton({searchSeed="";searchVisible=true}) { Icon(Icons.Rounded.Search,"搜索全部曲目") }
+                                IconButton({settings=true}) { Icon(Icons.Rounded.Settings,"设置") }
+                            }
                             if (!settings && collection=="本地音乐") Button(::pick) { Text("打开本地音频") }
                         }
                     }
@@ -426,7 +486,8 @@ fun main(args: Array<String>) {
                                 TextButton({showKeys=true}) { Text("Windows 自定义全局快捷键") }
                             }
                             HorizontalDivider(color=lx.hairline)
-                            if (syncHost!=null) LxSyncSettingsRow(syncHost.sync)
+                            val sync=syncHost?.sync ?: proofSync
+                            if (sync!=null) LxSyncSettingsRow(sync)
                             else Text("本机同步资料无法安全打开，这次没有自动连接。",color=lx.textSecondary)
                             HorizontalDivider(color=lx.hairline)
                             Text("关于轻雪音乐",style=MaterialTheme.typography.titleMedium)
@@ -531,8 +592,9 @@ fun main(args: Array<String>) {
                                 }
                             }
                             itemsIndexed(lists,key={ i,l -> l.id+"-"+i }) { _,item ->
-                                ListItem(headlineContent={Text(item.name)},supportingContent={Text(item.tracks.size.toString()+" 首")},
-                                    modifier=Modifier.clickable { requestedList=item.id;filter="" })
+                                PlaylistLibraryRow(item.name,item.tracks.size,item.importableTracks().firstOrNull()?.coverUrl,false) {
+                                    requestedList=item.id;filter=""
+                                }
                             }
                             item {
                                 Text("本地音乐",Modifier.padding(top=12.dp,bottom=4.dp),style=MaterialTheme.typography.titleMedium)

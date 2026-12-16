@@ -28,6 +28,7 @@ try {
             if ($bytes -gt 0) { $samples.Add([pscustomobject]@{
                 phase=$phase; seconds=[Math]::Round($start.Elapsed.TotalSeconds,2)
                 processCount=$work.Count; privateWorkingSetBytes=[long]$bytes
+                cpuPercentOfHost=[math]::Round((($work | Measure-Object -Property PercentProcessorTime -Sum).Sum / [Environment]::ProcessorCount),3)
             }) }
         }
         Start-Sleep -Milliseconds 750
@@ -40,11 +41,13 @@ $result = if(Test-Path $out) { Get-Content $out -Raw } else { 'no-marker' }
 $steady=@($samples | Where-Object { $_.phase -in @('playing-tray','playing-hidden-no-tray') } |
     Sort-Object privateWorkingSetBytes)
 $p95 = if ($steady.Count -ge 5) { $steady[[Math]::Ceiling($steady.Count*0.95)-1].privateWorkingSetBytes } else { $null }
+$cpu = @($steady | Sort-Object cpuPercentOfHost)
+$p95Cpu=if($cpu.Count -ge 5) { $cpu[[Math]::Ceiling($cpu.Count*0.95)-1].cpuPercentOfHost } else { $null }
 $peak = if($samples.Count) { [long]($samples | Measure-Object -Property privateWorkingSetBytes -Maximum).Maximum } else { $null }
 $gate = if ($p95 -and $peak -and $result -like 'pass*') { ($p95 -le 200000000 -and $peak -le 350000000) } else { $null }
 [pscustomobject]@{
-    environment='GitHub-hosted Windows Server x64; synthetic 24-bit FLAC; silent native sink; not a real game or physical audio benchmark';
-    result=$result; steadyPrivateWorkingSetP95Bytes=$p95; sampledPeakPrivateWorkingSetBytes=$peak; targetsPassed=$gate; samples=$samples
+    environment='GitHub-hosted Windows Server x64; synthetic QuickJS source and staged 24-bit FLAC; silent sink; no real game or physical audio';
+    result=$result; steadyHostCpuP95Percent=$p95Cpu; steadyPrivateWorkingSetP95Bytes=$p95; sampledPeakPrivateWorkingSetBytes=$peak; targetsPassed=$gate; samples=$samples
 } | ConvertTo-Json -Depth 5 | Set-Content build/windows-memory.json -Encoding utf8
 Get-Content build/windows-memory.json
 if($result -notlike 'pass*') { Write-Warning 'The hosted environment did not complete the packaged-app tray scenario; no pass claimed.' }

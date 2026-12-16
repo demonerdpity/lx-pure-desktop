@@ -1,18 +1,24 @@
 package com.lxpure.music.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import com.lxpure.music.ui.theme.LocalLxColors
 
@@ -25,6 +31,11 @@ import com.lxpure.music.ui.theme.LocalLxColors
     url: String?, contentDescription: String?, size: Dp, cornerRadius: Dp, modifier: Modifier, isThumbnail: Boolean
 ) {
     val colors=LocalLxColors.current
+    val loader=LocalDesktopArtwork.current
+    val image by produceState<ImageBitmap?>(null,url,isThumbnail,loader) {
+        value=null
+        if(url!=null && loader!=null) value=loader.image(url,isThumbnail)
+    }
     Box(
         modifier.size(size).clip(RoundedCornerShape(cornerRadius)).background(
             Brush.linearGradient(
@@ -34,7 +45,9 @@ import com.lxpure.music.ui.theme.LocalLxColors
         ),
         contentAlignment=Alignment.Center
     ) {
-        Icon(Icons.Rounded.MusicNote, contentDescription, Modifier.size(size*.34f),
+        val bitmap=image
+        if(bitmap!=null) Image(bitmap,contentDescription,Modifier.fillMaxSize(),contentScale=ContentScale.Crop)
+        else Icon(Icons.Rounded.MusicNote, contentDescription, Modifier.size(size*.34f),
             tint=colors.accent.copy(alpha=0.66f))
     }
 }

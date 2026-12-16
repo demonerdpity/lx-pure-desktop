@@ -16,6 +16,7 @@ internal data class LxQueuedDelta(
 
 internal interface LxAutoLedger {
     val count: Flow<Int>
+    val mutations: Flow<*> get()=count
     suspend fun activate(serverId: String, snapshot: JsonObject): String?
     suspend fun project(snapshot: JsonObject, completed: Long? = null): String?
     suspend fun next(): LxQueuedDelta?
@@ -44,7 +45,7 @@ internal suspend fun runLxAutoSession(
     var server = connection.snapshot
     var warning = ledger.activate(serverId, server)
     val wakes = Channel<Unit>(Channel.CONFLATED)
-    val watcher = launch { ledger.count.collect { wakes.send(Unit) } }
+    val watcher = launch { ledger.mutations.collect { wakes.send(Unit) } }
     try {
         suspend fun applyIncoming(event: LxIncomingDelta) {
             val next = applyLxDelta(server, event.action)

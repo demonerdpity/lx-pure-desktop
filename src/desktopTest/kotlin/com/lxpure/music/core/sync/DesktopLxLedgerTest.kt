@@ -38,6 +38,23 @@ class DesktopLxLedgerTest {
         Unit
     }
 
+    @Test fun ackFollowedByEditingKeepsQueueLengthButAdvancesMutationVersion()=runBlocking {
+        val folder=sandbox()
+        try {
+            val ledger=DesktopLxLedger(folder)
+            ledger.activate("fixture",emptyLxSnapshot)
+            val id=ledger.create("合成一")
+            val first=assertNotNull(ledger.next())
+            val version=ledger.mutations.value
+            assertEquals(1,ledger.count.value)
+            ledger.project(applyLxDelta(emptyLxSnapshot,first.action),completed=first.sequence)
+            ledger.rename(id,"合成二")
+            assertEquals(1,ledger.count.value)
+            assertTrue(ledger.mutations.value>version)
+        } finally { folder.toFile().deleteRecursively() }
+        Unit
+    }
+
     @Test fun realDesktopJournalPushesAndPullsFromIndependentPeer()= runBlocking {
         val endpoint=System.getenv("LX_FIXTURE_URL")
         assumeTrue(endpoint=="http://127.0.0.1:19527")

@@ -25,8 +25,10 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
         ?.let { json.decodeFromString<LedgerDocument>(it) }?:LedgerDocument()
     private val size=MutableStateFlow(document.pending.size)
     override val count=size.asStateFlow()
-    // This signal must emit even when a queued action is replaced, or terminal conflicts stay dormant.
+    // A fast acknowledgement followed by another edit may keep the same queue size.
+    // A monotonic version still wakes the sender if that intermediate empty queue was conflated.
     private val changes=MutableStateFlow(0L)
+    override val mutations=changes.asStateFlow()
     val view=MutableStateFlow(parseLxPreview(overlay(document)))
     private fun overlay(doc:LedgerDocument)=overlayLxDeltas(doc.snapshot,doc.pending.map { LxQueuedDelta(it.n,it.target,it.data,it.expected) })
     private fun persist(doc:LedgerDocument) {
@@ -34,10 +36,11 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
         if(raw.size>20*1024*1024) throw LxSyncException("本机歌单已达安全容量上限。")
         val projected=parseLxPreview(overlay(doc))
         writeAtomic(file,raw)
+        val changed=document.pending!=doc.pending
         document=doc
         view.value=projected
         size.value=doc.pending.size
-        changes.value++
+        if(changed) changes.value++
     }
 
     override suspend fun activate(serverId:String,snapshot:JsonObject):String? = lock.withLock {

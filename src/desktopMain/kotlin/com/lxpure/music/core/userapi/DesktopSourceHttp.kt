@@ -10,6 +10,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.Proxy
+import java.net.URI
 import java.net.UnknownHostException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -21,6 +22,7 @@ import java.util.concurrent.TimeUnit
 internal object DesktopSourceHttp : ScriptRequest {
     private val scriptHttp = client(1_800)
     private val mediaHttp = client(25_000)
+    private val documentHttp = client(7_500)
     private const val MAX_BODY = 135_000L
     private const val MAX_AUDIO_BYTES = 180_000_000L
     private fun client(timeout: Long) = OkHttpClient.Builder().callTimeout(timeout, TimeUnit.MILLISECONDS)
@@ -105,6 +107,31 @@ internal object DesktopSourceHttp : ScriptRequest {
                 put("body", if (binary) Base64.getEncoder().encodeToString(bf.toByteArray()) else bf.toString(Charsets.UTF_8))
                 put("finalUrl",target.toString())
             }
+        }
+    }
+
+    /** Called only by an explicit URL-import dialog; never runs the downloaded script. */
+    fun readUserChosenScript(address:String):String {
+        val parsed=runCatching { URI(address.trim()) }.getOrNull() ?: error("请输入有效的 HTTPS 脚本链接。")
+        val host=parsed.host?.lowercase(Locale.ROOT) ?: error("请输入有效的 HTTPS 脚本链接。")
+        val target=permittedSourceUri(parsed.toString(),setOf(host)) ?: error("只支持 HTTPS 公网链接，不允许用户名、IP 或其他端口。")
+        return try {
+            readDocument(target,LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES, null).decodeToString(throwOnInvalidSequence=true)
+        } catch (_:Exception) { error("无法读取脚本。请检查链接、网络或尝试从本地文件导入。") }
+    }
+    fun readApprovedImage(address:String,approved:Set<String>):ByteArray? =
+        permittedSourceUri(address,approved)?.let { url ->
+            runCatching { readDocument(url,2_000_000,setOf("image/png","image/jpeg","image/webp","image/gif")) }.getOrNull()
+        }
+
+    private fun readDocument(address:URI, max:Int, allowedMime:Set<String>?):ByteArray {
+        val request=Request.Builder().url(address.toString().toHttpUrl()).get().build()
+        return documentHttp.newCall(request).execute().use { reply->
+            require(reply.isSuccessful && reply.code!=206)
+            val body=reply.body ?: error("空文档")
+            require(body.contentLength()<=max)
+            if(allowedMime!=null) require(body.contentType()?.let {it.type+"/"+it.subtype} in allowedMime)
+            body.byteStream().use { source->source.readNBytes(max+1).also{require(it.size in 1..max)} }
         }
     }
 

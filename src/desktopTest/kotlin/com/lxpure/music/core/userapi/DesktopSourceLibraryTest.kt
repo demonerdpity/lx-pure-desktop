@@ -26,6 +26,22 @@ class DesktopSourceLibraryTest {
             assertTrue(DesktopSourceLibrary(root).active().isEmpty())
         } finally { root.toFile().deleteRecursively() }
     }
+    @Test fun exportsOnlySelectedPortableSourcesAndDoesNotOverwriteExistingFile() {
+        val root=Files.createTempDirectory("lx-source-export")
+        try {
+            val lib=DesktopSourceLibrary(root)
+            val code="/** @name 选定音源 */\nlx.send(lx.EVENT_NAMES.inited,{sources:{}}); /* https://audio.synthetic.example/test */"
+            val selected=lib.parse(code).single()
+            val other=lib.parse(code.replace("选定音源","不导出").replace("audio.synthetic","other.synthetic")).single()
+            assertEquals(listOf("audio.synthetic.example"),DesktopSourceLibrary.suggestHosts(listOf(selected)))
+            lib.import(listOf(selected,other),setOf("audio.synthetic.example"))
+            val out=root.resolve("portable.json")
+            assertEquals(1,lib.writeExport(out,setOf(lib.sources.value.first().script.id)))
+            assertEquals(listOf("选定音源"),lib.read(out).map { it.name })
+            assertFails {lib.writeExport(out,setOf(lib.sources.value.last().script.id))}
+            assertEquals(listOf("选定音源"),lib.read(out).map { it.name })
+        } finally {root.toFile().deleteRecursively()}
+    }
     @Test fun rejectsRawIpWildcardAndPrivateDnsAnswers() {
         for (bad in listOf("*","*.synthetic.example","127.0.0.1","https://audio.example/path","localhost","audio.example:8080"))
             assertFails { DesktopSourceLibrary.parseHosts(bad) }

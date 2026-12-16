@@ -12,6 +12,9 @@ import kotlinx.serialization.json.Json
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
+import com.lxpure.music.domain.model.UserApiSource
 import java.util.Locale
 
 @Serializable internal data class StoredSource(
@@ -44,6 +47,19 @@ internal class DesktopSourceLibrary(profile: Path) {
         val raw=readBoundedFile(path,LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES.toLong())
             ?.decodeToString(throwOnInvalidSequence=true) ?: error("文件不存在。")
         return parse(raw,fileName)
+    }
+    fun writeExport(path:Path,ids:Set<String>):Int {
+        val chosen=state.value.mapIndexedNotNull { order,source ->
+            if(source.script.id !in ids) null else {
+                val meta=LxScriptParser.parse(source.code,source.name)
+                UserApiSource(meta.id,meta.name,meta.description,meta.version,meta.author,meta.homepage,
+                    source.code,null,source.enabled,order)
+            }
+        }
+        val outgoing=LxScriptParser.buildExportBundle(chosen).getOrThrow()
+        try { Files.writeString(path,outgoing.json,CREATE_NEW,WRITE,NOFOLLOW_LINKS) }
+        catch (_:java.nio.file.FileAlreadyExistsException) {error("此文件已存在，请另选名称。")}
+        return outgoing.exportedCount
     }
     fun parse(raw: String, fallback: String = "自定义音源"): List<PendingSource> {
         require(raw.toByteArray().size <= LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES) {"音源文件过大。"}
@@ -104,6 +120,10 @@ internal class DesktopSourceLibrary(profile: Path) {
                 it.length in 1..63 && it.matches(Regex("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"))
             } && !value.all { it.isDigit() || it=='.' } &&
                 value.substringAfterLast('.').any { it in 'a'..'z' }
+        fun suggestHosts(items:List<PendingSource>):List<String> = items.asSequence()
+            .flatMap { Regex("""https://([a-zA-Z0-9.-]+)""").findAll(it.raw).take(24)
+                .map { match->match.groupValues[1].lowercase(Locale.ROOT) } }
+            .filter(::admissibleHost).distinct().take(16).toList()
         fun parseHosts(raw:String):Set<String> = raw.lowercase(Locale.ROOT).split(Regex("[\\s,，]+"))
             .filter(String::isNotBlank).toSet().also {
                 require(it.isNotEmpty() && it.size<=24 && it.all(::admissibleHost)) {
