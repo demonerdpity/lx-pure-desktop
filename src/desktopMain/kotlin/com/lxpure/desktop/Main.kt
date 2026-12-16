@@ -89,11 +89,24 @@ import java.awt.Dimension
 import java.awt.Frame
 import java.awt.SystemTray
 import javax.swing.JFileChooser
+import javax.swing.JOptionPane
+import java.awt.GraphicsEnvironment
 import javax.swing.filechooser.FileNameExtensionFilter
 import java.nio.file.Files
 import java.nio.file.Path
 
 fun main(args: Array<String>) {
+    if(args.contentEquals(arrayOf("--ci-migrated-profile-smoke"))) {
+        require(Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
+            System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
+        // This packaged-entry gate exercises the same host bootstrap as normal startup with a synthetic local library.
+        DesktopSyncHost().use { host ->
+            check(host.ledger.view.value.lists.any { it.id=="lx_ci_migrated_synthetic" && it.name=="LX_SYNTHETIC_MIGRATION" })
+        }
+        println("PASS installed launcher opened the copied synthetic legacy library")
+        return
+    }
+
     if (args.contentEquals(arrayOf("--hotkey-smoke"))) {
         require(Platform.isWindows())
         val key=mapOf(MediaKey.NEXT to "Ctrl+Alt+Shift+F10")
@@ -323,7 +336,15 @@ fun main(args: Array<String>) {
         Path.of(args[1]) to Path.of(args[2])
     } else null
     if(args.isNotEmpty() && bench==null) error("Unsupported arguments.")
-    val host = if(bench==null) runCatching { DesktopSyncHost() }.getOrNull() else null
+    val host = if(bench==null) {
+        try { DesktopSyncHost() } catch (failure:Exception) {
+            val notice=(failure as? com.lxpure.music.core.sync.LxSyncException)?.message
+                ?: "本机资料暂时无法安全打开。原有歌单和设置未改动。"
+            if(GraphicsEnvironment.isHeadless()) System.err.println(notice)
+            else JOptionPane.showMessageDialog(null,notice,"轻雪音乐",JOptionPane.WARNING_MESSAGE)
+            return
+        }
+    } else null
     val benchmarkPath=bench?.let { Files.createTempDirectory("lx-bench-synthetic") }
     val benchmarkRange=if(bench!=null && System.getenv("LX_TRAY_RANGE_FIXTURE")=="1")
         OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)

@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   windows-x64:
     if: github.ref == 'refs/heads/ci/kotlin-desktop-parity' && !contains(github.event.head_commit.message, '[verify-upgrade]')
@@ -68,8 +69,22 @@ jobs:
       - name: Install Setup.exe and verify the installed tray app on the hosted runner
         shell: pwsh
         run: ./tools/verify-windows-setup.ps1
+      - name: Verify a real legacy installation migrates without deleting either user profile
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $local=Join-Path $env:RUNNER_TEMP 'sealed-legacy'
+          gh run download 49783421043 -R "$env:GITHUB_REPOSITORY" -n kotlin-windows-pilot-evidence -D $local
+          if($LASTEXITCODE) { throw 'The previously verified legacy installer is unavailable.' }
+          $legacy=@(Get-ChildItem -LiteralPath $local -Recurse -File -Filter 'LXPureDeskCompose-0.3.5.exe')
+          $candidate=@(Get-ChildItem -LiteralPath build/compose/binaries/main/exe -Filter 'LXPureDeskKotlin-0.3.6.exe')
+          if($legacy.Count -ne 1 -or $candidate.Count -ne 1) { throw 'Expected exactly one sealed old and new installer.' }
+          Remove-Item Env:GH_TOKEN
+          & ./tools/verify-windows-profile-migration.ps1 -Previous $legacy[0].FullName -Next $candidate[0].FullName
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
-        if: always()
+        if: success()
         with:
           name: kotlin-windows-pilot-evidence
           if-no-files-found: warn

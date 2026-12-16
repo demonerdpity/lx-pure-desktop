@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $app = if($env:LX_BENCH_INSTALLED_EXE) { Get-Item $env:LX_BENCH_INSTALLED_EXE } else {
-    Get-ChildItem build/compose/binaries/main/app -Filter LXPureDeskCompose.exe -Recurse | Select-Object -First 1
+    Get-ChildItem build/compose/binaries/main/app -Filter LXPureDeskKotlin.exe -Recurse | Select-Object -First 1
 }
 if (-not $app) { throw 'Packaged Windows launcher was not found' }
 $fixture = (Resolve-Path build/native/24-bit-fixture.flac).Path

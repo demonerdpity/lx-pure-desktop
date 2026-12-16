@@ -4,7 +4,7 @@ if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted
 }
 $root=Split-Path -Parent $PSScriptRoot
 Set-Location $root
-$display='LXPureDeskCompose'
+$display='LXPureDeskKotlin'
 $registryPaths=@(
     'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
     'HKCU:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -98,7 +98,7 @@ function Find-ProductCode([string]$installLog,[string]$appName) {
     return $null
 }
 
-$setups=@(Get-ChildItem build/compose/binaries/main/exe/LXPureDeskCompose-*.exe)
+$setups=@(Get-ChildItem build/compose/binaries/main/exe/LXPureDeskKotlin-*.exe)
 if($setups.Count -ne 1) {throw 'Exactly one sealed installer is required.'}
 $setup=$setups[0]
 Write-Output ('Installer Authenticode: {0}' -f (Get-AuthenticodeSignature $setup.FullName).Status)
@@ -123,13 +123,13 @@ try {
     if($user -notin @(1,2) -or $machine -ne 0) {throw 'The exact MSI product was not installed solely for the current user'}
     $options=@()
     $location=Read-MsiValue $productCode $user 'InstallLocation'
-    if($location) { $options+=Join-Path $location 'LXPureDeskCompose.exe' }
+    if($location) { $options+=Join-Path $location 'LXPureDeskKotlin.exe' }
     if(Test-Path $log -PathType Leaf) {
         $listed=[regex]::Match((Get-Content $log -Raw),'(?im)^Property\(S\): INSTALLDIR\s*=([^\r\n]+)')
-        if($listed.Success) { $options+=Join-Path $listed.Groups[1].Value.Trim() 'LXPureDeskCompose.exe' }
+        if($listed.Success) { $options+=Join-Path $listed.Groups[1].Value.Trim() 'LXPureDeskKotlin.exe' }
     }
-    $options+=Join-Path $env:LOCALAPPDATA 'LXPureDeskCompose\LXPureDeskCompose.exe'
-    $options+=Join-Path $env:LOCALAPPDATA 'Programs\LXPureDeskCompose\LXPureDeskCompose.exe'
+    $options+=Join-Path $env:LOCALAPPDATA 'LXPureDeskKotlin\LXPureDeskKotlin.exe'
+    $options+=Join-Path $env:LOCALAPPDATA 'Programs\LXPureDeskKotlin\LXPureDeskKotlin.exe'
     $launcher=$options | Where-Object {
         [IO.Path]::GetFullPath($_).StartsWith($localBase,[StringComparison]::OrdinalIgnoreCase) -and (Test-Path $_ -PathType Leaf)
     } | Select-Object -First 1
