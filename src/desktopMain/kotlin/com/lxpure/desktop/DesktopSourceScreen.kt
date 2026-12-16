@@ -32,6 +32,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.awt.FileDialog
 import java.awt.Frame
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun DesktopSourceScreen(library:DesktopSourceLibrary,onBack:()->Unit) {
@@ -144,7 +146,17 @@ import java.awt.Frame
             Text("支持 HTTPS 原始 .js 链接、轻雪音源包和标准 GitHub 文件链接。导入只读取内容，不会运行脚本。")
             OutlinedTextField(remote,{if(it.length<=2048){remote=it;linkError=null}},singleLine=true,
                 label={Text("HTTPS 脚本链接")},modifier=Modifier.fillMaxWidth(),isError=linkError!=null)
-            linkError?.let { Text(it,color=colors.danger) }
+            linkError?.let { error ->
+                Text(error,color=colors.danger)
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                    TextButton({
+                        runCatching {Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(remote.trim()),null)}
+                            .onSuccess {linkError="链接已复制。可用自己的浏览器打开原始文件，再从文件或粘贴导入。"}
+                            .onFailure {linkError="无法复制到剪贴板，可手动选中链接复制。"}
+                    },enabled=remote.isNotBlank()){Text("复制链接")}
+                    TextButton({showUrl=false;paste="";showPaste=true}){Text("改为粘贴脚本")}
+                }
+            }
         }},confirmButton={TextButton({
             val url=remote
             scope.launch {

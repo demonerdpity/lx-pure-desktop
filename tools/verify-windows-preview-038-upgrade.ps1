@@ -237,6 +237,7 @@ class LxCheckInstalled037Profile {
     $windowProofPath=Join-Path $PWD.Path 'build/windows-installed-chrome-proof.txt'
     $chrome=Start-Process -FilePath $launcher -ArgumentList @('--ci-preview-window-smoke',('"{0}"' -f $windowProofPath)) -PassThru
     if(-not $chrome.WaitForExit(55000)) {
+        if(Test-Path -LiteralPath $windowProofPath) {Write-Host (Get-Content -LiteralPath $windowProofPath -Raw)}
         Stop-Process -Id $chrome.Id -Force
         throw 'The real installed custom-window test timed out.'
     }
