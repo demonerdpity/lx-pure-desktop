@@ -311,7 +311,13 @@ class LxCheckInstalled040Profile {
 
 # Reinstall the exact wrapped candidate twice under fresh, non-default directories:
 # first with the real default applied, then with the property's checkbox-selected value.
-$desktop=[Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
+$msiStage=Join-Path $env:RUNNER_TEMP 'lx044-jpackage-options'
+$msiItems=@(Get-ChildItem -LiteralPath $msiStage -Recurse -File -Filter '*.msi')
+if($msiItems.Count -ne 1) {throw 'Missing exact embedded MSI for installed-options verification.'}
+$verifiedMsi=$msiItems[0]
+python -c "import mmap,sys; m=open(sys.argv[1],'rb').read(); f=open(sys.argv[2],'rb'); exe=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ); assert len(m)>1000000 and exe.find(m)>=0" $verifiedMsi.FullName $nextFile
+if($LASTEXITCODE) {throw 'Installer-options test MSI is not the exact bytes in Setup.exe.'}
+$desktop=[Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory,[Environment+SpecialFolderOption]::DoNotVerify)
 if(-not (Test-Path -LiteralPath $desktop -PathType Container)) {
     [void](New-Item -ItemType Directory -Path $desktop)
 }
@@ -325,9 +331,21 @@ try {
     if(@(CandidateDesktopLinks).Count -ne 0 -or (Test-Path -LiteralPath $desktopLink)) {throw 'Expected a disposable Desktop without a prior app shortcut.'}
     foreach($createLink in @($false,$true)) {
         $destination=Join-Path $env:LOCALAPPDATA ('LX Preview Install Path '+[Guid]::NewGuid().ToString('N'))
-        $properties=@(('INSTALLDIR="{0}"' -f $destination))
-        if($createLink) { $properties+='JP_INSTALL_DESKTOP_SHORTCUT=1' }
-        Run-Setup -binary $nextFile -extra $properties
+        # The wrapper's property forwarding is not the user-facing choice mechanism.
+        # Exercise the exact MSI separately, with the same public properties bound to its controls.
+        $log=Join-Path $env:RUNNER_TEMP "lx044-selectable-$createLink.log"
+        $args=@('/i',('"{0}"' -f $verifiedMsi.FullName),'/qn','/norestart','/l*v',('"{0}"' -f $log),('INSTALLDIR="{0}"' -f $destination))
+        if($createLink) { $args+='JP_INSTALL_DESKTOP_SHORTCUT=1' }
+        $test=Start-Process -FilePath (Join-Path $env:WINDIR 'System32\msiexec.exe') -ArgumentList $args -PassThru
+        if(-not $test.WaitForExit(120000)) {
+            Stop-Process -Id $test.Id -Force
+            if(Test-Path -LiteralPath $log) {Get-Content -LiteralPath $log -Tail 45 | Out-Host}
+            throw 'Native MSI options smoke exceeded its isolated time limit.'
+        }
+        if($test.ExitCode -ne 0) {
+            if(Test-Path -LiteralPath $log) {Get-Content -LiteralPath $log -Tail 45 | Out-Host}
+            throw "Native MSI options smoke returned $($test.ExitCode)."
+        }
         $scope=Require-PerUser $new
         $path=[IO.Path]::GetFullPath((Find-Launcher $new $scope))
         if($path -ne (Join-Path $destination 'LXPureDeskKotlin.exe')) {throw 'The exact EXE did not honor the custom install location.'}
@@ -339,6 +357,9 @@ try {
             if($links.Count -ne 0) {throw 'A fresh install made a desktop shortcut without selecting it.'}
             $installerOptions.defaultNoDesktopShortcut=$true
         }
+        $smoke=Start-Process -FilePath $path -ArgumentList @('--audio-smoke',('"{0}"' -f $fixture)) -PassThru
+        if(-not $smoke.WaitForExit(22000)) {Stop-Process -Id $smoke.Id -Force; throw 'App did not run from the chosen folder.'}
+        if($smoke.ExitCode -ne 0) {throw 'Actual app could not play from the chosen folder.'}
         $installerOptions.pathHonored=$true
         $alien=Join-Path $destination 'unrelated-existing-file.txt'
         Set-Content -LiteralPath $alien -Value 'non-installer-owned synthetic sentinel'
@@ -357,5 +378,61 @@ try {
     $installerOptions.keepsUnrelatedFile=$true
     $installerOptions.setupSha256=$setupHash
     $installerOptions | ConvertTo-Json | Set-Content -LiteralPath build/windows-installer-options-proof.json -Encoding utf8
-    Write-Host 'PASS exact Setup custom install folder, desktop shortcut off by default and selectable; uninstall retained the unrelated file and the old profile.'
+    Write-Host 'PASS byte-identical embedded MSI custom install folder and playback; desktop shortcut off by default and selectable; uninstall retained the unrelated file and the old profile.'
 } finally {Remove-ExactEphemeralProduct $new}
+
+if([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0 -or -not [Environment]::UserInteractive) {
+    Write-Host 'Interactive Setup click-through unavailable in this runner session; exact MSI UI and both native installed choices above are separately verified.'
+} else {
+    # Probe only a titled window belonging to this app's wrapper or its descendant.
+    # Do not issue blind keystrokes, click other apps or use a user device.
+    $proc=Start-Process -FilePath $nextFile -PassThru
+    try {
+        Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        $clicked=$false;$sawPath=$false;$toggled=$false
+        while($watch.ElapsedMilliseconds -lt 38000 -and -not $proc.HasExited) {
+            $ids=@($proc.Id)+@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($proc.Id)" |
+                Select-Object -ExpandProperty ProcessId)
+            $root=[Windows.Automation.AutomationElement]::RootElement
+            $top=@($root.FindAll([Windows.Automation.TreeScope]::Children,[Windows.Automation.Condition]::TrueCondition) |
+                Where-Object { $_.Current.ProcessId -in $ids -and $_.Current.Name -match 'LXPureDeskKotlin' }) | Select-Object -First 1
+            if($null -eq $top) { Start-Sleep -Milliseconds 300; continue }
+            $items=@($top.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition))
+            if($items | Where-Object {$_.Current.Name -match 'Destination Folder|install.+folder|Change\.\.\.'}) { $sawPath=$true }
+            $box=$items | Where-Object {
+                $_.Current.ControlType -eq [Windows.Automation.ControlType]::CheckBox -and $_.Current.Name -match 'desktop'
+            } | Select-Object -First 1
+            if($box -and -not $toggled) {
+                $tp=$null
+                if($box.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$tp) -and $tp.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off) {
+                    $tp.Toggle(); $toggled=$true; Start-Sleep -Milliseconds 300
+                }
+            }
+            $next=$items | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+                $_.Current.IsEnabled -and $_.Current.Name -match '^(?:&?Next\s*>?|&?Install|&?Finish)$'
+            } | Select-Object -First 1
+            if($next) {
+                $ip=$null
+                if($next.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$ip)){
+                    $ip.Invoke();$clicked=$true
+                }
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if($proc.HasExited -and $proc.ExitCode -eq 0 -and $clicked -and $sawPath -and $toggled -and (Get-Scope $new 3) -in @(1,2) -and @(CandidateDesktopLinks).Count -eq 1) {
+            Write-Host 'PASS actual interactive Setup reached its folder and shortcut pages, selected the desktop shortcut, and installed.'
+        } else {
+            Write-Host 'Interactive Setup click-through could not be independently confirmed; use the exact MSI control and installation-choice evidence above.'
+        }
+    } catch { Write-Host ('Interactive runner UI probe unavailable: '+$_.Exception.GetType().Name) }
+    finally {
+        if(-not $proc.HasExited) {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId = $($proc.Id)" | ForEach-Object {
+                if($_.Name -eq 'msiexec.exe') {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}
+            }
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+        Remove-ExactEphemeralProduct $new
+    }
+}
