@@ -108,7 +108,8 @@ internal class DesktopSession(
     private val initial = stored.value
     private val initialSong = initial.queue.getOrNull(initial.queueIndex)
     private val startupApplied=java.util.concurrent.atomic.AtomicBoolean()
-    private val resumeStartMs=restoredAndroidResumePosition(initial.resumeMs,initialSong?.durationMs?:0L)
+    private val resumeStartMs=initialSong?.let {restoredAndroidResumePosition(initial.resumeMs,it.durationMs)}?:0L
+    private var dormantLegacyCursorMs=initial.resumeMs.takeIf{initialSong==null}
     private var pendingResume = initialSong?.id?.let { it to resumeStartMs }
     private val _state = MutableStateFlow(PlayerState(queue=initial.queue,currentIndex=initial.queueIndex,
         durationMs=initialSong?.durationMs ?: 0,repeatMode=initial.repeatMode,queueSource=initial.queueSource))
@@ -370,7 +371,8 @@ internal class DesktopSession(
         }
     }
     private fun snapshot():DesktopPlaybackProfile = stored.value.copy(local=_localSongs.value,
-        queue=_state.value.queue,queueIndex=_state.value.currentIndex,resumeMs=_progress.value.positionMs,
+        queue=_state.value.queue,queueIndex=_state.value.currentIndex,
+        resumeMs=dormantLegacyCursorMs.takeIf{_state.value.currentTrack==null}?:_progress.value.positionMs,
         quality=_quality.value,repeatMode=_state.value.repeatMode,queueSource=_state.value.queueSource)
     private fun rememberCurrent() {
         _state.value.currentTrack?.let { song -> stored.update { it.copy(recent=(listOf(song)+it.recent)
@@ -1002,6 +1004,7 @@ internal class DesktopSession(
         forceSource:Boolean=false,recovering:Boolean=false,qualityOverride:AudioQuality?=null) {
         val s = _state.value
         val song = s.queue.getOrNull(index) ?: return
+        dormantLegacyCursorMs=null
         if(!recovering) {failedStreamIds.clear();transientStreamRetries=0}
         val resume=pendingResume?.takeIf { it.first==song.id }?.second ?: 0L
         pendingResume=null
@@ -1364,6 +1367,7 @@ internal class DesktopSession(
         persistLocked()
     } }
     fun clear() = choose { guard.withLock {
+        dormantLegacyCursorMs=null
         releaseAudio(); navigator.reset()
         _state.value=PlayerState(repeatMode=_state.value.repeatMode,sleepTimerRemainingMs=sleepDeadline.get()?.remainingMs())
         _progress.value=audioProgress()

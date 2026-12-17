@@ -77,7 +77,9 @@ internal data class DesktopPlaybackProfile(
                 .distinctBy(DesktopPrivatePlaylist::id).take(com.lxpure.music.domain.model.LibraryLimits.MAX_TOTAL_PLAYLISTS),
             networkPlaylists=networkPlaylists.mapNotNull(DesktopNetworkPlaylist::valid).distinctBy(DesktopNetworkPlaylist::id)
                 .take(MAX_NETWORK_PLAYLISTS),
-            queue=safe,queueIndex=safeIndex,resumeMs=if(queueIndex in queue.indices)resumeMs.coerceAtLeast(0) else 0L,
+            // Legacy Windows profiles can contain a cursor without a usable queue. Keep the
+            // protected value, but do not attach it to a different track on startup.
+            queue=safe,queueIndex=safeIndex.takeIf{queueIndex in queue.indices}?:-1,resumeMs=resumeMs.coerceAtLeast(0),
             queueSource=queueSource?.normalizedDesktopOrigin()?.takeIf {safe.isNotEmpty()},
             gain=if(gain.isFinite())gain.coerceIn(0f,1f) else 1f)
     }

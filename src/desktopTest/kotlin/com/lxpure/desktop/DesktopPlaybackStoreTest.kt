@@ -125,4 +125,23 @@ class DesktopPlaybackStoreTest {
         } finally {root.toFile().deleteRecursively()}
     }
 
+    @Test fun legacyCursorWithoutAMatchingSongSurvivesOrdinaryStartupButCannotAutoPlay() {
+        val root=Files.createTempDirectory("lx-legacy-detached-cursor")
+        try {
+            val store=DesktopPlaybackStore(root)
+            store.save(DesktopPlaybackProfile(theme=ThemeMode.LIGHT,resumeMs=1234,noAutoStart=false))
+            DesktopSession(silent=true,store=store).use {player->
+                assertNull(player.state.value.currentTrack)
+                assertNull(player.applyStartupPlayback())
+                assertEquals(0L,player.progress.value.positionMs)
+            }
+            assertEquals(1234L,store.load().resumeMs)
+            assertEquals(ThemeMode.LIGHT,store.load().theme)
+            DesktopSession(silent=true,store=store).use {player->
+                runBlocking {player.clear().join()}
+            }
+            assertEquals(0L,store.load().resumeMs)
+        } finally {root.toFile().deleteRecursively()}
+    }
+
 }
