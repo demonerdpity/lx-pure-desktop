@@ -129,8 +129,12 @@ internal class DesktopSession(
     val localSongs = _localSongs.asStateFlow()
     private val _quality = MutableStateFlow(initial.quality)
     val preferredQuality = _quality.asStateFlow()
+    private data class SourceAuthorization(val id:String,val revision:String,val hosts:Set<String>)
+    private fun List<DesktopScript>.authorizations()=map {SourceAuthorization(it.id,it.contentId,it.hosts)}
+    private data class AuthorizedGapless(val candidate:ScriptCandidate,val audio:DesktopAudioRanges,
+        val quality:DesktopQualityDecision,val sources:List<SourceAuthorization>)
     private data class GaplessReady(val plan:DesktopGaplessPlan,val native:NativeSoundEngine.QueuedLane,
-        val local:Boolean,val extension:String,val lyrics:ParsedLyrics)
+        val local:Boolean,val extension:String,val lyrics:ParsedLyrics,val authorized:AuthorizedGapless?=null)
     private var gaplessAttempt:DesktopGaplessPlan?=null
     private var gaplessJob:Job?=null
     private var gaplessReady:GaplessReady?=null
@@ -144,28 +148,91 @@ internal class DesktopSession(
         return LrcParser.parse(sidecar(stem+".lrc"),sidecar(stem+".tr.lrc"))
     }
 
+    private fun gaplessStillEligible(plan:DesktopGaplessPlan):Boolean =
+        plan.stillNext(_state.value,navigator) && gaplessAttempt==plan && !engine.ended() &&
+            _progress.value.sleepTimerRemainingMs?.let {it<=_progress.value.durationMs-_progress.value.positionMs}!=true
+
+    fun invalidatePreloadedSources()=scope.launch { guard.withLock {invalidateGaplessLocked()} }
+
     private fun considerGaplessLocked() {
         val s=_state.value
         val progress=_progress.value
-        if(engine.activeLane()<0 || activeRanges!=null || stagedPath!=null || gaplessReady!=null ||
-            gaplessJob?.isActive==true || (s.currentTrack?.isLocal!=true && s.activeProviderName!="离线下载"))return
+        if(engine.activeLane()<0 || stagedPath!=null || activeRanges?.failed==true || gaplessReady!=null ||
+            gaplessJob?.isActive==true || (activeRanges==null && s.currentTrack?.isLocal!=true &&
+            s.activeProviderName!="离线下载"))return
         if(progress.sleepTimerRemainingMs?.let {it<=progress.durationMs-progress.positionMs}==true)return
         val plan=DesktopGaplessPlan.plan(s,progress,navigator)?:return
         if(plan==gaplessAttempt)return
         val target=s.queue[plan.nextIndex]
         gaplessAttempt=plan
+        val sourceList=if(target.isLocal || target.source==MusicSource.HTTPS)emptyList() else scripts()
+        val auth=sourceList.authorizations()
+        val quality=if(sourceList.isNotEmpty())qualityDecision() else null
+        val crossPlatform=stored.value.automaticCrossPlatform
         gaplessJob=scope.launch {
             val file=runCatching {
                 if(target.isLocal)directLocalAudioPath(Path.of(target.localUri ?:return@launch))
                 else if(target.source!=MusicSource.HTTPS)offline(target)
                 else null
-            }.getOrNull() ?:return@launch
-            val lyrics=if(target.isLocal)localSidecarLyrics(file) else ParsedLyrics()
-            guard.withLock {
-                if(!isActive || !plan.stillNext(_state.value,navigator) || gaplessAttempt!=plan || engine.ended() ||
-                    _progress.value.sleepTimerRemainingMs?.let {it<=_progress.value.durationMs-_progress.value.positionMs}==true)return@withLock
-                val result=runCatching{engine.queueLocal(file)}.getOrNull()?:return@withLock
-                gaplessReady=GaplessReady(plan,result,target.isLocal,file.name.substringAfterLast(".").uppercase(),lyrics)
+            }.getOrNull()
+            if(file!=null) {
+                val lyrics=if(target.isLocal)localSidecarLyrics(file) else ParsedLyrics()
+                guard.withLock {
+                    if(!isActive || !gaplessStillEligible(plan))return@withLock
+                    val result=runCatching{engine.queueLocal(file)}.getOrNull()?:return@withLock
+                    gaplessReady=GaplessReady(plan,result,target.isLocal,file.name.substringAfterLast(".").uppercase(),lyrics)
+                }
+            } else if(quality!=null && connectivity.hasInternet()!=false) {
+                val candidates=if(crossPlatform)(target.alternates+alternateLookup(target)).distinctBy(Track::id) else emptyList()
+                val attempted=HashSet<String>()
+                // At most one approved range connection for each script per transition; no full-track
+                // download, user credentials, or replay of access refusals during background preparation.
+                withTimeoutOrNull(9_000L) {
+                    fallback.firstPlayable(target.copy(alternates=candidates),quality.quality,sourceList,
+                        allowAlternates=crossPlatform,discoverAlternates={codes->dynamicLookup(target,codes)},
+                        skipCandidate={script,_->script.id in attempted}) {candidate->
+                        if(!attempted.add(candidate.source.id))return@firstPlayable null
+                        val audio=try {range(candidate)} catch(e:CancellationException){throw e}catch(_:Exception){null}
+                            ?:return@firstPlayable null
+                        var accepted=false
+                        try {
+                            withTimeoutOrNull(2500L) {
+                                guard.withLock {
+                                    if(!isActive || !gaplessStillEligible(plan) || scripts().authorizations()!=auth ||
+                                        stored.value.automaticCrossPlatform!=crossPlatform || audio.failed)return@withLock
+                                    val destination=engine
+                                    val prepared=try {
+                                        suspendCancellableCoroutine<NativeSoundEngine.QueuedLane?> { ready->
+                                            val job=scope.launch {
+                                                try {
+                                                    ready.resume(destination.prepareRange(audio)) { _,abandoned,_->
+                                                        if(abandoned!=null)destination.discardRangePreparation(abandoned,audio.callback)
+                                                    }
+                                                } catch (error:Exception) {ready.resumeWithException(error)}
+                                            }
+                                            ready.invokeOnCancellation {audio.close();job.cancel()}
+                                        }
+                                    } catch(e:CancellationException){throw e}catch(_:Exception){null} ?:return@withLock
+                                    if(!gaplessStillEligible(plan) || scripts().authorizations()!=auth || audio.failed ||
+                                        !completeDecodedSource(candidate,prepared.duration)) {
+                                        if(!completeDecodedSource(candidate,prepared.duration))audio.discardCachedEntity()
+                                        audio.close();engine.dropInactiveLane()
+                                        return@withLock
+                                    }
+                                    if(!engine.commitRange(prepared)) {
+                                        audio.close()
+                                        engine.discardRangePreparation(prepared,audio.callback)
+                                        return@withLock
+                                    }
+                                    gaplessReady=GaplessReady(plan,prepared,false,"",ParsedLyrics(),
+                                        AuthorizedGapless(candidate,audio,quality,auth))
+                                    accepted=true
+                                }
+                            }
+                            if(accepted) Unit else null
+                        } finally {if(!accepted)audio.close()}
+                    }
+                }
             }
         }
     }
@@ -177,29 +244,47 @@ internal class DesktopSession(
         gaplessAttempt=null
         val old=_state.value
         val plan=ready.plan
-        if(!plan.stillNext(old,navigator)) {
+        val authorized=ready.authorized
+        val sourceChanged=authorized!=null && scripts().authorizations()!=authorized.sources
+        fun stopUnexpected() {
+            engine.pause()
+            authorized?.audio?.close()
+            playable=false
+            _state.update{it.copy(isPlaying=false)}
+        }
+        if(!plan.stillNext(old,navigator) || sourceChanged) {
             // The OS decoder already crossed the boundary just as the queue changed.
             // Stop the stale lane; do not keep playing without a matching queue item.
-            engine.pause();playable=false;_state.update {it.copy(isPlaying=false)}
+            stopUnexpected()
             return false
         }
         val actual=navigator.navigateNext(old.queue.size,old.currentIndex,old.repeatMode,true)
         if(actual !is QueueNavigationOutcome.SwitchTo || actual.targetIndex!=plan.nextIndex) {
-            engine.pause();playable=false;_state.update {it.copy(isPlaying=false)}
+            stopUnexpected()
             return false
         }
+        activeRanges?.close()
+        engine.dropInactiveLane()
+        activeRanges=authorized?.audio
+        activeResolved=authorized?.candidate?.track
+        activeOutputFingerprint=if(authorized!=null)connectivity.outputFingerprint() else null
+        failedStreamIds.clear()
+        transientStreamRetries=0
         val rows=old.queue.toMutableList()
         rows[plan.nextIndex]=rows[plan.nextIndex].copy(durationMs=ready.native.duration)
         val badge=if(ready.local) {
-            if(ready.extension=="FLAC")"FLAC · "+engine.rate()/1000+" kHz" else ready.extension
-        } else null
+            // The shared graph may resample; do not mislabel the source's original rate.
+            ready.extension
+        } else authorized?.candidate?.quality?.badge?.plus(if(authorized.quality.downgradedForMetered)" · 省流" else "")
+        val provider=authorized?.candidate?.source?.name ?: if(ready.local)"本地音乐" else "离线下载"
         _progress.update {it.copy(positionMs=engine.position(),durationMs=ready.native.duration)}
         _state.value=old.copy(queue=rows,currentIndex=plan.nextIndex,durationMs=ready.native.duration,
-            activeProviderName=if(ready.local)"本地音乐" else "离线下载",activeQualityBadge=badge,
-            activeStreamSourceId=null,lyrics=ready.lyrics,
+            activeProviderName=provider,activeQualityBadge=badge,
+            activeStreamSourceId=authorized?.candidate?.source?.id,lyrics=ready.lyrics,
             canSkipNext=navigator.canSkipNext(rows.size,plan.nextIndex,old.repeatMode),
             canSkipPrevious=navigator.canSkipPrevious(rows.size,plan.nextIndex,old.repeatMode))
         rememberCurrent()
+        if(authorized!=null)requestLyrics(rows[plan.nextIndex],authorized.candidate.track)
         persistLocked()
         return true
     }
@@ -208,12 +293,20 @@ internal class DesktopSession(
         gaplessJob?.cancel()
         gaplessJob=null
         gaplessAttempt=null
-        if(gaplessReady!=null && !engine.cancelQueue())adoptGaplessLocked()
+        val ready=gaplessReady
+        if(ready!=null) {
+            if(engine.cancelQueue()) {
+                ready.authorized?.audio?.close()
+                engine.dropInactiveLane()
+            } else adoptGaplessLocked()
+        }
         gaplessReady=null
     }
 
     private fun releaseAudio() {
-        gaplessJob?.cancel();gaplessJob=null;gaplessReady=null;gaplessAttempt=null
+        gaplessJob?.cancel();gaplessJob=null
+        gaplessReady?.authorized?.audio?.close();gaplessReady=null
+        gaplessAttempt=null
         lyricWorker?.cancel();lyricWorker=null;activeLyricTrack=null
         activeRanges?.close()
         engine.unload()
@@ -286,12 +379,15 @@ internal class DesktopSession(
         stored.update { it.copy(theme=mode) };persistLocked()
     } }
     fun setAutomaticCrossPlatform(enabled:Boolean)=scope.launch {guard.withLock {
+        invalidateGaplessLocked()
         stored.update {it.copy(automaticCrossPlatform=enabled)};persistLocked()
     }}
     fun setMeteredDataSaver(enabled:Boolean)=scope.launch {guard.withLock {
+        invalidateGaplessLocked()
         stored.update { it.copy(meteredDataSaver=enabled) };persistLocked()
     }}
     fun setPreferredQuality(value:AudioQuality)=scope.launch {guard.withLock {
+        invalidateGaplessLocked()
         _quality.value=value;persistLocked()
     }}
     private fun qualityDecision(override:AudioQuality?=null):DesktopQualityDecision =
@@ -374,6 +470,11 @@ internal class DesktopSession(
                 delay(250)
                 val advance=guard.withLock {
                     adoptGaplessLocked()
+                    val queued=gaplessReady
+                    if(queued?.authorized?.audio?.failed==true) {
+                        invalidateGaplessLocked()
+                        gaplessAttempt=queued.plan
+                    }
                     val old = _state.value
                     if (!old.isPlaying) return@withLock false
                     _progress.update {
@@ -583,6 +684,7 @@ internal class DesktopSession(
         }
     }
     fun selectQuality(value:AudioQuality) = choose { guard.withLock {
+        invalidateGaplessLocked()
         _quality.value=value
         val current=_state.value
         if (current.currentTrack?.let{!it.isLocal && it.source!=MusicSource.HTTPS}==true) {
@@ -1144,6 +1246,7 @@ internal class DesktopSession(
         scope.cancel()
         persistLocked()
         activeRanges?.close()
+        gaplessReady?.authorized?.audio?.close()
         engine.close()
         activeRanges=null
         stagedPath?.let { runCatching { deleteStaged(it) } }

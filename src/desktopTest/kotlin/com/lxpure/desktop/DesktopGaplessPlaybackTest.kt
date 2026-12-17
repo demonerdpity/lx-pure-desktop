@@ -59,6 +59,29 @@ class DesktopGaplessPlaybackTest {
         }
     }
 
+    @Test fun differentCodecsAndSampleRatesJoinWithoutDroppingStereo()=fixture {
+        val first=assertNotNull(LocalMusicReader.track(wav("测试立体声.wav",30,1200,channels=2)))
+        val lossless=java.util.Base64.getMimeDecoder().decode(Files.readString(Path.of("native/tests/24-bit-fixture.flac.b64")))
+        val flac=assertNotNull(LocalMusicReader.track(Files.write(resolve("测试无损.flac"),lossless)))
+        assertEquals(8000L,flac.durationMs)
+        runBlocking {
+            DesktopSession(silent=true).use {session->
+                session.playRows(listOf(first,flac),0).join()
+                assertTrue(session.state.value.isPlaying)
+                session.seek(26600L).join()
+                withTimeout(9000L){while(session.queuedGaplessTrack()!=flac.id)delay(45)}
+                assertEquals(first.id,session.state.value.currentTrack?.id)
+                withTimeout(9000L){
+                    while(session.state.value.currentTrack?.id!=flac.id || session.progress.value.positionMs<160L)delay(45)
+                }
+                assertTrue(session.state.value.isPlaying)
+                assertEquals("FLAC",session.state.value.activeQualityBadge)
+                assertTrue(session.progress.value.durationMs in 7950L..8050L)
+                assertTrue(session.progress.value.positionMs<1900L)
+            }
+        }
+    }
+
     @Test fun removingAnArmedSongPreventsStaleNextPlayback()=fixture {
         val first=assertNotNull(LocalMusicReader.track(wav("首.wav",30,1300)))
         val cancelled=assertNotNull(LocalMusicReader.track(wav("删.wav",30,-2300)))
@@ -80,13 +103,13 @@ class DesktopGaplessPlaybackTest {
 
     private class Fixture(val dir:Path) {
         fun resolve(file:String):Path=dir.resolve(file)
-        fun wav(name:String,seconds:Int,value:Int):Path {
-            val samples=seconds*16_000
+        fun wav(name:String,seconds:Int,value:Int,channels:Int=1):Path {
+            val samples=seconds*16_000*channels
             val buffer=ByteBuffer.allocate(44+samples*2).order(LITTLE_ENDIAN)
             buffer.put("RIFF".encodeToByteArray()).putInt(buffer.capacity()-8)
                 .put("WAVEfmt ".encodeToByteArray()).putInt(16)
-                .putShort(1).putShort(1).putInt(16_000).putInt(32_000).putShort(2).putShort(16)
-                .put("data".encodeToByteArray()).putInt(samples*2)
+                .putShort(1).putShort(channels.toShort()).putInt(16_000).putInt(32_000*channels)
+                .putShort((2*channels).toShort()).putShort(16).put("data".encodeToByteArray()).putInt(samples*2)
             repeat(samples){buffer.putShort(value.toShort())}
             return Files.write(resolve(name),buffer.array())
         }

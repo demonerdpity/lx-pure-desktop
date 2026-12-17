@@ -94,6 +94,64 @@ class DesktopProgressivePlaybackTest {
         Unit
     }
 
+    @Test fun advancesTwoAuthorizedRangeStreamsWithoutFullStagingOrDuplicateResolution()=runBlocking {
+        val encoded=waveFixture(31)
+        val first=Track("wy_gapless_stream_first","合成在线北","演示",source=MusicSource.WY,songmid="1001",durationMs=31_000L)
+        val next=Track("wy_gapless_stream_next","合成在线南","演示",source=MusicSource.WY,songmid="1002",durationMs=31_000L)
+        val transport=source("批准的合成源","gapless")
+        val requested=java.util.concurrent.ConcurrentHashMap<String,AtomicInteger>()
+        val observed=java.util.concurrent.ConcurrentHashMap<String,AtomicInteger>()
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        val workers=java.util.concurrent.Executors.newFixedThreadPool(2)
+        server.executor=workers
+        for(id in listOf("first","next"))server.createContext("/$id") { call->
+            try {
+                val pos=Regex("""bytes=(\d+)-(\d+)""").matchEntire(call.requestHeaders.getFirst("Range").orEmpty())
+                if(pos==null) {call.sendResponseHeaders(400,-1);return@createContext}
+                val start=pos.groupValues[1].toInt()
+                val end=minOf(pos.groupValues[2].toInt(),encoded.lastIndex)
+                if(start !in encoded.indices || end<start || end-start+1>65_536) {
+                    call.sendResponseHeaders(416,-1);return@createContext
+                }
+                call.responseHeaders.add("Content-Type","audio/wav")
+                call.responseHeaders.add("ETag","\"gapless-$id\"")
+                call.responseHeaders.add("Content-Range","bytes $start-$end/${encoded.size}")
+                call.sendResponseHeaders(206,(end-start+1).toLong())
+                observed.computeIfAbsent(id){AtomicInteger()}.addAndGet(end-start+1)
+                call.responseBody.use { it.write(encoded,start,end-start+1) }
+            } finally {call.close()}
+        }
+        server.start()
+        val client=OkHttpClient()
+        try {
+            DesktopSession(silent=true,scripts={listOf(transport)},fallback=DesktopSourceFallback(DesktopScriptRuntime()),
+                range={candidate->
+                    val id=if(candidate.track.id==first.id)"first" else "next"
+                    requested.computeIfAbsent(id){AtomicInteger()}.incrementAndGet()
+                    DesktopAudioRanges.probe(client,"http://127.0.0.1:${server.address.port}/$id".toHttpUrl())
+                },
+                stage={error("A gapless preload must never stage an entire remote song.")}).use { session ->
+                session.playRows(listOf(first,next),0).join()
+                assertTrue(session.state.value.isPlaying,session.notice.value)
+                assertTrue(session.playingFromRanges())
+                withTimeout(4500){while(session.progress.value.positionMs<260)delay(25)}
+                assertNull(requested["next"])
+                session.seek(25900L).join()
+                withTimeout(10_000L){while(session.queuedGaplessTrack()!=next.id)delay(50)}
+                assertEquals(first.id,session.state.value.currentTrack?.id)
+                assertEquals(1,requested.getValue("next").get())
+                assertTrue(observed.getValue("next").get() in 1 until encoded.size)
+                withTimeout(10_000L) {
+                    while(session.state.value.currentTrack?.id!=next.id || session.progress.value.positionMs<160)delay(50)
+                }
+                assertTrue(session.state.value.isPlaying && session.playingFromRanges())
+                assertEquals(transport.id,session.state.value.activeStreamSourceId)
+                assertEquals(1,requested.getValue("first").get())
+                assertEquals(1,requested.getValue("next").get())
+            }
+        } finally {server.stop(0);workers.shutdownNow();client.connectionPool.evictAll()}
+    }
+
     @Test fun slowFirstSourceCannotStarveTheNextAuthorizedSource()=runBlocking {
         val room=Files.createTempDirectory("lx-stalled-source-proof")
         val first=source("合成超时源","timeout")

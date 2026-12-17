@@ -101,6 +101,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -526,6 +527,9 @@ fun main(args: Array<String>) {
             var windowMenu by remember {mutableStateOf(false)}
             val tray=remember { SystemTray.isSupported() }
             val chrome=remember {Platform.isWindows()}
+            LaunchedEffect(sources) {
+                sources?.sources?.drop(1)?.collect {session.invalidatePreloadedSources()}
+            }
             if(chrome && bench==null) DisposableEffect(Unit) {
                 val mediaSession=WindowsSystemMedia.install(session)
                 onDispose {mediaSession?.close()}

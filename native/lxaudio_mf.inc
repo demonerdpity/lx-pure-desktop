@@ -1,5 +1,5 @@
 /* Optional, local AAC-in-M4A decoder using Windows Media Foundation.
- * Opened by the single miniaudio resource worker; no decode work on the mix callback.
+ * Each active/prepared decoder is opened by its own resource worker, not the mix callback.
  * MSDN: processing-media-data-with-the-source-reader, supported-media-formats-in-media-foundation.
  */
 #ifdef _WIN32

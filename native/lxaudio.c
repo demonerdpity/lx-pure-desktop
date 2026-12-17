@@ -22,16 +22,21 @@ typedef struct lx_audio {
     ma_engine engine;
     ma_context context;
     ma_resource_manager resources;
+    ma_resource_manager alternate[2];
+    ma_resource_manager_config resource_config;
+    int has_alternate[2];
     ma_sound song;
     lx_gapless join;
     ma_resource_manager_data_source decks[2];
     int has_deck[2];
     int has_join;
+    int prepared_lane;
     int use_context;
     int has_song;
     float volume;
 #ifdef _WIN32
     wchar_t *mf_file;
+    wchar_t *mf_deck_file[2];
 #endif
 } lx_audio;
 
@@ -64,6 +69,7 @@ LX_EXPORT lx_audio* lx_audio_new(int silent) {
         free(p);return NULL;
     }
     resources.pVFS = (ma_vfs*)&p->vfs;
+    p->resource_config=resources;
     if (ma_resource_manager_init(&resources,&p->resources) != MA_SUCCESS) {
         if (p->use_context) ma_context_uninit(&p->context);
         free(p);
@@ -86,11 +92,19 @@ LX_EXPORT int lx_audio_pause(lx_audio *p) {
 }
 static void lx_audio_drop_deck(lx_audio* p,int deck) {
     if(p->has_deck[deck]) {ma_resource_manager_data_source_uninit(&p->decks[deck]);p->has_deck[deck]=0;}
+    MA_ZERO_OBJECT(&p->vfs.slot[deck]);
+#ifdef _WIN32
+    free(p->mf_deck_file[deck]);p->mf_deck_file[deck]=NULL;
+#endif
+    if(p->prepared_lane==deck+1)p->prepared_lane=0;
 }
 static void lx_audio_clear_sound(lx_audio* p) {
     if(p->has_song) {ma_sound_uninit(&p->song);p->has_song=0;}
     if(p->has_join) {ma_data_source_uninit(&p->join);p->has_join=0;}
     lx_audio_drop_deck(p,0);lx_audio_drop_deck(p,1);
+    for(int i=0;i<2;i++)if(p->has_alternate[i]) {
+        ma_resource_manager_uninit(&p->alternate[i]);p->has_alternate[i]=0;
+    }
 }
 LX_EXPORT void lx_audio_free(lx_audio *p) {
     if (!p) return;
@@ -108,17 +122,42 @@ LX_EXPORT void lx_audio_unload(lx_audio *p) {
     if (!p) return;
     ma_engine_stop(&p->engine);
     lx_audio_clear_sound(p);
-    p->vfs.read=NULL;p->vfs.opaque=NULL;p->vfs.length=0;
 #ifdef _WIN32
     free(p->mf_file);p->mf_file=NULL;
 #endif
 }
 static ma_result lx_audio_deck(lx_audio* p,int index,const char* path,const wchar_t* wide) {
     ma_result r=MA_INVALID_ARGS;
+    ma_resource_manager* resource=&p->resources;
+    if(p->has_join) {
+        if(!p->has_alternate[index]) {
+            ma_resource_manager_config continuity=p->resource_config;
+            // Keep the playback graph at its current sample rate; preserve the next
+            // item's channel layout. A layout change still uses the safe ordinary cut.
+            continuity.decodedSampleRate=p->join.rate;
 #ifdef _WIN32
-    if(wide)r=ma_resource_manager_data_source_init_w(&p->resources,wide,MA_RESOURCE_MANAGER_DATA_SOURCE_FLAG_STREAM,NULL,&p->decks[index]);
+            continuity.pCustomDecodingBackendUserData=&p->mf_deck_file[index];
 #endif
-    if(path)r=ma_resource_manager_data_source_init(&p->resources,path,MA_RESOURCE_MANAGER_DATA_SOURCE_FLAG_STREAM,NULL,&p->decks[index]);
+            r=ma_resource_manager_init(&continuity,&p->alternate[index]);
+            if(r!=MA_SUCCESS)return r;
+            p->has_alternate[index]=1;
+        }
+        resource=&p->alternate[index];
+    }
+#ifdef _WIN32
+    if(wide) {
+        const wchar_t* suffix=wcsrchr(wide,L'.');
+        if(p->has_join && suffix && _wcsicmp(suffix,L".m4a")==0) {
+            p->mf_deck_file[index]=_wcsdup(wide);
+            if(!p->mf_deck_file[index])return MA_OUT_OF_MEMORY;
+        }
+        r=ma_resource_manager_data_source_init_w(resource,wide,MA_RESOURCE_MANAGER_DATA_SOURCE_FLAG_STREAM,NULL,&p->decks[index]);
+        if(r!=MA_SUCCESS && p->has_join) {
+            free(p->mf_deck_file[index]);p->mf_deck_file[index]=NULL;
+        }
+    }
+#endif
+    if(path)r=ma_resource_manager_data_source_init(resource,path,MA_RESOURCE_MANAGER_DATA_SOURCE_FLAG_STREAM,NULL,&p->decks[index]);
     p->has_deck[index]=(r==MA_SUCCESS);
     return r;
 }
@@ -141,7 +180,7 @@ LX_EXPORT int lx_audio_open_w(lx_audio *p, const wchar_t *path) {
     const wchar_t *extension=wcsrchr(path,L'.');
     int mf=extension && _wcsicmp(extension,L".m4a")==0;
     if(mf)p->mf_file=_wcsdup(path);
-    ma_result result=mf?MA_FORMAT_NOT_SUPPORTED:lx_audio_open_join(p,NULL,path);
+    ma_result result=lx_audio_open_join(p,NULL,path);
     if(result!=MA_SUCCESS)result=ma_sound_init_from_file_w(&p->engine,path,
         MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,NULL,NULL,&p->song);
     p->has_song = (result == MA_SUCCESS);
@@ -160,54 +199,90 @@ LX_EXPORT int lx_audio_open(lx_audio *p, const char *path) {
     return result;
 }
 LX_EXPORT int lx_audio_open_range(lx_audio *p,int format,uint64_t length,lx_read_at read,void* opaque) {
-    const char* pseudo=lx_range_path(format);
+    const char* pseudo=lx_range_path(format,0);
     if(!p || !pseudo || !read || !length || length>180000000ULL)return MA_INVALID_ARGS;
     lx_audio_unload(p);
-    p->vfs.read=read;p->vfs.opaque=opaque;p->vfs.length=length;
-    ma_result r=ma_sound_init_from_file(&p->engine,pseudo,
-        MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,NULL,NULL,&p->song);
+    lx_r_slot origin={read,opaque,length};
+    p->vfs.slot[0]=origin;
+    ma_result r=lx_audio_open_join(p,pseudo,NULL);
+    if(r!=MA_SUCCESS) {
+        p->vfs.slot[0]=origin;
+        r=ma_sound_init_from_file(&p->engine,pseudo,MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,NULL,NULL,&p->song);
+    }
     p->has_song=(r==MA_SUCCESS);
     if(p->has_song)ma_sound_set_volume(&p->song,p->volume);
-    else { p->vfs.read=NULL;p->vfs.opaque=NULL;p->vfs.length=0; }
+    else MA_ZERO_OBJECT(&p->vfs.slot[0]);
     return r;
 }
-/* The app approves the local file and the queue position before calling. Live HTTP
-   and the current Windows AAC decoder are deliberately not routed through this deck. */
-static int lx_audio_queue_local(lx_audio* p,const char* path,const wchar_t* wide,int64_t* duration) {
-    if(!p || !p->has_song || !p->has_join || !duration || (!path && !wide))return -1;
-    ma_uint32 state=ma_atomic_load_32(&p->join.state);
+static int lx_audio_reserve_deck(lx_audio* p) {
+    if(!p || !p->has_song || !p->has_join)return -1;
+    const ma_uint32 state=ma_atomic_load_32(&p->join.state);
     if(state&2U)return -1;
-    int target=(int)((state^1U)&1U);
+    const int target=(int)((state^1U)&1U);
     lx_audio_drop_deck(p,target);
+    return target;
+}
+static int lx_audio_prepare_deck(lx_audio* p,int target,const char* path,const wchar_t* wide,int64_t* duration) {
+    if(target<0 || target>1 || !duration || (!path && !wide))return -1;
     if(lx_audio_deck(p,target,path,wide)!=MA_SUCCESS)return -1;
     ma_uint64 frames=0;ma_uint32 rate=0;
     if(ma_data_source_get_length_in_pcm_frames(&p->decks[target],&frames)!=MA_SUCCESS ||
         ma_data_source_get_data_format(&p->decks[target],NULL,NULL,&rate,NULL,0)!=MA_SUCCESS ||
-        !rate || !frames || frames>=UINT64_MAX/1000 ||
-        lx_gapless_arm(&p->join,(ma_uint32)target)!=MA_SUCCESS) {
+        !rate || !frames || frames>=UINT64_MAX/1000) {
         lx_audio_drop_deck(p,target);return -1;
     }
+    p->prepared_lane=target+1;
     *duration=(int64_t)(frames*1000/(ma_uint64)rate);
     return target;
+}
+static int lx_audio_commit_deck(lx_audio* p,int target) {
+    if(!p || !p->has_join || target<0 || target>1 || p->prepared_lane!=target+1)return -1;
+    if(lx_gapless_arm(&p->join,(ma_uint32)target)!=MA_SUCCESS)return -1;
+    p->prepared_lane=0;
+    return target;
+}
+static int lx_audio_queue_local(lx_audio* p,const char* path,const wchar_t* wide,int64_t* duration) {
+    const int target=lx_audio_reserve_deck(p);
+    if(lx_audio_prepare_deck(p,target,path,wide,duration)<0)return -1;
+    const int result=lx_audio_commit_deck(p,target);
+    if(result<0)lx_audio_drop_deck(p,target);
+    return result;
 }
 LX_EXPORT int lx_audio_queue_path(lx_audio* p,const char* path,int64_t* duration) {
     return lx_audio_queue_local(p,path,NULL,duration);
 }
 #ifdef _WIN32
 LX_EXPORT int lx_audio_queue_path_w(lx_audio* p,const wchar_t* path,int64_t* duration) {
-    const wchar_t* extension=path?wcsrchr(path,L'.'):NULL;
-    if(extension && _wcsicmp(extension,L".m4a")==0)return -1;
     return lx_audio_queue_local(p,NULL,path,duration);
 }
 #endif
+LX_EXPORT int lx_audio_prepare_next_range(lx_audio* p,int format,uint64_t length,lx_read_at read,void* opaque,int64_t* duration) {
+    if(!read || !length || length>180000000ULL || !duration)return -1;
+    const int target=lx_audio_reserve_deck(p);
+    const char* pseudo=lx_range_path(format,target);
+    if(!pseudo)return -1;
+    lx_r_slot source={read,opaque,length};
+    p->vfs.slot[target]=source;
+    const int lane=lx_audio_prepare_deck(p,target,pseudo,NULL,duration);
+    if(lane<0)lx_audio_drop_deck(p,target);
+    return lane;
+}
+LX_EXPORT int lx_audio_commit_next_range(lx_audio* p,int lane) {
+    return lx_audio_commit_deck(p,lane);
+}
+LX_EXPORT int lx_audio_drop_inactive_lane(lx_audio* p) {
+    if(!p || !p->has_join)return -1;
+    const ma_uint32 state=ma_atomic_load_32(&p->join.state);
+    if(state&2U)return -1;
+    const int inactive=(int)((state^1U)&1U);
+    lx_audio_drop_deck(p,inactive);
+    return inactive;
+}
 LX_EXPORT int lx_audio_active_lane(lx_audio* p) {
     return p && p->has_join ? (int)lx_gapless_active(&p->join):-1;
 }
 LX_EXPORT int lx_audio_cancel_queue(lx_audio* p) {
-    if(!p || !p->has_join)return 0;
-    if(!lx_gapless_cancel(&p->join))return 0;
-    lx_audio_drop_deck(p,(int)(lx_gapless_active(&p->join)^1U));
-    return 1;
+    return p && p->has_join && lx_gapless_cancel(&p->join) ? 1:0;
 }
 LX_EXPORT int lx_audio_play(lx_audio *p) {
     if (!p || !p->has_song) return -1;

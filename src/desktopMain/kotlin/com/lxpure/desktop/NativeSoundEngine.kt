@@ -21,6 +21,10 @@ internal interface NativeAudioApi: Library {
     fun lx_audio_open_range(audio:Pointer,format:Int,length:Long,read:NativeReadAt,user:Pointer?):Int
     fun lx_audio_queue_path(audio:Pointer,path:String,duration:LongByReference):Int
     fun lx_audio_queue_path_w(audio:Pointer,path:WString,duration:LongByReference):Int
+    fun lx_audio_prepare_next_range(audio:Pointer,format:Int,length:Long,read:NativeReadAt,
+        user:Pointer?,duration:LongByReference):Int
+    fun lx_audio_commit_next_range(audio:Pointer,lane:Int):Int
+    fun lx_audio_drop_inactive_lane(audio:Pointer):Int
     fun lx_audio_active_lane(audio:Pointer):Int
     fun lx_audio_cancel_queue(audio:Pointer):Int
     fun lx_audio_unload(audio: Pointer)
@@ -48,6 +52,7 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
     }
     private var pointer: Pointer?=null
     private var retainedReader:NativeReadAt?=null
+    private val retainedLanes=mutableMapOf<Int,NativeReadAt>()
     private fun current() = pointer ?: (api.lx_audio_new(if(silent)1 else 0)
         ?: error("找不到可用的本机输出设备")).also { pointer=it }
     @Synchronized fun open(path: Path): Long {
@@ -64,6 +69,11 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
         val item=current()
         retainedReader=transport.callback
         check(api.lx_audio_open_range(item,transport.format,transport.length,transport.callback,null)==0) { "无法打开分段音频。" }
+        val lane=api.lx_audio_active_lane(item)
+        if(lane>=0) {
+            retainedLanes[lane]=transport.callback
+            retainedReader=null
+        }
         return api.lx_audio_length(item)
     }
     internal data class QueuedLane(val lane:Int,val duration:Long)
@@ -75,11 +85,40 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
             else api.lx_audio_queue_path(item,path.absolutePathString(),duration)
         return if(lane in 0..1 && duration.value>0)QueuedLane(lane,duration.value) else null
     }
+    @Synchronized fun prepareRange(transport:DesktopAudioRanges):QueuedLane? {
+        val item=pointer?:return null
+        val duration=LongByReference()
+        val callback=transport.callback
+        val lane=api.lx_audio_prepare_next_range(item,transport.format,transport.length,callback,null,duration)
+        if(lane<0)return null
+        retainedLanes[lane]=callback
+        return if(duration.value>0)QueuedLane(lane,duration.value) else {
+            dropInactiveLane();null
+        }
+    }
+    @Synchronized fun commitRange(lane:QueuedLane):Boolean {
+        val item=pointer?:return false
+        return api.lx_audio_commit_next_range(item,lane.lane)==lane.lane
+    }
+    @Synchronized fun discardRangePreparation(lane:QueuedLane,callback:NativeReadAt) {
+        val item=pointer?:return
+        if(api.lx_audio_active_lane(item)==lane.lane || retainedLanes[lane.lane]!==callback)return
+        val dropped=api.lx_audio_drop_inactive_lane(item)
+        if(dropped>=0)retainedLanes.remove(dropped)
+    }
     @Synchronized fun activeLane():Int = pointer?.let(api::lx_audio_active_lane)?:-1
-    @Synchronized fun cancelQueue():Boolean = pointer?.let{api.lx_audio_cancel_queue(it)!=0}?:false
+    @Synchronized fun dropInactiveLane() {
+        val lane=pointer?.let(api::lx_audio_drop_inactive_lane)?:-1
+        if(lane>=0)retainedLanes.remove(lane)
+    }
+    @Synchronized fun cancelQueue():Boolean {
+        val item=pointer?:return false
+        return api.lx_audio_cancel_queue(item)!=0
+    }
     @Synchronized fun unload() {
         pointer?.let(api::lx_audio_unload)
         retainedReader=null
+        retainedLanes.clear()
     }
     @Synchronized fun play() = check(api.lx_audio_play(current())==0) { "无法播放音频" }
     @Synchronized fun pause() { pointer?.let(api::lx_audio_pause) }
@@ -93,5 +132,6 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
         pointer=null
         if(p!=null) api.lx_audio_free(p)
         retainedReader=null
+        retainedLanes.clear()
     }
 }

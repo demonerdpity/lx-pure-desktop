@@ -47,3 +47,5 @@ $m4a=Join-Path $native '合成 AAC 样本.m4a'
 [IO.File]::WriteAllBytes($m4a,[Convert]::FromBase64String((Get-Content native/tests/synthetic-aac-fixture.b64 -Raw)))
 & python native/tests/verify_m4a.py (Join-Path $native 'lxaudio.dll') $m4a
 if($LASTEXITCODE) { exit $LASTEXITCODE }
+& python native/tests/verify_gapless_m4a.py (Join-Path $native 'lxaudio.dll') $m4a
+if($LASTEXITCODE) { exit $LASTEXITCODE }
