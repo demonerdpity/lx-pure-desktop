@@ -48,6 +48,7 @@ internal class DesktopSession(
     },
     private val networkStage:suspend (URI)->Path?={null},
     private val networkLyrics:(URI)->String?=DesktopSourceHttp::readUserPlaylistLyrics,
+    private val sourceCandidateTimeoutMs:Long=5000L,
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
     private val engine = NativeSoundEngine(silent)
@@ -548,6 +549,56 @@ internal class DesktopSession(
         }
         ready.invokeOnCancellation {reader.close();opening.cancel()}
     }
+    /** A stalled CDN must not consume the entire budget and starve the next authorized source. */
+    private suspend fun acceptBoundedSource(candidate:ScriptCandidate,play:Boolean,resume:Long,timeoutMs:Long):StagedAudio? {
+        var reader:DesktopAudioRanges?=null
+        var file:Path?=null
+        var keep=false
+        try {
+            val playable=withTimeoutOrNull(timeoutMs) {
+                val stream=try {range(candidate)}catch(cancel:CancellationException){throw cancel}catch(_:Exception){null}
+                if(stream!=null) {
+                    reader=stream
+                    activeRanges=stream
+                    try {
+                        val duration=openRange(stream)
+                        check(duration>0L && !stream.failed)
+                        if(resume>0L)engine.seek(resume.coerceAtMost(duration-1))
+                        engine.volume(stored.value.gain)
+                        if(play)engine.play()
+                        return@withTimeoutOrNull StagedAudio(duration,candidate)
+                    } catch(cancel:CancellationException){throw cancel}
+                    catch(_:Exception){
+                        stream.close();engine.unload();activeRanges=null;reader=null
+                    }
+                }
+                val ready=try {stage(candidate)}catch(cancel:CancellationException){throw cancel}catch(_:Exception){null}
+                    ?:return@withTimeoutOrNull null
+                file=ready
+                try {
+                    val duration=engine.open(ready)
+                    check(duration>0L)
+                    if(resume>0L)engine.seek(resume.coerceAtMost(duration-1))
+                    engine.volume(stored.value.gain)
+                    if(play)engine.play()
+                    StagedAudio(duration,candidate)
+                } catch(_:Exception){null}
+            }
+            if(playable!=null) {
+                stagedPath=file
+                keep=true
+            }
+            return playable
+        } finally {
+            if(!keep) {
+                reader?.close()
+                if(activeRanges===reader)activeRanges=null
+                engine.unload()
+                file?.let {runCatching{deleteStaged(it)}}
+            }
+        }
+    }
+
     private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long,prefer:String?,exclude:String?) {
         val active = runCatching(scripts).getOrDefault(emptyList()).filter { it.id!=exclude && it.id !in failedStreamIds }
         try {
@@ -559,36 +610,7 @@ internal class DesktopSession(
             val linked=if(crossPlatform) (song.alternates+alternateLookup(song)).distinctBy(Track::id) else emptyList()
             val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active,
                 allowAlternates=crossPlatform,preferredSourceId=prefer) { candidate ->
-                val reader=try {range(candidate)} catch (cancel:CancellationException) {throw cancel}
-                    catch (_:Exception) {null}
-                if(reader!=null) {
-                    activeRanges=reader
-                    try {
-                        val duration=openRange(reader)
-                        check(duration>0L && !reader.failed)
-                        if(resume>0L)engine.seek(resume.coerceAtMost(duration-1))
-                        engine.volume(stored.value.gain)
-                        if(play)engine.play()
-                        return@firstPlayable StagedAudio(duration,candidate)
-                    } catch (cancel:CancellationException) {throw cancel}
-                    catch (_:Exception) {
-                        reader.close();engine.unload();activeRanges=null
-                    }
-                }
-                val file=try { stage(candidate) } catch(cancel:CancellationException) {throw cancel}
-                    catch (_:Exception) {null} ?: return@firstPlayable null
-                try {
-                    val duration=engine.open(file)
-                    check(duration>0L)
-                    if(resume>0L) engine.seek(resume.coerceAtMost(duration-1))
-                    engine.volume(stored.value.gain)
-                    if(play) engine.play()
-                    StagedAudio(duration,candidate).also { stagedPath=file }
-                } catch (_:Exception) {
-                    engine.unload()
-                    runCatching { deleteStaged(file) }
-                    null
-                }
+                acceptBoundedSource(candidate,play,resume,if(active.size>1)sourceCandidateTimeoutMs else 30_000L)
             } ?: error("所有已授权音源都没能播放这首歌；可检查域名权限、脚本或音质。")
             playable=true
             _progress.value=PlaybackProgress(positionMs=resume.coerceAtMost(resolved.duration-1),durationMs=resolved.duration)

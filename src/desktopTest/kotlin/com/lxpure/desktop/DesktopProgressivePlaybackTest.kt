@@ -14,6 +14,7 @@ import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -91,6 +92,31 @@ class DesktopProgressivePlaybackTest {
             root.toFile().deleteRecursively()
         }
         Unit
+    }
+
+    @Test fun slowFirstSourceCannotStarveTheNextAuthorizedSource()=runBlocking {
+        val room=Files.createTempDirectory("lx-stalled-source-proof")
+        val first=source("合成超时源","timeout")
+        val second=source("合成后备源","backup")
+        val cancelled=AtomicBoolean()
+        val called=CopyOnWriteArrayList<String>()
+        try {
+            val track=Track("wy-synthetic-timeout","合成超时","合成作者",source=MusicSource.WY,songmid="synthetic-timeout")
+            DesktopSession(silent=true,scripts={listOf(first,second)},sourceCandidateTimeoutMs=1_100,
+                fallback=DesktopSourceFallback(DesktopScriptRuntime()),stage={candidate ->
+                    called.add(candidate.source.name)
+                    if(candidate.source.id==first.id) {
+                        try {delay(15_000);null} finally {cancelled.set(true)}
+                    } else Files.write(room.resolve("fixture.wav"),waveFixture(4))
+                },deleteStaged={Files.deleteIfExists(it)}).use {session->
+                withTimeout(5_000){session.playRows(listOf(track),0).join()}
+                assertEquals(listOf(first.name,second.name),called.toList())
+                assertTrue(cancelled.get())
+                assertTrue(session.state.value.isPlaying,session.notice.value)
+                assertEquals(track.id,session.state.value.currentTrack?.id)
+                assertEquals(second.name,session.state.value.activeProviderName)
+            }
+        } finally {room.toFile().deleteRecursively()}
     }
 
     private fun source(name:String,tag:String) = DesktopScript(name,"""
