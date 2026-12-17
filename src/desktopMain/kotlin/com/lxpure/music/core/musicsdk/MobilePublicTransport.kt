@@ -18,11 +18,18 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 internal class PublicCatalogueRefused(val status:Int):IllegalStateException("公开目录拒绝请求（HTTP $status）。")
+internal enum class PublicReadResult { HTTP, BODY_RULE, UTF8, TIMEOUT, DNS, TLS, NETWORK, READ }
+internal data class PublicReadObservation(val result:PublicReadResult,val httpStatus:Int?=null)
 
 /** No login, client impersonation, cookies, signature cloning or retry after a refusal. */
 internal class MobilePublicTransport(private val fixture:(suspend(String,String?)->String?)?=null) {
     private data class HostGate(val mutex:Mutex=Mutex(),var lastCall:Long=0L)
     private val gates=ConcurrentHashMap<String,HostGate>()
+    // Only an explicit caller may collect transient, non-content status. Regular listening is not logged.
+    internal var readObserver:((PublicReadObservation)->Unit)?=null
+    private fun observed(result:PublicReadResult,status:Int?=null) {
+        readObserver?.invoke(PublicReadObservation(result,status))
+    }
     suspend fun read(url:String,body:String?=null,stopOnRefusal:Boolean=false):String? {
         val endpoint=url.toHttpUrlOrNull()?:return null
         if(!endpoint.isHttps || endpoint.port!=443 || endpoint.username.isNotEmpty() ||
@@ -75,17 +82,29 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
                 .apply{if(body==null)get() else post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))}.build()
             try {
                 client.newCall(request).awaitResponse().use{value->
-                    if(stopOnRefusal && value.code in setOf(401,403,429)) throw PublicCatalogueRefused(value.code)
-                    if(value.code!=200)return@use null
-                    val reply=value.body?:return@use null
-                    if(reply.contentLength()>1_500_000L || reply.contentType()?.subtype in setOf("html","xhtml+xml"))return@use null
+                    if(value.code!=200) {
+                        observed(PublicReadResult.HTTP,value.code)
+                        if(stopOnRefusal && value.code in setOf(401,403,429))throw PublicCatalogueRefused(value.code)
+                        return@use null
+                    }
+                    val reply=value.body
+                    if(reply==null || reply.contentLength()>1_500_000L || reply.contentType()?.subtype in setOf("html","xhtml+xml")) {
+                        observed(PublicReadResult.BODY_RULE,200);return@use null
+                    }
                     val raw=reply.byteStream().use{it.readNBytes(1_500_001)}
-                    if(raw.size !in 1..1_500_000)return@use null
-                    raw.decodeToString(throwOnInvalidSequence=true)
+                    if(raw.size !in 1..1_500_000){observed(PublicReadResult.BODY_RULE,200);return@use null}
+                    val text=try {raw.decodeToString(throwOnInvalidSequence=true)} catch(_:java.nio.charset.CharacterCodingException) {
+                        observed(PublicReadResult.UTF8,200);return@use null
+                    }
+                    observed(PublicReadResult.READ,200)
+                    text
                 }
             } catch(cancel:CancellationException){throw cancel}
             catch(refusal:PublicCatalogueRefused){throw refusal}
-            catch(_:Exception){null}
+            catch(_:java.net.UnknownHostException){observed(PublicReadResult.DNS);null}
+            catch(_:javax.net.ssl.SSLException){observed(PublicReadResult.TLS);null}
+            catch(_:java.io.InterruptedIOException){observed(PublicReadResult.TIMEOUT);null}
+            catch(_:Exception){observed(PublicReadResult.NETWORK);null}
         } }
     }
     private companion object {

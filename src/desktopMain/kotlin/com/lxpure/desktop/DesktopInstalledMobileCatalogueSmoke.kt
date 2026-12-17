@@ -1,6 +1,8 @@
 package com.lxpure.desktop
 
 import com.lxpure.music.core.musicsdk.MobilePublicCatalogue
+import com.lxpure.music.core.musicsdk.MobilePublicTransport
+import com.lxpure.music.core.musicsdk.PublicReadObservation
 import com.lxpure.music.core.catalog.MobileShareResolver
 import com.lxpure.music.core.sync.DesktopLxLedger
 import com.lxpure.music.domain.model.MusicSource
@@ -114,4 +116,21 @@ internal fun verifyInstalledMobileCatalogue(stamp:Path) {
         false
     } finally {temp.toFile().deleteRecursively()}
     exitProcess(if(verified)0 else 1)
+}
+
+/** One ordinary first-party request through the actual application, with no retry or sensitive output. */
+internal fun observePublicQqSearch(stamp:Path) {
+    require(Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
+        System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
+    val latest=java.util.concurrent.atomic.AtomicReference<PublicReadObservation>()
+    val started=System.nanoTime()
+    val provider=MobilePublicCatalogue(MobilePublicTransport().apply {readObserver={latest.set(it)}})
+    val result=runCatching {runBlocking {provider.searchSinglePlatform(MusicSource.TX,"晴天",1,5)}}
+    val tracks=result.getOrNull().orEmpty()
+    val correct=tracks.isNotEmpty() && tracks.all {it.source==MusicSource.TX && it.songmid.isNotBlank()}
+    val last=latest.get()
+    val seconds=(System.nanoTime()-started)/1_000_000
+    val outcome=if(correct)"PASS" else "NOT_VERIFIED"
+    Files.writeString(stamp,"$outcome QQ route=${last?.result ?: "not-observed"} http=${last?.httpStatus ?: "none"} validRows=${if(correct)tracks.size else 0} elapsedMs=$seconds")
+    if(!correct)exitProcess(69)
 }
