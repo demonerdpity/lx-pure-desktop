@@ -12,6 +12,33 @@ import kotlin.system.exitProcess
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
+internal fun verifyMobileShareTransport(stamp:Path) {
+    require(Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
+        System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
+    val fixtures=listOf(
+        Triple("NetEase",MusicSource.WY,"http://163cn.tv/i5SAG4"),
+        Triple("QQ",MusicSource.TX,"https://c6.y.qq.com/base/fcgi-bin/u?__=9tLR5DUC9Yus")
+    )
+    var active="startup"
+    try {
+        runBlocking {
+            val mobileResolver=MobileShareResolver()
+            for((name,site,url) in fixtures) {
+                active=name
+                Files.writeString(stamp,"TEST official $name short-link")
+                val result=mobileResolver.resolve(url)
+                    ?:error("First-party response did not contain a recognized public playlist.")
+                check(result.site==site && result.remoteId!=null)
+            }
+        }
+        Files.writeString(stamp,"PASS real Windows application transport resolved both official mobile short-links")
+    } catch(error:Exception) {
+        val message=error.message.orEmpty().filterNot(Char::isISOControl).take(150)
+        Files.writeString(stamp,"FAIL official $active short-link: $message")
+        exitProcess(69)
+    }
+}
+
 /** Run the same public provider, direct share import and private save paths as the installed UI. */
 internal fun verifyInstalledMobileCatalogue(stamp:Path) {
     require(Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
@@ -31,9 +58,10 @@ internal fun verifyInstalledMobileCatalogue(stamp:Path) {
                 phase("ordinary NetEase and QQ discovery rows")
                 check(provider.getHotPlaylists(MusicSource.WY).isNotEmpty())
                 check(provider.getHotPlaylists(MusicSource.TX).isNotEmpty())
-                phase("official mobile short-link 302 on both platforms")
+                phase("official NetEase mobile short-link 302")
                 val resolver=MobileShareResolver()
                 check(resolver.resolve("http://163cn.tv/i5SAG4")?.site==MusicSource.WY)
+                phase("official QQ mobile short-link 302")
                 check(resolver.resolve("https://c6.y.qq.com/base/fcgi-bin/u?__=9tLR5DUC9Yus")?.site==MusicSource.TX)
                 phase("direct public NetEase share -> read -> dedicated isolated ledger")
                 val ledger=DesktopLxLedger(temp.resolve("sync"))

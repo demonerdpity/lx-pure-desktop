@@ -38,6 +38,16 @@ jobs:
           if($LASTEXITCODE) { exit $LASTEXITCODE }
           gradle --no-daemon --console=plain run "--args=--render-preview build/windows-preview-frames"
           if($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify both public short links through exact Kotlin application transport
+        shell: pwsh
+        env:
+          LX_CI_SYNTHETIC: '1'
+        run: |
+          gradle --no-daemon --console=plain run "--args=--ci-mobile-share-transport build/windows-mobile-short-proof.txt"
+          if(Test-Path -LiteralPath build/windows-mobile-short-proof.txt) {
+            Get-Content -LiteralPath build/windows-mobile-short-proof.txt
+          }
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build and seal the Windows x64 per-user Setup
         shell: pwsh
         run: |
@@ -112,5 +122,6 @@ jobs:
             build/windows-installed-chrome-proof.txt
             build/windows-installed-online-proof.txt
             build/windows-installed-mobile-public-proof.txt
+            build/windows-mobile-short-proof.txt
           if-no-files-found: error
           retention-days: 7

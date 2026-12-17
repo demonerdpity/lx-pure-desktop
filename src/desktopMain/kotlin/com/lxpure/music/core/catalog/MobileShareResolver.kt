@@ -4,9 +4,16 @@ import com.lxpure.music.core.musicsdk.awaitResponse
 import com.lxpure.music.core.userapi.DesktopSourceHttp
 import com.lxpure.music.domain.model.MusicSource
 import java.net.Proxy
+import java.net.Inet4Address
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.io.InterruptedIOException
+import javax.net.ssl.SSLException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.HttpUrl
@@ -75,13 +82,30 @@ private fun firstPartyShortShare(raw:String):ShortShare? {
 private object PublicShareHttp {
     val client=OkHttpClient.Builder().proxy(Proxy.NO_PROXY).dns(object:Dns {
         override fun lookup(hostname:String)=DesktopSourceHttp.requirePublicSourceAddresses(Dns.SYSTEM.lookup(hostname))
-    }).connectTimeout(3500L,TimeUnit.MILLISECONDS).callTimeout(8000L,TimeUnit.MILLISECONDS)
+            .sortedByDescending { it is Inet4Address }
+    }).connectTimeout(5000L,TimeUnit.MILLISECONDS).callTimeout(12000L,TimeUnit.MILLISECONDS)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
 }
 private suspend fun readPublicShareRedirect(address:HttpUrl):ShareRedirect=withContext(Dispatchers.IO) {
     require(firstPartyShortShare(address.toString())?.url==address)
-    val req=Request.Builder().url(address).header("User-Agent","LXPureDesk").get().build()
-    try {PublicShareHttp.client.newCall(req).awaitResponse().use{ShareRedirect(it.code,it.header("Location"))}}
-    catch(cancel:CancellationException){throw cancel}
-    catch(_:Exception){error("无法读取分享短链，请检查网络连接。")}
+    val req=Request.Builder().url(address).header("User-Agent","LXPureDesk")
+        .header("Accept","*/*").get().build()
+    // One same-host retry for a connection failure only. Never retry an HTTP refusal,
+    // invalid certificate or nonpublic resolution, or switch to another transport.
+    for(attempt in 0..1) {
+        try {
+            return@withContext PublicShareHttp.client.newCall(req).awaitResponse()
+                .use{ShareRedirect(it.code,it.header("Location"))}
+        } catch(cancel:CancellationException){throw cancel}
+        catch(_:UnknownHostException){error("短链域名未解析到可用的公网地址。")}
+        catch(_:SSLException){error("无法验证短链的 HTTPS 安全连接。")}
+        catch(error:Exception){
+            val transient=error is SocketTimeoutException || error is ConnectException ||
+                error is InterruptedIOException
+            if(attempt!=0 || !transient)
+                throw IllegalStateException(if(transient)"读取分享短链连接超时。" else "无法读取分享短链。")
+            delay(250L)
+        }
+    }
+    error("无法读取分享短链。")
 }

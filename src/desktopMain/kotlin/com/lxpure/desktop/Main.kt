@@ -113,6 +113,11 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 fun main(args: Array<String>) {
+    if(args.firstOrNull()=="--ci-mobile-share-transport") {
+        require(args.size==2)
+        verifyMobileShareTransport(Path.of(args[1]))
+        return
+    }
     if(args.firstOrNull()=="--ci-preview-mobile-public-smoke") {
         require(args.size==2)
         verifyInstalledMobileCatalogue(Path.of(args[1]))
