@@ -42,7 +42,7 @@ import java.awt.MouseInfo
 import java.awt.Point
 import java.awt.Rectangle
 
-internal const val DESKTOP_PREVIEW_VERSION = "0.4.1"
+internal const val DESKTOP_PREVIEW_VERSION = "0.4.2"
 
 /**
  * A borderless AWT frame on Windows ignores Frame.MAXIMIZED_BOTH. Fit the current

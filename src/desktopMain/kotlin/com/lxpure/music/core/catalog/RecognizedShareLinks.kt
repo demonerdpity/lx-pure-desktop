@@ -19,15 +19,17 @@ private val numericId=Regex("[1-9][0-9]{0,18}")
 private fun String.asPlaylistId()=takeIf(numericId::matches)?.takeIf{it.toLongOrNull()!=null}
 private fun HttpUrl.numericalParameter(key:String):String? =
     queryParameterValues(key).singleOrNull()?.asPlaylistId()
-private val shareToken=Regex("https://[^\\s<>\"'，。；）》]+",RegexOption.IGNORE_CASE)
+private val shareToken=Regex("https?://[^\\s<>\"'，。；）》]+",RegexOption.IGNORE_CASE)
+internal fun playlistShareTokens(raw:String):List<String> {
+    val input=raw.trim().takeIf{it.length in 1..2048}?:return emptyList()
+    val all=shareToken.findAll(input).take(9).map{it.value.trimEnd(')',']',',')}.toList()
+    return if(all.size in 1..8) all.distinct() else emptyList()
+}
 
 /** Read only paste text and construct canonical official links. Never resolve arbitrary short URL redirects. */
 internal fun recognizePlaylistShare(raw:String):RecognizedPlaylistShare? {
-    val input=raw.trim().takeIf {it.length in 1..2048} ?:return null
-    val matches=shareToken.findAll(input).take(9).toList()
-    if(matches.size !in 1..8) return null
-    return matches.mapNotNull { hit ->
-        val url=hit.value.trimEnd(')',']',',').toHttpUrlOrNull()?:return@mapNotNull null
+    return playlistShareTokens(raw).mapNotNull { hit ->
+        val url=hit.toHttpUrlOrNull()?:return@mapNotNull null
         if(!url.isHttps || url.port!=443 || url.username.isNotEmpty() || url.password.isNotEmpty())
             return@mapNotNull null
         when(url.host) {
@@ -35,7 +37,9 @@ internal fun recognizePlaylistShare(raw:String):RecognizedPlaylistShare? {
                 val path=url.pathSegments
                 val pathId=if(path.size>=2 && path[path.lastIndex-1].lowercase() in setOf("playlist","playsquare"))
                     path.last().removeSuffix(".html").asPlaylistId() else null
-                val queryIds=if(path.any {it.lowercase() in setOf("playlist","playsquare")})
+                val qqAppShare=url.host=="i2.y.qq.com" &&
+                    url.encodedPath=="/n3/other/pages/details/playlist.html"
+                val queryIds=if(qqAppShare || path.any {it.lowercase() in setOf("playlist","playsquare")})
                     listOf("id","tid","disstid").mapNotNull(url::numericalParameter) else emptyList()
                 val id=(listOfNotNull(pathId)+queryIds).distinct().singleOrNull()?.toLongOrNull()
                     ?:return@mapNotNull null

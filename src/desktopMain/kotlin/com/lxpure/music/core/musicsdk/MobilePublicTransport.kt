@@ -41,6 +41,10 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
                 "/luna/h5/seo_track" -> body==null && endpoint.queryParameterNames==setOf("track_id","device_platform")
                 else -> false
             }
+            "krcs.kugou.com" -> endpoint.encodedPath=="/search" && body==null &&
+                endpoint.queryParameterNames==setOf("ver","man","keyword","duration","hash")
+            "lyrics.kugou.com" -> endpoint.encodedPath=="/download" && body==null &&
+                endpoint.queryParameterNames==setOf("ver","id","accesskey","fmt","charset")
             "api.qishui.com" -> endpoint.query==null && (
                 (endpoint.encodedPath=="/luna/playlist/detail" && body!=null) ||
                 (body==null && endpoint.encodedPath.matches(Regex("/luna/pc/charts/[1-9][0-9]{0,18}")))
@@ -54,7 +58,7 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
             val elapsed=(System.nanoTime()-gate.lastCall)/1_000_000L
             if(elapsed<300L)delay(300L-elapsed)
             gate.lastCall=System.nanoTime()
-            val request=Request.Builder().url(endpoint).header("User-Agent","LXPureDesk/0.4.1")
+            val request=Request.Builder().url(endpoint).header("User-Agent","LXPureDesk/0.4.2")
                 .header("Accept","application/json")
                 .apply{if(body==null)get() else post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))}.build()
             try {

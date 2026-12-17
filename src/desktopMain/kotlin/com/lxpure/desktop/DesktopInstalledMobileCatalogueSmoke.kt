@@ -1,8 +1,10 @@
 package com.lxpure.desktop
 
 import com.lxpure.music.core.musicsdk.MobilePublicCatalogue
+import com.lxpure.music.core.catalog.MobileShareResolver
 import com.lxpure.music.core.sync.DesktopLxLedger
 import com.lxpure.music.domain.model.MusicSource
+import com.lxpure.music.domain.model.Track
 import com.sun.jna.Platform
 import java.nio.file.Files
 import java.nio.file.Path
@@ -19,7 +21,7 @@ internal fun verifyInstalledMobileCatalogue(stamp:Path) {
     val verified=try {
         val provider=MobilePublicCatalogue()
         runBlocking {
-            withTimeout(95_000) {
+            withTimeout(125_000) {
                 phase("ordinary NetEase catalogue search")
                 val search=provider.searchSinglePlatform(MusicSource.WY,"晴天",1,5)
                 check(search.isNotEmpty() && search.all {it.source==MusicSource.WY && it.songmid.isNotBlank()})
@@ -29,6 +31,10 @@ internal fun verifyInstalledMobileCatalogue(stamp:Path) {
                 phase("ordinary NetEase and QQ discovery rows")
                 check(provider.getHotPlaylists(MusicSource.WY).isNotEmpty())
                 check(provider.getHotPlaylists(MusicSource.TX).isNotEmpty())
+                phase("official mobile short-link 302 on both platforms")
+                val resolver=MobileShareResolver()
+                check(resolver.resolve("http://163cn.tv/i5SAG4")?.site==MusicSource.WY)
+                check(resolver.resolve("https://c6.y.qq.com/base/fcgi-bin/u?__=9tLR5DUC9Yus")?.site==MusicSource.TX)
                 phase("direct public NetEase share -> read -> dedicated isolated ledger")
                 val ledger=DesktopLxLedger(temp.resolve("sync"))
                 val share=readMobileSharedPlaylist("https://music.163.com/#/playlist?id=3778678",provider)
@@ -54,9 +60,15 @@ internal fun verifyInstalledMobileCatalogue(stamp:Path) {
                 val publicTrack=search.first().copy(songmid="186016")
                 val lyric=provider.getDirectLyrics(publicTrack)
                 check(lyric.lines.isNotEmpty() && lyric.lines.any{it.timeMs>0})
+                phase("public Kugou original two-step timed lyrics")
+                val kg=Track("kg_public_fixture","山海","草东没有派对",source=MusicSource.KG,
+                    songmid="public-fixture",durationMs=307_000,hash="B3E4E064AEE32AE468DC2C5036C112C6")
+                val kgLyric=provider.fetchLyrics(kg)
+                check(kgLyric.lines.any{it.timeMs>0})
+
             }
         }
-        Files.writeString(stamp,"PASS installed $DESKTOP_PREVIEW_VERSION anonymous public search, discovery, direct share import, original lyrics and isolated private catalogue")
+        Files.writeString(stamp,"PASS installed $DESKTOP_PREVIEW_VERSION anonymous public search, discovery, direct share import, official short links, original lyrics and isolated private catalogue")
         true
     } catch(error:Exception) {
         // Do not include lyrics, remote user names, track data or response URLs in CI evidence.

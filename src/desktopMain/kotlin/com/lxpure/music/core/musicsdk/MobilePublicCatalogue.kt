@@ -23,11 +23,49 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
     val netEase=MobilePublicNetEaseProvider(transport)
     val qishui=MobilePublicQishuiProvider(transport)
     private val netEaseLyrics=MobilePublicNetEaseLyrics(transport)
+    private val kugouLyrics=MobilePublicKugouLyrics(transport)
     suspend fun getDirectLyrics(track:Track):ParsedLyrics=when(track.source) {
         MusicSource.WY -> netEaseLyrics.getLyric(track.songmid)
+        MusicSource.KG -> kugouLyrics.getLyric(track)
         MusicSource.SODA -> qishui.getLyric(track.songmid)
         else -> ParsedLyrics()
     }
+    /** Original Android order: direct, resolved track and attached alternatives, then bounded same-song search. */
+    suspend fun fetchLyrics(track:Track,resolvedTrack:Track?=null):ParsedLyrics {
+        if(track.isLocal || track.source==MusicSource.HTTPS)return ParsedLyrics()
+        val attemptedKeys=HashSet<String>()
+        suspend fun fetchDirect(target:Track):ParsedLyrics {
+            if(target.isLocal || target.source !in setOf(MusicSource.WY,MusicSource.KG,MusicSource.SODA))return ParsedLyrics()
+            val id=target.songmid.trim().ifEmpty {if(target.source==MusicSource.KG)target.hash.orEmpty() else ""}
+            if(id.isEmpty() || !attemptedKeys.add("${target.source.code}:$id"))return ParsedLyrics()
+            return getDirectLyrics(target)
+        }
+        val direct=fetchDirect(track)
+        if(!direct.isEmpty)return direct
+        for(candidate in listOfNotNull(resolvedTrack)+track.alternates) {
+            val parsed=fetchDirect(candidate)
+            if(!parsed.isEmpty)return parsed
+        }
+        if(track.title.isBlank())return ParsedLyrics()
+        val primaryArtist=ArtistParser.extractArtists(track).firstOrNull().orEmpty()
+        val query="${track.title} $primaryArtist".trim()
+        if(query.isEmpty())return ParsedLyrics()
+
+        // Keep the phone's top-two compatible matches. Only query a platform if there is
+        // an independently verified public lyric route; QQ's direct lyric call is not one.
+        val wyCandidates=suspendRunCatching{netEase.search(query,1,5)}.getOrDefault(emptyList())
+        val wyMatched=wyCandidates.filter { candidate ->
+            candidate.songmid.isNotBlank() &&
+                "${candidate.source.code}:${candidate.songmid}" !in attemptedKeys &&
+                isTrackMatch(track,candidate,maxDurationDiffMs=10_000L)
+        }.take(2)
+        for(candidate in wyMatched) {
+            val parsed=fetchDirect(candidate)
+            if(!parsed.isEmpty)return parsed
+        }
+        return ParsedLyrics()
+    }
+
     val availableDiscoverySources=setOf(MusicSource.WY,MusicSource.TX,MusicSource.SODA)
     val supportedSearchSources=listOf(MusicSource.WY,MusicSource.TX)
     fun getLeaderboards(source:MusicSource):List<LeaderboardItem> = when(source) {

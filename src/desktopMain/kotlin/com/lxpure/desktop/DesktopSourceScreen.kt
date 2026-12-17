@@ -8,13 +8,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -22,6 +21,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.userapi.DesktopSourceLibrary
+import com.lxpure.music.core.userapi.DesktopSourceHealth
+import com.lxpure.music.core.userapi.SourceHealth
+import com.lxpure.music.core.musicsdk.MobilePublicCatalogue
+import com.lxpure.music.domain.model.UserApiRuntimeStatus
+import com.lxpure.music.domain.model.UserApiSource
+import com.lxpure.music.ui.settings.ImportActionTile
+import com.lxpure.music.ui.settings.SourceItemCard
 import com.lxpure.music.core.userapi.DesktopScriptLinkImport
 import com.lxpure.music.core.userapi.LxScriptParser
 import com.lxpure.music.core.userapi.PendingSource
@@ -38,6 +44,19 @@ import java.awt.Frame
     val colors=LocalLxColors.current
     val entries by library.sources.collectAsState()
     val linkImport=remember(library){DesktopScriptLinkImport(library)}
+    val healthCheck=remember(library){
+        val catalogue=MobilePublicCatalogue()
+        DesktopSourceHealth(find={platform,query->catalogue.searchSinglePlatform(platform,query,1,3).firstOrNull()})
+    }
+    val health=remember { mutableStateMapOf<StoredSource,SourceHealth>() }
+    val healthErrors=remember { mutableStateMapOf<StoredSource,String>() }
+    var testing by remember {mutableStateOf<String?>(null)}
+    var updating by remember {mutableStateOf<String?>(null)}
+    LaunchedEffect(entries) {
+        val present=entries.toHashSet()
+        health.keys.toList().filterNot(present::contains).forEach(health::remove)
+        healthErrors.keys.toList().filterNot(present::contains).forEach(healthErrors::remove)
+    }
     val scope=rememberCoroutineScope()
     var pending by remember { mutableStateOf<List<PendingSource>?>(null) }
     var pendingAddress by remember { mutableStateOf<String?>(null) }
@@ -69,87 +88,101 @@ import java.awt.Frame
         }
     }
     Column(Modifier.fillMaxSize(), verticalArrangement=Arrangement.spacedBy(14.dp)) {
-        Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             IconButton(onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack,"返回设置") }
-            Text("自定义音源",style=MaterialTheme.typography.headlineMedium)
+            Text("自定义音源管理",style=MaterialTheme.typography.headlineMedium,
+                maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f))
+            IconButton({export=emptySet()},enabled=entries.isNotEmpty()&&!saving) {
+                Icon(Icons.Rounded.IosShare,"导出音源")
+            }
+            TextButton({
+                scope.launch {
+                    saving=true
+                    val result=withContext(Dispatchers.IO){runCatching{linkImport.refreshAll()}}
+                    saving=false
+                    result.onSuccess { summary->
+                        message="更新 ${summary.updated} 个 · 已最新 ${summary.current} 个 · 失败 ${summary.failed} 个 · 跳过本地 ${summary.localOnly} 个。"
+                    }.onFailure {message=it.message?:"无法检查更新。"}
+                }
+            },enabled=!saving && entries.any{it.sourceUrl!=null}) {
+                Icon(Icons.Rounded.Refresh,null,modifier=Modifier.size(17.dp))
+                Spacer(Modifier.width(4.dp));Text("更新音源",maxLines=1)
+            }
         }
-        Surface(shape=RoundedCornerShape(18.dp), color=colors.surface) {
-            Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                Text("音源导入",style=MaterialTheme.typography.titleMedium)
-                Text("兼容洛雪 .js 和手机轻雪导出的音源包。不预装第三方音源；按下方排序，前一个源失败时自动接着试。",color=colors.textSecondary)
-                FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    TextButton({
-                        val path=FileDialog(null as Frame?,"选择音源文件",FileDialog.LOAD).apply { isVisible=true }
-                            .files.firstOrNull()?.toPath()
-                        if(path!=null) scope.launch {
-                            val result=withContext(Dispatchers.IO) { runCatching { library.read(path) } }
-                            result.onSuccess { prepare(it) }.onFailure { message=it.message ?: "文件解析失败。" }
-                        }
-                    },enabled=!saving) { Icon(Icons.Rounded.FolderOpen,null);Spacer(Modifier.width(8.dp));Text("从文件导入") }
-                    TextButton({paste="";showPaste=true},enabled=!saving) {
-                        Icon(Icons.Rounded.Code,null);Spacer(Modifier.width(8.dp));Text("粘贴脚本")
-                    }
-                    TextButton({remote="";linkError=null;showUrl=true},enabled=!saving) {
-                        Icon(Icons.Rounded.Link,null);Spacer(Modifier.width(8.dp));Text("链接导入")
-                    }
-                    TextButton({export=emptySet()},enabled=entries.isNotEmpty() && !saving) {
-                        Icon(Icons.Rounded.IosShare,null);Spacer(Modifier.width(8.dp));Text("导出")
-                    }
-                    TextButton({
-                        scope.launch {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(14.dp),
+            contentPadding=PaddingValues(start=8.dp,end=8.dp,top=6.dp,bottom=16.dp)) {
+            item {
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                    horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    val tile=Modifier.weight(1f).fillMaxHeight().heightIn(min=88.dp)
+                    ImportActionTile(Icons.Rounded.Link,"在线链接","粘贴 .js / .json",!saving,
+                        {remote="";linkError=null;showUrl=true},tile)
+                    ImportActionTile(Icons.Rounded.FolderOpen,"本地文件","选择 .js / .json",!saving,{
+                        val paths=FileDialog(null as Frame?,"选择音源文件",FileDialog.LOAD).apply {
+                            isMultipleMode=true;isVisible=true
+                        }.files.take(30).map{it.toPath()}
+                        if(paths.isNotEmpty())scope.launch {
                             saving=true
-                            val result=withContext(Dispatchers.IO){runCatching{linkImport.refreshAll()}}
+                            val result=withContext(Dispatchers.IO){runCatching{
+                                paths.asSequence().flatMap{library.read(it)}.distinctBy(PendingSource::raw).take(30).toList()
+                            }}
                             saving=false
-                            result.onSuccess { summary->
-                                message="更新 ${summary.updated} 个 · 已最新 ${summary.current} 个 · 失败 ${summary.failed} 个 · 跳过本地 ${summary.localOnly} 个。"
-                            }.onFailure {message=it.message?:"无法检查更新。"}
+                            result.onSuccess{prepare(it)}.onFailure{message=it.message?:"文件解析失败。"}
                         }
-                    },enabled=!saving && entries.any {it.sourceUrl!=null}) {Text("全部更新")}
+                    },tile)
+                    ImportActionTile(Icons.Rounded.Code,"粘贴脚本","直接粘贴 JS",!saving,{paste="";showPaste=true},tile)
                 }
             }
-        }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp)) {
-            if(entries.isEmpty()) item {
-                Text("还没有自定义音源",Modifier.padding(12.dp),style=MaterialTheme.typography.titleMedium)
+            if(entries.isEmpty())item {
+                Text("尚未添加任何音源",Modifier.padding(12.dp),style=MaterialTheme.typography.titleMedium)
             }
-            itemsIndexed(entries,key={_,o->o.script.id}) { i,source ->
-                Surface(shape=RoundedCornerShape(18.dp),color=colors.surface) {
-                    Column(Modifier.fillMaxWidth().padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-                        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
-                            Column(Modifier.weight(1f)) {
-                                Text("${i+1} · ${source.name}",maxLines=1,overflow=TextOverflow.Ellipsis,
-                                    style=MaterialTheme.typography.titleMedium)
-                                Text(source.hosts.joinToString("、").ifBlank {"已保存为停用 · 尚未授权域名"},
-                                    color=colors.textSecondary,maxLines=2,overflow=TextOverflow.Ellipsis)
-                            }
-                            Switch(source.enabled,{active->
-                                if(active && source.hosts.isEmpty()){editHosts="";editing=source}
-                                else action {library.enabled(source.script.id,active)}
-                            },enabled=!saving)
+            itemsIndexed(entries,key={_,item->item.script.id}){index,source->
+                val info=remember(source){LxScriptParser.parse(source.code,source.name)}
+                val result=health[source]
+                val err=healthErrors[source]
+                val meta=UserApiSource(source.script.id,source.name,info.description,info.version,info.author,
+                    info.homepage,source.code,source.sourceUrl,source.enabled,index,
+                    status=when {
+                        !source.enabled -> UserApiRuntimeStatus.IDLE
+                        testing==source.script.id -> UserApiRuntimeStatus.INITIALIZING
+                        err!=null -> UserApiRuntimeStatus.ERROR
+                        result!=null -> UserApiRuntimeStatus.READY
+                        else -> UserApiRuntimeStatus.IDLE
+                    },
+                    supportedPlatforms=result?.supported.orEmpty(),latencyMs=result?.latencyMs,
+                    errorMessage=err?:result?.warning)
+                SourceItemCard(meta,isTopPriority=index==0,isTesting=testing==source.script.id,
+                    isUpdating=updating==source.script.id,canUpdateOnline=source.sourceUrl!=null,
+                    onToggleEnabled={active->
+                        if(active && source.hosts.isEmpty()){editHosts="";editing=source}
+                        else action{library.enabled(source.script.id,active)}
+                    },
+                    onMoveUp={action{library.order(source.script.id,-1)}},
+                    onTestHealth={
+                        scope.launch {
+                            if(saving)return@launch
+                            saving=true;testing=source.script.id
+                            try {
+                                val result=healthCheck.test(source)
+                                health[source]=result;healthErrors.remove(source)
+                                message=result.warning?:("测速通过 · "+result.latencyMs+" ms")
+                            } catch(cancel:kotlinx.coroutines.CancellationException) {throw cancel}
+                              catch(error:Exception) {healthErrors[source]=error.message?:"初始化失败"}
+                            finally{saving=false;testing=null}
                         }
-                        FlowRow {
-                            TextButton({editHosts=source.hosts.joinToString(", ");editing=source},enabled=!saving) {
-                                Text("配置域名")
-                            }
-                            if(source.sourceUrl!=null)TextButton({
-                                scope.launch {
-                                    saving=true
-                                    val result=withContext(Dispatchers.IO){runCatching{linkImport.refresh(source)}}
-                                    saving=false
-                                    result.onSuccess {message=if(it)"已更新 ${source.name}。" else "已经是最新版本。"}
-                                        .onFailure {message=it.message?:"没有更新音源。"}
-                                }
-                            },enabled=!saving){Text("检查更新")}
-                            IconButton({action { library.order(source.script.id,-1) }},enabled=!saving && i>0) {
-                                Icon(Icons.Rounded.ArrowUpward,"提高优先级")
-                            }
-                            IconButton({action { library.order(source.script.id,1) }},enabled=!saving && i<entries.lastIndex) {
-                                Icon(Icons.Rounded.ArrowDownward,"降低优先级")
-                            }
-                            IconButton({removing=source},enabled=!saving) { Icon(Icons.Rounded.DeleteOutline,"移除音源") }
+                    },
+                    onUpdateSource={
+                        scope.launch {
+                            saving=true;updating=source.script.id
+                            val result=withContext(Dispatchers.IO){runCatching{linkImport.refresh(source)}}
+                            saving=false;updating=null
+                            result.onSuccess{message=if(it)"已更新 ${source.name}。" else "已经是最新版本。"}
+                                .onFailure{message=it.message?:"没有更新音源。"}
                         }
-                    }
-                }
+                    },
+                    onDelete={removing=source},
+                    onManageDomains={editHosts=source.hosts.joinToString(", ");editing=source},
+                    busy=saving)
             }
         }
     }

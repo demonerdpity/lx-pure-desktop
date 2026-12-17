@@ -8,6 +8,10 @@ import com.lxpure.music.core.sync.LxBackupPreview
 import com.lxpure.music.core.sync.toLxTrack
 import com.lxpure.music.core.userapi.DesktopScript
 import com.lxpure.music.core.userapi.DesktopSourceHttp
+import com.lxpure.music.core.userapi.DesktopSourceHealth
+import com.lxpure.music.core.userapi.DesktopScriptLinkImport
+import com.lxpure.music.core.userapi.DesktopSourceLibrary
+import com.lxpure.music.core.userapi.StoredSource
 import com.lxpure.music.domain.model.MusicSource
 import com.sun.jna.Platform
 import java.net.URI
@@ -97,6 +101,20 @@ internal fun verifyInstalledOnlinePlayback(fixture:String,stamp:Path) {
                 check(ledger.importBackup(selected).created.isEmpty())
                 val ready=ledger.view.value.lists.single{it.id==imported.created.single()}.importableTracks()
 
+                phase("direct public script link import without executing downloaded text")
+                val sourceLibrary=DesktopSourceLibrary(root.resolve("synthetic-source-library"))
+                val scriptProposal=DesktopScriptLinkImport(sourceLibrary).prepare(fixture+"source-fixture.js")
+                check(scriptProposal.entries.single().name=="CI synthetic source metadata")
+                check(sourceLibrary.import(scriptProposal.entries,emptySet(),false,scriptProposal.address)==1)
+                check(!sourceLibrary.sources.value.single().enabled && sourceLibrary.active().isEmpty())
+
+                phase("mobile source test using an explicitly approved synthetic audio endpoint")
+                val tested=scripts.last()
+                val health=DesktopSourceHealth(find={platform,_->
+                    if(platform==MusicSource.TX)ready.single() else null
+                }).test(StoredSource(tested.name,tested.code,tested.hosts,true))
+                check(health.latencyMs!=null && health.warning==null)
+
                 phase("selecting the imported track and automatically switching onto the authorized HTTPS source")
                 session.setOnlineLyrics(true).join()
                 session.playRows(ready,0).join()
@@ -109,7 +127,7 @@ internal fun verifyInstalledOnlinePlayback(fixture:String,stamp:Path) {
                 check(store.load().networkPlaylists.size==1)
             }
         }
-        Files.writeString(stamp,"PASS installed $DESKTOP_PREVIEW_VERSION real HTTPS M3U import, FLAC play/seek, same-host timed LRC, synthetic catalogue-to-playlist and automatic source failover; no third-party account")
+        Files.writeString(stamp,"PASS installed $DESKTOP_PREVIEW_VERSION real HTTPS M3U import, FLAC play/seek, same-host timed LRC, synthetic catalogue-to-playlist and automatic source failover, direct HTTPS source import, and authorized source test; no third-party account")
         true
     } catch(error:Exception) {
         Files.writeString(stamp,"FAIL installed online flow at "+stage+": "+(error.message?:error::class.simpleName))

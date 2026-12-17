@@ -441,7 +441,7 @@ fun main(args: Array<String>) {
     val downloads=runCatching { host?.downloads }.getOrNull()
     val mobilePlayerCatalogue=if(bench==null)MobilePublicCatalogue() else null
     val session=DesktopSession(silent=bench!=null, store=store,offline={ downloads?.available(it) },
-        nativeLyricLookup={track->mobilePlayerCatalogue?.getDirectLyrics(track)?:com.lxpure.music.domain.model.ParsedLyrics()},
+        nativeLyricLookup={track,resolved->mobilePlayerCatalogue?.fetchLyrics(track,resolved)?:com.lxpure.music.domain.model.ParsedLyrics()},
         dynamicLookup={track,codes->mobilePlayerCatalogue?.findAlternativeTracks(track,codes).orEmpty()},
         alternateLookup={ track ->
             if(track.isLocal) emptyList()
@@ -625,7 +625,7 @@ fun main(args: Array<String>) {
     val favorites=profile.localLoved
     val mode=profile.theme
     var settings by remember { mutableStateOf(proofPane=="settings") }
-    var sourcesVisible by remember { mutableStateOf(proofPane=="sources") }
+    var sourcesVisible by remember { mutableStateOf(proofPane?.startsWith("sources")==true) }
     var searchVisible by remember { mutableStateOf(proofPane=="search") }
     var discoveryVisible by remember { mutableStateOf(proofPane?.startsWith("discover")==true) }
     val mobileCatalogue=remember(proofPane) {
@@ -1217,7 +1217,7 @@ fun main(args: Array<String>) {
             }
             if(shareVisible) SimpleTextInputDialog(
                 title="导入外部歌单",
-                placeholder="粘贴网易云或 QQ 音乐歌单链接或分享文案",
+                placeholder="粘贴网易云或 QQ 音乐歌单链接、短链或分享文案",
                 supportingText="直接导入网易云或 QQ 音乐公开歌单，不需要账号或个人 API Key。",
                 confirmLabel="立即导入",
                 singleLine=false,

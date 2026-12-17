@@ -152,10 +152,10 @@ internal fun renderPreview(directory: Path) {
             override fun forget()=Unit
         })
         try { DesktopSession(silent=true,store=store).use { session ->
-            listOf("library","settings","sources","search","discover","discover-200").forEachIndexed { index,pane ->
+            listOf("library","settings","sources","search","discover","discover-200","sources-200").forEachIndexed { index,pane ->
                 val width=if(index%2==0)1080 else 900
                 val height=if(index%2==0)710 else 880
-                val scale=if(pane=="discover-200")2f else if(index%2==0)1f else 1.5f
+                val scale=if(pane.endsWith("-200"))2f else if(index%2==0)1f else 1.5f
                 val scene=ImageComposeScene(width,height,Density(scale)) {
                     LxPureTheme(ThemeMode.DARK) {
                         Column(Modifier.fillMaxSize()) {

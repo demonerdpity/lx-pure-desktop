@@ -51,7 +51,7 @@ internal class DesktopSession(
     private val networkStage:suspend (URI)->Path?={null},
     private val networkLyrics:(URI)->String?=DesktopSourceHttp::readUserPlaylistLyrics,
     private val sourceCandidateTimeoutMs:Long=5000L,
-    private val nativeLyricLookup: suspend (Track)->ParsedLyrics = {ParsedLyrics()},
+    private val nativeLyricLookup: suspend (Track,Track?)->ParsedLyrics = {_,_->ParsedLyrics()},
     private val dynamicLookup: suspend (Track,Set<String>)->List<Track> = { _,_->emptyList() },
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
@@ -215,11 +215,7 @@ internal class DesktopSession(
         activeLyricTrack=resolvedTrack
         lyricWorker?.cancel()
         lyricWorker=scope.launch {
-            // Android's direct/original-before-resolved-and-alternates ordering.
-            val native=(listOfNotNull(track,resolvedTrack)+track.alternates)
-                .filter {it.source in setOf(MusicSource.WY,MusicSource.SODA) && !it.isLocal && it.songmid.isNotBlank()}
-                .distinctBy{it.source to it.songmid}
-                .firstNotNullOfOrNull { nativeLyricLookup(it).takeUnless(ParsedLyrics::isEmpty) }
+            val native=nativeLyricLookup(track,resolvedTrack).takeUnless(ParsedLyrics::isEmpty)
             val ready=native?:if(stored.value.onlineLyrics)lyricLookup.lookup(track) else null
             if(ready==null)return@launch
             guard.withLock {

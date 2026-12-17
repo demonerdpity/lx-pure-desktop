@@ -1,5 +1,7 @@
 package com.lxpure.music.core.userapi
 
+import com.lxpure.music.core.musicsdk.awaitResponse as awaitExternalProbe
+
 import kotlinx.serialization.json.*
 import okhttp3.Dns
 import okhttp3.Call
@@ -193,6 +195,32 @@ internal object DesktopSourceHttp : ScriptRequest {
         val name=input.host?.lowercase(Locale.ROOT)?:return null
         return permittedSourceUri(value,setOf(name))
     }
+
+    /** Explicit source test: inspect a bounded byte prefix without staging or playing audio. */
+    suspend fun probeAudioCandidate(candidate:ScriptCandidate):Boolean =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val target=permittedSourceUri(candidate.uri.toASCIIString(),candidate.source.hosts)?:return@withContext false
+            val req=Request.Builder().url(target.toString().toHttpUrl()).get()
+                .header("Range","bytes=0-511").header("Accept-Encoding","identity").build()
+            try {
+                seekableHttp.newCall(req).awaitExternalProbe().use { reply ->
+                    if(reply.code !in setOf(200,206) || reply.header("Content-Encoding")?.lowercase() !in setOf(null,"identity"))
+                        return@use false
+                    if(reply.code==206 && reply.header("Content-Range")?.startsWith("bytes 0-")!=true)return@use false
+                    val body=reply.body?:return@use false
+                    val mime=body.contentType()?.toString().orEmpty()
+                    if(mime.contains("text/") || mime.contains("json"))return@use false
+                    val prefix=body.byteStream().readNBytes(512)
+                    if(prefix.size<12)return@use false
+                    val magic=prefix.copyOfRange(0,4).decodeToString()
+                    magic=="fLaC" || magic=="RIFF" && prefix.copyOfRange(8,12).decodeToString()=="WAVE" ||
+                        magic.startsWith("ID3") ||
+                        prefix.copyOfRange(4,8).decodeToString()=="ftyp" ||
+                        (prefix[0].toInt() and 255)==255 && (prefix[1].toInt() and 224)==224
+                }
+            } catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
+            catch(_:Exception){false}
+        }
 
     suspend fun range(candidate:ScriptCandidate):DesktopAudioRanges? =
         rangeApprovedAudio(candidate.uri,candidate.source.hosts)
