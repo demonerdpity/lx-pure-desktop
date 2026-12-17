@@ -93,15 +93,23 @@ internal object DesktopSourceHttp : ScriptRequest {
     private fun JsonElement?.content() = (this as? JsonPrimitive)?.contentOrNull
     private val permittedHeaders = setOf("accept","accept-language","content-type","user-agent","referer","origin",
         "authorization","cookie","x-api-key","x-requested-with")
-    override fun request(source: DesktopScript, url: String, options: JsonObject): JsonObject {
+    override fun request(source:DesktopScript,url:String,options:JsonObject):JsonObject =
+        requestWithTransport(source,url,options,scriptHttp)
+
+    /** Production always supplies the HTTPS/public-DNS client. Only tests inject transport. */
+    internal fun requestWithTransport(source:DesktopScript,url:String,options:JsonObject,transport:OkHttpClient):JsonObject {
         val target = permittedSourceUri(url, source.hosts) ?: error("未授权的地址")
         val method = options["method"].content()?.uppercase(Locale.ROOT) ?: "GET"
         require(method in setOf("GET","HEAD","POST")) { "不支持的请求方式" }
-        val request = Request.Builder().url(target.toString().toHttpUrl())
-        val headers = options["headers"] as? JsonObject
-        for ((name,raw) in headers.orEmpty().entries.take(18)) {
-            val value = raw.content()?.takeIf { it.length<=2_048 } ?: continue
-            if (name.lowercase(Locale.ROOT) in permittedHeaders) request.header(name,value)
+        val request=Request.Builder().url(target.toString().toHttpUrl())
+            .header("User-Agent","LX-Pure-Desktop/0.4.6")
+        val headers=options["headers"] as? JsonObject
+        for((name,raw) in headers.orEmpty().entries.take(18)) {
+            val value=raw.content()?.takeIf {it.length<=2_048 && it.none(Char::isISOControl)}?:continue
+            val key=name.lowercase(Locale.ROOT)
+            if(key=="user-agent")continue // A script cannot turn desktop into a privileged mobile client.
+            if(key in permittedHeaders || (key=="x-token" && options["verifiedSourceToken"].content()=="true"))
+                request.header(name,value)
         }
         val form = options["form"] as? JsonObject
         val body = when {
@@ -116,7 +124,7 @@ internal object DesktopSourceHttp : ScriptRequest {
                 text.toRequestBody(type.toMediaType())
             }
         }
-        val transfer=scriptHttp.newCall(request.method(method, if(method=="POST") body else null).build())
+        val transfer=transport.newCall(request.method(method,if(method=="POST") body else null).build())
         val requested=(options["timeout"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
             ?.coerceIn(100L,10_000L) ?: boundedDesktopScriptTimeout(options)
         transfer.timeout().timeout(requested,TimeUnit.MILLISECONDS)
@@ -141,8 +149,8 @@ internal object DesktopSourceHttp : ScriptRequest {
                     }
                 })
                 put("binary",binary)
-                put("body", if (binary) Base64.getEncoder().encodeToString(bf.toByteArray()) else bf.toString(Charsets.UTF_8))
-                put("finalUrl",target.toString())
+                put("body",desktopSourceResponseBody(bf.toByteArray(),res.body?.contentType(),binary))
+                put("finalUrl",res.request.url.toString())
             }
         }
     }

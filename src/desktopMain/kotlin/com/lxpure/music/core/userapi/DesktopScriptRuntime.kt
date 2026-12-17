@@ -52,6 +52,7 @@ internal enum class DesktopSourceFailure(val hint:String) {
     AUTHORIZATION("脚本请求或返回的播放地址未获授权。请到自定义音源管理核对该脚本的 HTTPS 域名权限。"),
     TIMEOUT("音源请求超时，未能确认这首歌是否可用。"),
     NETWORK("音源网络请求失败，未能确认这首歌是否可用。"),
+    SERVICE_DENIED("音源服务拒绝了请求，未能确认这首歌是否可用。"),
     SCRIPT("音源脚本返回错误，未能确认这首歌是否可用。"),
     MEDIA("音源返回了地址，但音频没有成功读取或解码。"),
     UNSUPPORTED("已启用的音源没有为这首歌的平台和音质提供可用地址。")
@@ -131,6 +132,7 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
         private var httpRemaining = 3
         private var startupHttpRemaining = 2
         private var capabilities:Map<String,List<String>>?=null
+        private val issuedTokens=DesktopScriptOriginTokens()
         private fun call(action: String, value: JsonElement) {
             check(api.lxq_call(pointer, action, value.toString()) == 0) { "脚本执行失败或超时" }
         }
@@ -162,9 +164,10 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                             val url = body["url"].atom().orEmpty()
                             val options = body["options"].obj() ?: JsonObject(emptyMap())
                             val timeLeft=(deadline-System.nanoTime())/1_000_000L
+                            val target=permittedSourceUri(url,source.hosts)
                             val failure=when {
                                 phase==ScriptPhase.OptionalAfterInit -> DesktopSourceFailure.SCRIPT
-                                permittedSourceUri(url,source.hosts)==null -> DesktopSourceFailure.AUTHORIZATION
+                                target==null -> DesktopSourceFailure.AUTHORIZATION
                                 timeLeft<250 -> DesktopSourceFailure.TIMEOUT
                                 bridge==null -> DesktopSourceFailure.SCRIPT
                                 phase==ScriptPhase.Startup && startupHttpRemaining--<=0 -> DesktopSourceFailure.SCRIPT
@@ -173,10 +176,12 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                             }
                             var requestError=failure
                             val reply=if(failure!=null) null else try {
+                                val origin=requireNotNull(target)
                                 val bounded=JsonObject(options+("timeout" to JsonPrimitive(minOf(boundedDesktopScriptTimeout(options),timeLeft))))
-                                bridge?.request(source,url,bounded).also { response->
+                                bridge?.request(source,url,issuedTokens.authorize(origin,bounded)).also { response->
                                     if(response?.get("statusCode").atom()?.toIntOrNull() in setOf(401,403,407,429))
-                                        diagnose(DesktopSourceFailure.NETWORK)
+                                        diagnose(DesktopSourceFailure.SERVICE_DENIED)
+                                    if(response!=null)issuedTokens.observe(origin,response)
                                 }
                             } catch(cancel:CancellationException) {throw cancel}
                             catch(_:InterruptedIOException) {requestError=DesktopSourceFailure.TIMEOUT;null}
