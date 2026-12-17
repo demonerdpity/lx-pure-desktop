@@ -1,0 +1,38 @@
+name: 'Windows two-track tray measurement only'
+on:
+  push:
+    branches: ["ci/windows-tray-gapless-proof-044"]
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-tray-gapless-proof-044'
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Compile exact native audio and media bridge
+        shell: pwsh
+        run: ./tools/build-native-windows.ps1
+      - name: Create the private runnable app image, without an installer or upload
+        shell: pwsh
+        run: |
+          gradle --no-daemon --console=plain createDistributable
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+          python native/tests/generate_gapless_bench.py build/native/gapless-bench-48k.wav
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Measure exact app with a real two-track streaming handoff in the tray
+        shell: pwsh
+        env:
+          LX_TRAY_GAPLESS_FIXTURE: '1'
+        run: ./tools/sample-windows-tray.ps1
