@@ -1,13 +1,13 @@
 name: 'Windows 0.4.5 internal codec, playback, upgrade and resource verification'
 on:
   push:
-    branches: ["ci/ci/windows-source-cover-chrome-045"]
+    branches: ["ci/windows-source-cover-chrome-045"]
 permissions:
   contents: read
   actions: read
 jobs:
   verify:
-    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/ci/windows-source-cover-chrome-045'
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-source-cover-chrome-045'
     runs-on: windows-2025
     timeout-minutes: 29
     steps:

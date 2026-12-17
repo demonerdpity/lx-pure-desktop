@@ -156,10 +156,12 @@ internal object DesktopSourceHttp : ScriptRequest {
                 .header("Accept","text/plain, application/javascript, application/json, application/octet-stream;q=0.8")
                 .get().build()
             try {
-                val call=importClient(target).newCall(request)
+                val transport=importClient(target)
+                val usingProxy=transport.proxy?.type()==Proxy.Type.HTTP
+                val call=transport.newCall(request)
                 call.timeout().deadlineNanoTime(deadline)
                 call.execute().use { reply ->
-                    if(reply.code in setOf(301,302,303,307,308)) return@use DesktopScriptResponse.Redirect(reply.header("Location"))
+                    if(reply.code in setOf(301,302,303,307,308)) return@use DesktopScriptResponse.Redirect(reply.header("Location"),usingProxy)
                     val body=reply.body
                     val mime=body?.contentType()?.let {it.type+"/"+it.subtype}
                     val size=body?.contentLength() ?: 0

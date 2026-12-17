@@ -10,7 +10,7 @@ internal class DesktopScriptRouteUnavailable(message:String):DesktopScriptImport
 
 internal sealed interface DesktopScriptResponse {
     data class Document(val text:String):DesktopScriptResponse
-    data class Redirect(val location:String?):DesktopScriptResponse
+    data class Redirect(val location:String?,val viaSystemProxy:Boolean=false):DesktopScriptResponse
 }
 internal data class DesktopScriptDownload(val text:String,val origin:URI)
 internal data class DesktopScriptImportReceipt(val matched:Int,val saved:Int,val originHost:String)
@@ -128,7 +128,10 @@ internal fun receiveDesktopScriptLink(
                         ?:throw DesktopScriptImportFailure("网站没有提供有效的 HTTPS 跳转地址。")
                     val next=runCatching { address.resolve(URI(location)) }.getOrNull()
                         ?:throw DesktopScriptImportFailure("网站没有提供有效的 HTTPS 跳转地址。")
-                    address=desktopScriptImportAddress(next.toString())
+                    val candidate=desktopScriptImportAddress(next.toString())
+                    if(fetched.viaSystemProxy && !desktopSystemProxyImportAllowed(candidate))
+                        throw DesktopScriptImportFailure("系统代理返回的跳转不属于可验证的 GitHub 脚本地址，已停止。")
+                    address=candidate
                 }
             }
         }

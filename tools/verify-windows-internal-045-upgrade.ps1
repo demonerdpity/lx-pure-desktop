@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Next
 )
 $ErrorActionPreference='Stop'
-if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/ci/ci/windows-source-cover-chrome-045') {
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/ci/windows-source-cover-chrome-045') {
     throw 'Upgrade proof is restricted to disposable GitHub-hosted Windows machines.'
 }
 $previousFile=(Resolve-Path -LiteralPath $Previous).Path
