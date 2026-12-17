@@ -1,0 +1,57 @@
+name: "Read-only Windows network cost API native proof"
+on:
+  push:
+    branches: ["ci/windows-network-cost-proof"]
+permissions: {}
+jobs:
+  query:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-network-cost-proof'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Check the official Network List Manager COM API without altering any network
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $os=Get-CimInstance -ClassName Win32_OperatingSystem
+          Write-Output "OS: $($os.Caption); product type $($os.ProductType)"
+          Add-Type @'
+            using System;
+            using System.Runtime.InteropServices;
+            public static class LxNlmCostProof {
+              [DllImport("ole32.dll")]
+              static extern int CoInitializeEx(IntPtr reserved, uint mode);
+              [DllImport("ole32.dll")]
+              static extern void CoUninitialize();
+              [DllImport("ole32.dll")]
+              static extern int CoCreateInstance(ref Guid clsid,IntPtr outer,uint context,ref Guid iid,out IntPtr instance);
+              [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+              delegate int GetCost(IntPtr self,out uint cost,IntPtr destination);
+              public static string Run(uint context) {
+                var init=CoInitializeEx(IntPtr.Zero,0);
+                if(init<0 && init!=unchecked((int)0x80010106)) return "COM initialize HRESULT 0x"+init.ToString("X8");
+                try {
+                  var clsid=new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B");
+                  var iid=new Guid("DCB00008-570F-4A9B-8D69-199FDBA5723B");
+                  IntPtr instance;
+                  var created=CoCreateInstance(ref clsid,IntPtr.Zero,context,ref iid,out instance);
+                  if(created<0 || instance==IntPtr.Zero)
+                    return "Context "+context+" CoCreateInstance HRESULT 0x"+created.ToString("X8");
+                  try {
+                    var vtable=Marshal.ReadIntPtr(instance);
+                    var pointer=Marshal.ReadIntPtr(vtable,3*IntPtr.Size);
+                    var method=Marshal.GetDelegateForFunctionPointer<GetCost>(pointer);
+                    uint flags;
+                    var hr=method(instance,out flags,IntPtr.Zero);
+                    return "Context "+context+" GetCost HRESULT 0x"+hr.ToString("X8")+(hr>=0?" cost flag "+flags:"");
+                  } finally { Marshal.Release(instance); }
+                } finally { if(init>=0) CoUninitialize(); }
+              }
+            }
+          '@
+          Write-Output ([LxNlmCostProof]::Run(1))
+          Write-Output ([LxNlmCostProof]::Run(23))
