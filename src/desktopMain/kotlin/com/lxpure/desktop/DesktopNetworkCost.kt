@@ -41,7 +41,9 @@ internal object DesktopNetworkCost {
     // Microsoft netlistmgr.h, INetworkCostManager::GetCost. A null destination is the machine's default Internet cost.
     internal enum class Stage { PLATFORM, COM_INITIALIZATION, CREATE_COST_MANAGER, QUERY_CONNECTION_COST }
     internal data class Probe(val flags:Int?,val stage:Stage,val hresult:Int=0) {
-        val interfaceUnavailable get()=stage==Stage.CREATE_COST_MANAGER && hresult==0x80004002.toInt()
+        // E_NOINTERFACE or REGDB_E_CLASSNOTREG when the NLM feature is absent.
+        val interfaceUnavailable get()=stage==Stage.CREATE_COST_MANAGER &&
+            hresult in setOf(0x80004002.toInt(),0x80040154.toInt())
     }
     private class CostManager(pointer:Pointer):Unknown(pointer) {
         fun getDefaultCost():Probe {

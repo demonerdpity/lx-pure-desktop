@@ -18,6 +18,10 @@ class DesktopNetworkCostTest {
         assertFalse(DesktopNetworkCost.metered(0))
         assertFalse(DesktopNetworkCost.metered(0x1))
         assertFalse(DesktopNetworkCost.metered(0x20000))
+        val stage=DesktopNetworkCost.Stage.CREATE_COST_MANAGER
+        assertTrue(DesktopNetworkCost.Probe(null,stage,0x80004002.toInt()).interfaceUnavailable)
+        assertTrue(DesktopNetworkCost.Probe(null,stage,0x80040154.toInt()).interfaceUnavailable)
+        assertFalse(DesktopNetworkCost.Probe(null,stage,0x80070005.toInt()).interfaceUnavailable)
         assertEquals(DesktopQualityDecision(AudioQuality.Q128K,true),decideDesktopQuality(AudioQuality.FLAC,true,true))
         assertEquals(DesktopQualityDecision(AudioQuality.Q128K,false),decideDesktopQuality(AudioQuality.Q128K,true,true))
         assertEquals(DesktopQualityDecision(AudioQuality.FLAC,false),decideDesktopQuality(AudioQuality.FLAC,false,true))

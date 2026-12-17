@@ -67,6 +67,36 @@ class DesktopPlaybackRecoveryParityTest {
         } finally {root.toFile().deleteRecursively()}
     }
 
+    @Test fun naturalEndSkipsOneUnavailableOnlineTrackOnlyWithKnownAuthorizedSource()=runBlocking {
+        val room=Files.createTempDirectory("lx-auto-skip-fixture")
+        try {
+            val script=source("已授权合成队列源","playable")
+            val first=Track("wy_first","第一首","合成歌手",songmid="100")
+            val missing=Track("wy_missing","不可播放","合成歌手",songmid="200")
+            val next=Track("wy_next","下一首","合成歌手",songmid="300")
+            val attempted=java.util.concurrent.CopyOnWriteArrayList<String>()
+            val network=object:DesktopConnectivity {
+                override fun hasInternet()=true
+                override fun outputFingerprint()="synthetic"
+            }
+            DesktopSession(silent=true,connectivity=network,scripts={listOf(script)},
+                fallback=DesktopSourceFallback(DesktopScriptRuntime()),stage={candidate->
+                    attempted+=candidate.track.id
+                    if(candidate.track.id==missing.id)null else
+                        Files.write(Files.createTempFile(room,"auto-",".wav"),wave(if(candidate.track.id==first.id)1 else 5))
+                },deleteStaged={Files.deleteIfExists(it)}).use {player ->
+                player.playRows(listOf(first,missing,next),0).join()
+                assertTrue(player.state.value.isPlaying)
+                kotlinx.coroutines.withTimeout(7_000){
+                    while(player.state.value.currentTrack?.id!=next.id || !player.state.value.isPlaying)
+                        kotlinx.coroutines.delay(25)
+                }
+                assertEquals(listOf(first.id,missing.id,next.id),attempted.toList())
+                assertEquals(3,player.state.value.queue.size)
+            }
+        } finally {room.toFile().deleteRecursively()}
+    }
+
     private fun source(name:String,tag:String)=DesktopScript(name,"""
         /** @name $name */
         lx.on(lx.EVENT_NAMES.request,function(){return 'https://audio.synthetic.example/$tag.wav';});

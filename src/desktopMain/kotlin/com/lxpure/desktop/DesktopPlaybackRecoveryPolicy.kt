@@ -1,5 +1,8 @@
 package com.lxpure.desktop
 
+import com.lxpure.music.core.player.QueueNavigator
+import com.lxpure.music.domain.model.RepeatMode
+
 /** Exact portable Android 1.1.19 decoded-duration and premature-EOF rules. */
 internal object DesktopPlaybackRecoveryPolicy {
     // Android's first two ready-stream transient windows. A refusal is never eligible.
@@ -58,6 +61,27 @@ internal object DesktopPlaybackRecoveryPolicy {
         val remainingMs = referenceDurationMs - clampedPos
         return remainingMs >= MIN_REMAINING_FOR_TRUNCATED_EOF_MS &&
             clampedPos < (referenceDurationMs.toDouble() * TRUNCATED_EOF_COMPLETION_RATIO_THRESHOLD).toLong()
+    }
+
+    const val MAX_AUTO_SKIP_CHAIN=10
+
+    /**
+     * Computes the next candidate queue index when auto-skipping after all sources fail.
+     * Critically, for [RepeatMode.SINGLE_LOOP] with `queueSize > 1`, advances to `(currentIndex + 1) % queueSize`
+     * instead of restarting the unplayable track.
+     */
+    fun computeAutoSkipNextIndex(
+        queueSize: Int,
+        currentIndex: Int,
+        mode: RepeatMode,
+        queueNavigator: QueueNavigator
+    ): Int? {
+        if (queueSize <= 1 || currentIndex !in 0 until queueSize) return null
+        return when (mode) {
+            RepeatMode.SEQUENTIAL -> if (currentIndex + 1 < queueSize) currentIndex + 1 else null
+            RepeatMode.LIST_LOOP, RepeatMode.SINGLE_LOOP -> (currentIndex + 1) % queueSize
+            RepeatMode.SHUFFLE -> queueNavigator.peekNextIndexForAutoAdvance(queueSize, currentIndex, mode)
+        }
     }
 
 }

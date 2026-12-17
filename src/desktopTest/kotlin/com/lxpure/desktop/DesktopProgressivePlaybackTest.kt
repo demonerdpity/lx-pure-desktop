@@ -188,6 +188,88 @@ class DesktopProgressivePlaybackTest {
         }
     }
 
+    @Test fun offlineRecoveryResumesOnlySameSongAndSameOutputWhilePlaybackStillWanted()=runBlocking {
+        val root=Files.createTempDirectory("lx-offline-range")
+        val fixture=waveFixture(20)
+        val initial=source("合成离线恢复","resume")
+        val online=AtomicBoolean(true)
+        val output=java.util.concurrent.atomic.AtomicReference("synthetic-headphones")
+        val probes=AtomicInteger()
+        val info=object:DesktopConnectivity {
+            override fun hasInternet():Boolean=online.get()
+            override fun outputFingerprint():String?=output.get()
+        }
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        server.createContext("/synthetic") {call->
+            try {
+                if(!online.get()){call.sendResponseHeaders(503,-1);return@createContext}
+                val match=Regex("bytes=(\\d+)-(\\d+)").matchEntire(call.requestHeaders.getFirst("Range").orEmpty())
+                if(match==null){call.sendResponseHeaders(400,-1);return@createContext}
+                val start=match.groupValues[1].toInt()
+                val end=minOf(match.groupValues[2].toInt(),fixture.lastIndex)
+                if(start !in fixture.indices || end<start){call.sendResponseHeaders(416,-1);return@createContext}
+                call.responseHeaders.add("ETag","\"synthetic-offline\"")
+                call.responseHeaders.add("Content-Type","audio/wav")
+                call.responseHeaders.add("Content-Range","bytes "+start+"-"+end+"/"+fixture.size)
+                call.sendResponseHeaders(206,(end-start+1).toLong())
+                call.responseBody.use{it.write(fixture,start,end-start+1)}
+            } finally {call.close()}
+        }
+        server.start()
+        val client=OkHttpClient()
+        try {
+            val address=("http://127.0.0.1:"+server.address.port+"/synthetic").toHttpUrl()
+            val song=Track("wy_offline_synthetic","合成离线切换","合成乐手",songmid="333")
+            suspend fun scenario(action:String) {
+                output.set("synthetic-headphones");online.set(true);probes.set(0)
+                DesktopSession(silent=true,scripts={listOf(initial)},fallback=DesktopSourceFallback(DesktopScriptRuntime()),
+                    connectivity=info,networkCheckMs=75,networkWindowMs=1_500,
+                    range={probes.incrementAndGet();DesktopAudioRanges.probe(client,address)}).use {session ->
+                    session.playRows(listOf(song),0).join()
+                    assertTrue(session.state.value.isPlaying,session.notice.value)
+                    online.set(false)
+                    session.seek(11_000).join()
+                    withTimeout(5_000){
+                        while(!session.notice.value.orEmpty().contains("网络连接已中断"))delay(20)
+                    }
+                    assertFalse(session.state.value.isPlaying)
+                    assertEquals(1,probes.get())
+                    when(action) {
+                        "same" -> {
+                            val before=session.progress.value.positionMs
+                            session.seek(5500).join()
+                            online.set(true)
+                            withTimeout(6_000){
+                                while(!session.state.value.isPlaying || probes.get()<2)delay(20)
+                            }
+                            assertEquals(song.id,session.state.value.currentTrack?.id)
+                            assertTrue(session.progress.value.positionMs>=5500)
+                            assertTrue(before>=0L)
+                            assertEquals(2,probes.get())
+                        }
+                        "device" -> {
+                            output.set("synthetic-speakers");online.set(true)
+                            withTimeout(5_000){
+                                while(!session.notice.value.orEmpty().contains("声音输出设备已改变"))delay(20)
+                            }
+                            assertFalse(session.state.value.isPlaying)
+                            assertEquals(1,probes.get())
+                        }
+                        "pause" -> {
+                            session.toggle().join();online.set(true)
+                            delay(350)
+                            assertFalse(session.state.value.isPlaying)
+                            assertEquals(1,probes.get())
+                        }
+                    }
+                }
+            }
+            scenario("same")
+            scenario("device")
+            scenario("pause")
+        } finally {server.stop(0);client.connectionPool.evictAll();root.toFile().deleteRecursively()}
+    }
+
     private fun source(name:String,tag:String) = DesktopScript(name,"""
         /** @name $name */
         lx.on(lx.EVENT_NAMES.request, function() { return 'https://audio.synthetic.example/$tag.wav'; });

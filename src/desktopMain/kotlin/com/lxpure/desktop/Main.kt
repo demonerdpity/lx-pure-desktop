@@ -143,13 +143,20 @@ fun main(args: Array<String>) {
             System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
         val proof=DesktopNetworkCost.probeWindowsCost()
         val detail="stage="+proof.stage+" HRESULT=0x"+proof.hresult.toUInt().toString(16).padStart(8,'0')
+        val online=WindowsDesktopConnectivity.hasInternet()
+        val outputReadable=WindowsDesktopConnectivity.outputFingerprint()!=null
+        if(online!=null) println("PASS read-only Windows native connectivity state; internet="+online+
+            " local audio endpoint available="+outputReadable)
+        else println("Windows network-availability API unavailable in this process; automatic reconnect is disabled.")
         when(System.getenv("LX_EXPECT_NETWORK_COST")) {
             "client" -> {
+                check(online!=null) {"Windows client did not expose a network-availability state."}
                 val flags=checkNotNull(proof.flags) {"Windows client connection-cost query failed: "+detail}
                 println("PASS application Windows client connection-cost API: "+detail+" metered="+DesktopNetworkCost.metered(flags))
             }
             "server" -> {
                 check(proof.flags!=null || proof.interfaceUnavailable) {"Unexpected Windows Server connection-cost result: "+detail}
+                check(online!=null || proof.interfaceUnavailable) {"Windows Server connectivity probe failed despite available NLM cost interface."}
                 if(proof.interfaceUnavailable) {
                     check(!DesktopNetworkCost.currentIsMetered())
                     println("PASS documented Windows Server missing interface fallback; no quality downgrade: "+detail)

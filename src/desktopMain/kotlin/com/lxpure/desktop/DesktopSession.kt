@@ -11,6 +11,7 @@ import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.PlaybackQueueSource
 import com.lxpure.music.domain.model.QueueSourceType
+import com.lxpure.music.domain.model.RepeatMode
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.core.userapi.DesktopAudioRanges
 import com.lxpure.music.core.userapi.AudioRangeFailure
@@ -57,6 +58,9 @@ internal class DesktopSession(
     private val nativeLyricLookup: suspend (Track,Track?)->ParsedLyrics = {_,_->ParsedLyrics()},
     private val dynamicLookup: suspend (Track,Set<String>)->List<Track> = { _,_->emptyList() },
     private val meteredNetwork:()->Boolean=DesktopNetworkCost::currentIsMetered,
+    private val connectivity:DesktopConnectivity=WindowsDesktopConnectivity,
+    private val networkCheckMs:Long=2_000L,
+    private val networkWindowMs:Long=120_000L,
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
     private val silentEngine=silent
@@ -65,8 +69,10 @@ internal class DesktopSession(
     private val guard = Mutex()
     private val transition=AtomicReference<Job?>()
     private val manualTransition=AtomicReference<Job?>()
+    private val waitingForInternet=AtomicReference<Job?>()
     private fun choose(block:suspend CoroutineScope.()->Unit):Job {
         val job=scope.launch(start=CoroutineStart.LAZY,block=block)
+        waitingForInternet.getAndSet(null)?.cancel()
         manualTransition.getAndSet(null)?.cancel()
         transition.getAndSet(job)?.cancel()
         job.invokeOnCompletion { transition.compareAndSet(job,null) }
@@ -117,6 +123,7 @@ internal class DesktopSession(
     @Volatile private var activeRanges:DesktopAudioRanges? = null
     private var playable = false
     private var activeResolved:Track?=null
+    private var activeOutputFingerprint:String?=null
     private var lyricWorker:Job? = null
     private val _localSongs = MutableStateFlow(initial.local)
     val localSongs = _localSongs.asStateFlow()
@@ -131,6 +138,7 @@ internal class DesktopSession(
         stagedPath=null
         playable=false
         activeResolved=null
+        activeOutputFingerprint=null
     }
 
     internal data class TemporaryAudioSummary(val bytes:Long=0,val freed:Long=0,val removed:Int=0,val failed:Int=0)
@@ -596,6 +604,7 @@ internal class DesktopSession(
                     activeRanges=verified.range
                     stagedPath=verified.file
                     activeResolved=verified.candidate.track
+                    activeOutputFingerprint=connectivity.outputFingerprint()
                     verified.transferred=true
                     failedStreamIds.clear()
                     transientStreamRetries=0
@@ -619,10 +628,63 @@ internal class DesktopSession(
                 if(manualTransition.get()==owner)_notice.value="未能切换音源，原播放未改变。"
             } finally {prepared?.close()}
         }
+        waitingForInternet.getAndSet(null)?.cancel()
         manualTransition.getAndSet(job)?.cancel()
         job.invokeOnCompletion{manualTransition.compareAndSet(job,null)}
         job.start()
         return job
+    }
+    /** Android's two-minute recovery window; only armed after a proven transient stream break
+     * and an OS-reported outage. No regular polling while audio is healthy or paused.
+     */
+    private fun armNetworkResumeLocked(song:Track,index:Int,position:Long,preferred:String):Boolean {
+        if(song.source==MusicSource.HTTPS || song.isLocal || scripts().none{it.id==preferred})return false
+        val originalOutput=activeOutputFingerprint?:return false
+        if(connectivity.hasInternet()!=false)return false
+        if(connectivity.outputFingerprint()!=originalOutput)return false
+        releaseAudio()
+        pendingResume=song.id to position
+        _progress.update {it.copy(positionMs=position)}
+        _state.update {it.copy(isPlaying=false,isBuffering=false)}
+        _notice.value="网络连接已中断，2 分钟内恢复后会在原输出设备续播。"
+        val started=System.nanoTime()
+        val wait=scope.launch(start=CoroutineStart.LAZY) {
+            val owner=coroutineContext[Job]
+            while(isActive && (System.nanoTime()-started)/1_000_000L<networkWindowMs) {
+                delay(networkCheckMs.coerceAtLeast(50))
+                val expired=(System.nanoTime()-started)/1_000_000L>=networkWindowMs
+                val sameOutput=connectivity.outputFingerprint()==originalOutput
+                val connection=if(sameOutput && !expired)connectivity.hasInternet() else null
+                if(sameOutput && !expired && connection==false)continue
+                guard.withLock {
+                    if(waitingForInternet.get()!=owner)return@withLock
+                    val current=_state.value
+                    val sleepExpired=sleepyUntilNanos?.let {System.nanoTime()>=it}==true
+                    if(sleepExpired) {
+                        sleepyUntilNanos=null
+                        _progress.update{it.copy(sleepTimerRemainingMs=null)}
+                        _notice.value="睡眠定时已到，已取消自动续播。"
+                        return@withLock
+                    }
+                    if(!sameOutput || expired || connection==null ||
+                        current.currentTrack?.id!=song.id || current.currentIndex!=index ||
+                        current.isPlaying || current.isBuffering || scripts().none{it.id==preferred}) {
+                        _notice.value=if(!sameOutput)"声音输出设备已改变，已取消自动续播。" else "请点击播放重新连接。"
+                        return@withLock
+                    }
+                    // Preserve the exact stream/provider and original playback cursor. A change in
+                    // route, user intent or connection never triggers a new automatic retry.
+                    transientStreamRetries=0
+                    pendingResume=song.id to _progress.value.positionMs.coerceAtLeast(0)
+                    openIndexLocked(index,true,prefer=preferred,forceSource=true,recovering=true)
+                }
+                break
+            }
+        }
+        waitingForInternet.getAndSet(wait)?.cancel()
+        wait.invokeOnCompletion{waitingForInternet.compareAndSet(wait,null)}
+        wait.start()
+        return true
     }
     private suspend fun recoverRangeLocked() {
         val now=_state.value
@@ -632,6 +694,7 @@ internal class DesktopSession(
         val retryDelay=if(song.source!=MusicSource.HTTPS && previous==AudioRangeFailure.TRANSIENT)
             DesktopPlaybackRecoveryPolicy.knownTransientRetryDelay(transientStreamRetries) else null
         val position=maxOf(_progress.value.positionMs,engine.position())
+        if(previous==AudioRangeFailure.TRANSIENT && armNetworkResumeLocked(song,now.currentIndex,position,failed))return
         pendingResume=song.id to position
         if(retryDelay!=null) {
             transientStreamRetries++
@@ -810,6 +873,7 @@ internal class DesktopSession(
             } ?: error("所有已授权音源都没能播放这首歌；可检查域名权限、脚本或音质。")
             playable=true
             activeResolved=resolved.candidate.track
+            activeOutputFingerprint=if(play)connectivity.outputFingerprint() else null
             _progress.value=PlaybackProgress(positionMs=resume.coerceAtMost(resolved.duration-1),durationMs=resolved.duration)
             _state.update { now ->
                 val rows=now.queue.toMutableList()
@@ -837,6 +901,10 @@ internal class DesktopSession(
         }
     }
     fun toggle():Job {
+        if(waitingForInternet.getAndSet(null)?.also{it.cancel()}!=null)return scope.launch {guard.withLock {
+            _notice.value="已取消回网自动续播。"
+            persistLocked()
+        }}
         if(_state.value.isBuffering) return choose { guard.withLock {
             releaseAudio()
             _state.update { it.copy(isPlaying=false,isBuffering=false) }
@@ -852,6 +920,7 @@ internal class DesktopSession(
             }
             _state.update { it.copy(isPlaying=!old.isPlaying) }
             if(!old.isPlaying) {
+                if(activeResolved!=null)activeOutputFingerprint=connectivity.outputFingerprint()
                 rememberCurrent()
                 old.currentTrack?.takeIf{it.source==MusicSource.HTTPS && old.lyrics.lines.isEmpty()}?.let{song->
                     networkTrack(song.id)?.takeIf{it.first.loadLyrics}?.second?.address?.let{networkAddress(it)}
@@ -866,6 +935,12 @@ internal class DesktopSession(
     fun seek(ms: Long) = scope.launch { guard.withLock {
         if (_state.value.durationMs<=0) return@withLock
         val pos=ms.coerceIn(0,_state.value.durationMs)
+        if(waitingForInternet.get()!=null) {
+            pendingResume=_state.value.currentTrack?.id?.let{it to pos}
+            _progress.update {it.copy(positionMs=pos)}
+            persistLocked()
+            return@withLock
+        }
         try { engine.seek(pos); _progress.update { it.copy(positionMs=pos) };persistLocked() }
         catch(e: Exception) { _notice.value=e.message }
     } }
@@ -875,12 +950,42 @@ internal class DesktopSession(
         openIndexLocked(index,true)
     } }
     fun move(next: Boolean) = choose { guard.withLock { moveLocked(next,auto=false) } }
+    /** Android's bounded automatic skip: only when the queue itself is advancing, there
+     * is a known playable authorized source, and the machine is connected. Never on a
+     * manual source/quality selection, an unplayable local file, or the end of a sequence.
+     */
+    private suspend fun advancePlayableQueue(first:Int,knownSource:String?) {
+        var index=first
+        val skipped=linkedSetOf<Int>()
+        var skippedNotice:String?=null
+        while(true) {
+            openIndexLocked(index,true)
+            val current=_state.value
+            if(current.isPlaying) {
+                if(skippedNotice!=null)_notice.value=skippedNotice
+                return
+            }
+            val song=current.currentTrack?:return
+            if(song.isLocal || song.source==MusicSource.HTTPS || knownSource==null ||
+                scripts().none{it.id==knownSource} || connectivity.hasInternet()!=true)return
+            if(!skipped.add(index) || skipped.size>=minOf(current.queue.size,DesktopPlaybackRecoveryPolicy.MAX_AUTO_SKIP_CHAIN))
+                return
+            val planned=DesktopPlaybackRecoveryPolicy.computeAutoSkipNextIndex(current.queue.size,index,current.repeatMode,navigator)
+                ?:return
+            if(planned in skipped || planned==index)return
+            if(current.repeatMode==RepeatMode.SHUFFLE)
+                navigator.navigateNext(current.queue.size,index,current.repeatMode,true)
+            skippedNotice="《"+song.title+"》没有可用音源，已跳到下一首。"
+            index=planned
+        }
+    }
     private suspend fun moveLocked(next: Boolean, auto: Boolean) {
         val s = _state.value
         val result = if (next) navigator.navigateNext(s.queue.size,s.currentIndex,s.repeatMode,auto)
             else navigator.navigatePrevious(s.queue.size,s.currentIndex,s.repeatMode)
         when (result) {
-            is QueueNavigationOutcome.SwitchTo -> openIndexLocked(result.targetIndex,true)
+            is QueueNavigationOutcome.SwitchTo -> if(auto)advancePlayableQueue(result.targetIndex,s.activeStreamSourceId)
+                else openIndexLocked(result.targetIndex,true)
             is QueueNavigationOutcome.RestartCurrent -> {
                 if (s.currentIndex>=0 && !playable) openIndexLocked(s.currentIndex,true)
                 else if (s.currentIndex>=0) {
