@@ -222,7 +222,9 @@ class LxCheckInstalled040Profile {
     $launcher=Find-Launcher $new $newScope
     if([IO.Path]::GetFullPath($launcher) -ne [IO.Path]::GetFullPath($oldLauncher)) { throw 'The installer changed the existing launcher path.' }
     $env:LX_CI_SYNTHETIC='1'
-    & ./tools/verify-windows-source-system-proxy-upgraded.ps1 -Launcher $launcher
+    $sourceLinkFailure=$null
+    try { & ./tools/verify-windows-source-system-proxy-upgraded.ps1 -Launcher $launcher }
+    catch { $sourceLinkFailure=$_.Exception.Message;Write-Host "BLOCKED source import proof: $sourceLinkFailure" }
     $smoke=Start-Process -FilePath $launcher -ArgumentList @('--ci-preview-upgraded-profile-smoke', ('"{0}"' -f $fixture)) -PassThru
     if(-not $smoke.WaitForExit(45000)) {
         Stop-Process -Id $smoke.Id -Force
@@ -280,6 +282,7 @@ class LxCheckInstalled040Profile {
     }
 
     $env:LX_TRAY_GAPLESS_FIXTURE='1'
+    if($null -ne $sourceLinkFailure) {throw "Source import must pass before packaging: $sourceLinkFailure."}
     $nextStats=Test-Tray $launcher 'build/windows-memory-0.4.5.json' $true
     Remove-Item Env:LX_TRAY_GAPLESS_FIXTURE -ErrorAction SilentlyContinue
     $finalPlaybackHash=Hash-File $playback

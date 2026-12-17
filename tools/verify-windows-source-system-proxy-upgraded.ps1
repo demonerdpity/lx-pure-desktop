@@ -34,6 +34,7 @@ try {
   for($wait=0; $wait -lt 30 -and -not (Test-Path -LiteralPath $portPath); $wait++) {Start-Sleep -Milliseconds 250}
   $port=[int](Get-Content -LiteralPath $portPath)
   [void](New-Item -ItemType File -Path $logPath)
+  if($null -ne $backup.PSObject.Properties['AutoConfigURL']) {Remove-ItemProperty -LiteralPath $key -Name AutoConfigURL}
   [void](New-ItemProperty -LiteralPath $key ProxyEnable -Value 1 -PropertyType DWord -Force)
   [void](New-ItemProperty -LiteralPath $key ProxyServer -Value "127.0.0.1:$port" -PropertyType String -Force)
   [void](New-ItemProperty -LiteralPath $key ProxyOverride -Value '' -PropertyType String -Force)
@@ -43,7 +44,7 @@ try {
   foreach($source in @('xinghai','suyin','changqing')) { Run-Import $source $true }
 } finally {
   if(-not $relay.HasExited) { $relay.Kill() }
-  foreach($name in @('ProxyEnable','ProxyServer','ProxyOverride')) {
+  foreach($name in @('ProxyEnable','ProxyServer','ProxyOverride','AutoConfigURL')) {
     if($null -eq $backup.PSObject.Properties[$name]) {Remove-ItemProperty -LiteralPath $key $name -ErrorAction SilentlyContinue}
     else {[void](Set-ItemProperty -LiteralPath $key $name -Value $backup.$name)}
   }

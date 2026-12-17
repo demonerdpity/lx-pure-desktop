@@ -39,7 +39,8 @@ internal object DesktopSourceHttp : ScriptRequest {
     // routes. Arbitrary download destinations and untrusted script traffic retain pinned public DNS.
     private fun importClient(target:URI):OkHttpClient {
         if(!desktopSystemProxyImportAllowed(target)) return importHttp
-        val systemProxy=ProxySelector.getDefault()?.select(URI("https",target.host,null,null))?.firstOrNull()
+        val systemProxy=windowsManualSourceProxy(target) ?:
+            ProxySelector.getDefault()?.select(URI("https",target.host,null,null))?.firstOrNull()
             ?:return importHttp
         if(systemProxy.type()==Proxy.Type.DIRECT) return importHttp
         if(systemProxy.type()!=Proxy.Type.HTTP)

@@ -6,6 +6,16 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class DesktopScriptImportTest {
+    @Test fun honorsWindowsManualHttpsProxyAndExceptionsWithoutSharingCredentials() {
+        val raw=java.net.URI("https://raw.githubusercontent.com/example/music/main/source.js")
+        val tested=parseWindowsManualSourceProxy(raw,"http=127.0.0.1:81;https=127.0.0.1:4321","<local>;local.example")
+        assertEquals(java.net.Proxy.Type.HTTP,tested.type())
+        assertEquals(4321,(tested.address() as java.net.InetSocketAddress).port)
+        assertEquals(java.net.Proxy.NO_PROXY,parseWindowsManualSourceProxy(raw,"127.0.0.1:8080","*.githubusercontent.com"))
+        assertFailsWith<DesktopScriptImportFailure>{parseWindowsManualSourceProxy(raw,"http://secret@127.0.0.1:81","")}
+        assertFailsWith<DesktopScriptImportFailure>{parseWindowsManualSourceProxy(raw,"https://127.0.0.1:81","")}
+    }
+
     @Test fun systemProxyCanOnlyReceiveUnambiguousGitHubRawRoutes() {
         val origin="https://raw.githubusercontent.com/example/sources/main/track/latest.js"
         val mirror="https://gh-proxy.org/raw.githubusercontent.com/example/sources/main/track/latest.js"
