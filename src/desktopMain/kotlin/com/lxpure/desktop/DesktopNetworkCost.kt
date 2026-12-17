@@ -1,0 +1,65 @@
+package com.lxpure.desktop
+
+import com.lxpure.music.domain.model.AudioQuality
+import com.sun.jna.Platform
+import com.sun.jna.Pointer
+import com.sun.jna.platform.win32.COM.Unknown
+import com.sun.jna.platform.win32.Guid.CLSID
+import com.sun.jna.platform.win32.Guid.IID
+import com.sun.jna.platform.win32.Ole32
+import com.sun.jna.ptr.IntByReference
+import com.sun.jna.ptr.PointerByReference
+import java.util.concurrent.TimeUnit
+
+internal data class DesktopQualityDecision(val quality:AudioQuality,val downgradedForMetered:Boolean)
+
+/** Same priority decision as Android NetworkQualityAdvisor, with Windows reporting the cost. */
+internal fun decideDesktopQuality(preferred:AudioQuality, enabled:Boolean, isMetered:Boolean):DesktopQualityDecision =
+    if(enabled && isMetered && preferred.priority>AudioQuality.Q128K.priority)
+        DesktopQualityDecision(AudioQuality.Q128K,true)
+    else DesktopQualityDecision(preferred,false)
+
+internal object DesktopNetworkCost {
+    const val FIXED=0x2
+    const val VARIABLE=0x4
+    const val OVER_LIMIT=0x10000
+    const val ROAMING=0x40000
+    const val APPROACHING_LIMIT=0x80000
+    internal fun metered(flags:Int)=flags and (FIXED or VARIABLE or OVER_LIMIT or ROAMING or APPROACHING_LIMIT)!=0
+    @Volatile private var sampled:Pair<Long,Boolean>?=null
+
+    /** No persistent watcher or extra network requests. Called only when resolving online audio. */
+    fun currentIsMetered():Boolean {
+        if(!Platform.isWindows())return false
+        val now=System.nanoTime()
+        sampled?.let{if(now-it.first<TimeUnit.SECONDS.toNanos(15))return it.second}
+        val result=runCatching{queryWindowsCost()}.getOrNull()?.let(::metered)?:false
+        sampled=now to result
+        return result
+    }
+
+    // Microsoft netlistmgr.h, INetworkCostManager::GetCost. A null destination is the machine's default Internet cost.
+    private class CostManager(pointer:Pointer):Unknown(pointer) {
+        fun getDefaultCost():Int? {
+            val flags=IntByReference()
+            val hresult=_invokeNativeInt(3,arrayOf(pointer,flags,null))
+            return if(hresult>=0)flags.value else null
+        }
+    }
+
+    internal fun queryWindowsCost():Int? {
+        if(!Platform.isWindows())return null
+        val ole=Ole32.INSTANCE
+        val init=ole.CoInitializeEx(null,Ole32.COINIT_MULTITHREADED).toInt()
+        // RPC_E_CHANGED_MODE means COM is already initialized in the existing apartment.
+        if(init<0 && init!=0x80010106.toInt())return null
+        try {
+            val objectPointer=PointerByReference()
+            val result=ole.CoCreateInstance(CLSID("DCB00C01-570F-4A9B-8D69-199FDBA5723B"),null,1,
+                IID("DCB00008-570F-4A9B-8D69-199FDBA5723B"),objectPointer).toInt()
+            if(result<0)return null
+            val manager=CostManager(objectPointer.value?:return null)
+            return try {manager.getDefaultCost()} finally {manager.Release()}
+        } finally {if(init>=0)ole.CoUninitialize()}
+    }
+}

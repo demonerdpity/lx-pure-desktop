@@ -22,11 +22,13 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
     val qq=MobilePublicQqProvider(transport)
     val netEase=MobilePublicNetEaseProvider(transport)
     val qishui=MobilePublicQishuiProvider(transport)
+    val kuwo=MobilePublicKuwoProvider(transport)
     private val netEaseLyrics=MobilePublicNetEaseLyrics(transport)
     private val kugouLyrics=MobilePublicKugouLyrics(transport)
     suspend fun getDirectLyrics(track:Track):ParsedLyrics=when(track.source) {
         MusicSource.WY -> netEaseLyrics.getLyric(track.songmid)
         MusicSource.KG -> kugouLyrics.getLyric(track)
+        MusicSource.KW -> kuwo.getLyric(track.songmid)
         MusicSource.SODA -> qishui.getLyric(track.songmid)
         else -> ParsedLyrics()
     }
@@ -35,7 +37,7 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
         if(track.isLocal || track.source==MusicSource.HTTPS)return ParsedLyrics()
         val attemptedKeys=HashSet<String>()
         suspend fun fetchDirect(target:Track):ParsedLyrics {
-            if(target.isLocal || target.source !in setOf(MusicSource.WY,MusicSource.KG,MusicSource.SODA))return ParsedLyrics()
+            if(target.isLocal || target.source !in setOf(MusicSource.WY,MusicSource.KG,MusicSource.KW,MusicSource.SODA))return ParsedLyrics()
             val id=target.songmid.trim().ifEmpty {if(target.source==MusicSource.KG)target.hash.orEmpty() else ""}
             if(id.isEmpty() || !attemptedKeys.add("${target.source.code}:$id"))return ParsedLyrics()
             return getDirectLyrics(target)
@@ -66,29 +68,33 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
         return ParsedLyrics()
     }
 
-    val availableDiscoverySources=setOf(MusicSource.WY,MusicSource.TX,MusicSource.SODA)
+    val availableDiscoverySources=setOf(MusicSource.WY,MusicSource.TX,MusicSource.KW,MusicSource.SODA)
     val supportedSearchSources=listOf(MusicSource.WY,MusicSource.TX)
     fun getLeaderboards(source:MusicSource):List<LeaderboardItem> = when(source) {
         MusicSource.WY -> netEase.leaderboards
         MusicSource.TX -> qq.leaderboards
+        MusicSource.KW -> kuwo.leaderboards
         MusicSource.SODA -> qishui.leaderboards
         else -> emptyList()
     }
     suspend fun getHotPlaylists(source:MusicSource):List<OnlinePlaylist> = when(source) {
         MusicSource.WY -> netEase.getHotPlaylists()
         MusicSource.TX -> qq.getHotPlaylists()
+        MusicSource.KW -> kuwo.getHotPlaylists()
         MusicSource.SODA -> qishui.getHotPlaylists()
         else -> emptyList()
     }
     suspend fun getPlaylistDetail(source:MusicSource,id:String):MobilePlaylistDetail = when(source) {
         MusicSource.WY -> netEase.getPlaylistDetail(id)
         MusicSource.TX -> qq.getCompletePlaylist(id)
+        MusicSource.KW -> kuwo.getPlaylistDetail(id)
         MusicSource.SODA -> qishui.getPlaylistDetail(id)
         else -> error("这一平台没有可直接读取的公开歌单。")
     }
     suspend fun getLeaderboardDetail(board:LeaderboardItem):MobilePlaylistDetail =
         when(board.source) {
             MusicSource.TX -> qq.getLeaderboardDetail(board)
+            MusicSource.KW -> kuwo.getLeaderboardDetail(board)
             MusicSource.SODA -> qishui.getLeaderboardDetail(board)
             MusicSource.WY -> netEase.getPlaylistDetail(board.bangId)
             else -> error("这一平台没有可直接读取的公开榜单。")

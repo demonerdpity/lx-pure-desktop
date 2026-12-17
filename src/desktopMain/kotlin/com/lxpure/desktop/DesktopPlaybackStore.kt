@@ -5,6 +5,7 @@ import com.lxpure.music.core.sync.privateRoot
 import com.lxpure.music.core.sync.readBoundedFile
 import com.lxpure.music.core.sync.writeAtomic
 import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.PlaybackQueueSource
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.domain.model.RepeatMode
 import com.lxpure.music.domain.model.Track
@@ -32,7 +33,9 @@ internal data class DesktopPlaybackProfile(
     val showLyricTranslation: Boolean = true,
     val onlineLyrics: Boolean = false,
     val animatedCover: Boolean = true,
-    val gain: Float = 1f
+    val gain: Float = 1f,
+    val queueSource: PlaybackQueueSource? = null,
+    val meteredDataSaver: Boolean = true
 ) {
     fun supported(): DesktopPlaybackProfile {
         val safe = queue.take(1000)
@@ -45,6 +48,7 @@ internal data class DesktopPlaybackProfile(
             networkPlaylists=networkPlaylists.mapNotNull(DesktopNetworkPlaylist::valid).distinctBy(DesktopNetworkPlaylist::id)
                 .take(MAX_NETWORK_PLAYLISTS),
             queue=safe,queueIndex=queueIndex.coerceIn(-1,safe.lastIndex),resumeMs=resumeMs.coerceAtLeast(0),
+            queueSource=queueSource?.normalizedDesktopOrigin()?.takeIf {safe.isNotEmpty()},
             gain=if(gain.isFinite())gain.coerceIn(0f,1f) else 1f)
     }
 }

@@ -330,7 +330,9 @@ data class PlaybackQueueSource(
     val title: String = "",
     val userPlaylistId: Long? = null,
     val onlinePlaylist: OnlinePlaylist? = null,
-    val leaderboard: LeaderboardItem? = null
+    val leaderboard: LeaderboardItem? = null,
+    // Windows local and official sync IDs are stable strings; Android's numeric IDs are unchanged.
+    val desktopPlaylistKey: String? = null
 )
 
 @Serializable

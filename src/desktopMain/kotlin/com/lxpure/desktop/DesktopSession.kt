@@ -9,6 +9,8 @@ import com.lxpure.music.core.player.QueueNavigationOutcome
 import com.lxpure.music.core.player.QueueNavigator
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.PlaybackQueueSource
+import com.lxpure.music.domain.model.QueueSourceType
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.core.userapi.DesktopAudioRanges
 import com.lxpure.music.core.userapi.DesktopScript
@@ -53,14 +55,18 @@ internal class DesktopSession(
     private val sourceCandidateTimeoutMs:Long=5000L,
     private val nativeLyricLookup: suspend (Track,Track?)->ParsedLyrics = {_,_->ParsedLyrics()},
     private val dynamicLookup: suspend (Track,Set<String>)->List<Track> = { _,_->emptyList() },
+    private val meteredNetwork:()->Boolean=DesktopNetworkCost::currentIsMetered,
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
-    private val engine = NativeSoundEngine(silent)
+    private val silentEngine=silent
+    private var engine=NativeSoundEngine(silentEngine)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val guard = Mutex()
     private val transition=AtomicReference<Job?>()
+    private val manualTransition=AtomicReference<Job?>()
     private fun choose(block:suspend CoroutineScope.()->Unit):Job {
         val job=scope.launch(start=CoroutineStart.LAZY,block=block)
+        manualTransition.getAndSet(null)?.cancel()
         transition.getAndSet(job)?.cancel()
         job.invokeOnCompletion { transition.compareAndSet(job,null) }
         job.start()
@@ -89,7 +95,7 @@ internal class DesktopSession(
     private val startupApplied=java.util.concurrent.atomic.AtomicBoolean()
     private var pendingResume = initialSong?.id?.let { it to initial.resumeMs }
     private val _state = MutableStateFlow(PlayerState(queue=initial.queue,currentIndex=initial.queueIndex,
-        durationMs=initialSong?.durationMs ?: 0,repeatMode=initial.repeatMode))
+        durationMs=initialSong?.durationMs ?: 0,repeatMode=initial.repeatMode,queueSource=initial.queueSource))
     val state = _state.asStateFlow()
     private val _progress = MutableStateFlow(PlaybackProgress(
         positionMs=initial.resumeMs,durationMs=initialSong?.durationMs ?: 0))
@@ -102,6 +108,7 @@ internal class DesktopSession(
     private val failedStreamIds=mutableSetOf<String>()
     @Volatile private var activeRanges:DesktopAudioRanges? = null
     private var playable = false
+    private var activeResolved:Track?=null
     private var lyricWorker:Job? = null
     private val _localSongs = MutableStateFlow(initial.local)
     val localSongs = _localSongs.asStateFlow()
@@ -115,6 +122,7 @@ internal class DesktopSession(
         stagedPath?.let { runCatching { deleteStaged(it) } }
         stagedPath=null
         playable=false
+        activeResolved=null
     }
 
     internal data class TemporaryAudioSummary(val bytes:Long=0,val freed:Long=0,val removed:Int=0,val failed:Int=0)
@@ -148,7 +156,7 @@ internal class DesktopSession(
     }
     private fun snapshot():DesktopPlaybackProfile = stored.value.copy(local=_localSongs.value,
         queue=_state.value.queue,queueIndex=_state.value.currentIndex,resumeMs=_progress.value.positionMs,
-        quality=_quality.value,repeatMode=_state.value.repeatMode)
+        quality=_quality.value,repeatMode=_state.value.repeatMode,queueSource=_state.value.queueSource)
     private fun rememberCurrent() {
         _state.value.currentTrack?.let { song -> stored.update { it.copy(recent=(listOf(song)+it.recent)
             .distinctBy(Track::id).take(140)) } }
@@ -180,6 +188,16 @@ internal class DesktopSession(
     fun setAutomaticCrossPlatform(enabled:Boolean)=scope.launch {guard.withLock {
         stored.update {it.copy(automaticCrossPlatform=enabled)};persistLocked()
     }}
+    fun setMeteredDataSaver(enabled:Boolean)=scope.launch {guard.withLock {
+        stored.update { it.copy(meteredDataSaver=enabled) };persistLocked()
+    }}
+    fun setPreferredQuality(value:AudioQuality)=scope.launch {guard.withLock {
+        _quality.value=value;persistLocked()
+    }}
+    private fun qualityDecision(override:AudioQuality?=null):DesktopQualityDecision =
+        if(override!=null)DesktopQualityDecision(override,false)
+        else decideDesktopQuality(_quality.value,stored.value.meteredDataSaver,
+            stored.value.meteredDataSaver && meteredNetwork())
     fun setNoAutoStart(stayPaused:Boolean)=scope.launch {guard.withLock {
         stored.update {it.copy(noAutoStart=stayPaused)};persistLocked()
     }}
@@ -442,16 +460,16 @@ internal class DesktopSession(
                 return@withLock
             }
             _localSongs.update { (it+songs).distinctBy(Track::id).take(2500) }
-            _state.update { it.copy(queue=songs,currentIndex=0) }
+            _state.update { it.copy(queue=songs,currentIndex=0,queueSource=PlaybackQueueSource(QueueSourceType.LOCAL,"本地音乐")) }
             navigator.onQueueReplaced(songs.size,0,_state.value.repeatMode)
             openIndexLocked(0,play)
         }
     }.join()
 
-    fun playRows(rows: List<Track>, index: Int) = choose {
+    fun playRows(rows: List<Track>, index: Int, source:PlaybackQueueSource?=null) = choose {
         guard.withLock {
             if (index !in rows.indices) return@withLock
-            _state.update { it.copy(queue=rows,currentIndex=index) }
+            _state.update { it.copy(queue=rows,currentIndex=index,queueSource=source?.normalizedDesktopOrigin()) }
             navigator.onQueueReplaced(rows.size,index,_state.value.repeatMode)
             openIndexLocked(index,true)
         }
@@ -461,21 +479,138 @@ internal class DesktopSession(
         val current=_state.value
         if (current.currentTrack?.let{!it.isLocal && it.source!=MusicSource.HTTPS}==true) {
             pendingResume=current.currentTrack?.id?.let { it to _progress.value.positionMs }
-            openIndexLocked(current.currentIndex,current.isPlaying)
+            openIndexLocked(current.currentIndex,current.isPlaying,qualityOverride=value)
         }
         persistLocked()
     } }
-    fun trySource(id:String?) = choose { guard.withLock {
-        val selected=_state.value
-        val song=selected.currentTrack ?: return@withLock
-        if(song.isLocal || song.source==MusicSource.HTTPS) return@withLock
-        if(id==null && scripts().none { it.id!=selected.activeStreamSourceId }) {
-            _notice.value="没有其他已授权的音源。"
-            return@withLock
+    private data class ManualSnapshot(val index:Int,val track:Track,val currentSource:String?,val currentPlatform:String,
+        val crossPlatform:Boolean,val quality:DesktopQualityDecision)
+    private inner class PreparedManualAudio(val candidate:ScriptCandidate):AutoCloseable {
+        val destination=NativeSoundEngine(silentEngine)
+        var range:DesktopAudioRanges?=null
+        var file:Path?=null
+        var duration=0L
+        var transferred=false
+        override fun close() {
+            if(transferred)return
+            range?.close()
+            destination.close()
+            file?.let {runCatching{deleteStaged(it)}}
         }
-        pendingResume=song.id to _progress.value.positionMs
-        openIndexLocked(selected.currentIndex,true,prefer=id,exclude=if(id==null)selected.activeStreamSourceId else null,forceSource=true)
-    } }
+    }
+
+    private suspend fun prepareManualAudio(candidate:ScriptCandidate,timeoutMs:Long):PreparedManualAudio? {
+        val prepared=PreparedManualAudio(candidate)
+        var keep=false
+        try {
+            val ok=withTimeoutOrNull(timeoutMs) {
+                prepared.range=try {range(candidate)} catch(c:CancellationException){throw c}catch(_:Exception){null}
+                prepared.range?.let { reader ->
+                    try {
+                        prepared.duration=openRange(reader,prepared.destination)
+                        check(prepared.duration>0L && !reader.failed)
+                        return@withTimeoutOrNull true
+                    } catch(c:CancellationException){throw c}
+                    catch(_:Exception){
+                        reader.close();prepared.destination.unload();prepared.range=null
+                    }
+                }
+                prepared.file=try {stage(candidate)} catch(c:CancellationException){throw c}catch(_:Exception){null}
+                val file=prepared.file?:return@withTimeoutOrNull false
+                prepared.duration=runCatching{prepared.destination.open(file)}.getOrDefault(0L)
+                prepared.duration>0
+            }==true
+            if(!ok)return null
+            keep=true
+            return prepared
+        } finally {if(!keep)prepared.close()}
+    }
+
+    /**
+     * Android switchSource: choosing a named source locks the lookup to that source; the old
+     * decoder keeps playing until a verified replacement can resume at the live position.
+     * Automatic swap excludes the current source/platform pair, not the whole source.
+     */
+    fun trySource(id:String?):Job {
+        val job=scope.launch(start=CoroutineStart.LAZY) {
+            val owner=coroutineContext[Job]
+            val request=guard.withLock {
+                val current=_state.value
+                val song=current.currentTrack?:return@withLock null
+                if(song.isLocal || song.source==MusicSource.HTTPS)return@withLock null
+                ManualSnapshot(current.currentIndex,song,current.activeStreamSourceId,activeResolved?.source?.code?:song.source.code,
+                    stored.value.automaticCrossPlatform,qualityDecision())
+            }?:return@launch
+            val eligible=runCatching(scripts).getOrDefault(emptyList()).filter{ id==null || it.id==id }
+            var prepared:PreparedManualAudio?=null
+            try {
+                val linked=if(request.crossPlatform)(request.track.alternates+alternateLookup(request.track))
+                    .distinctBy(Track::id) else emptyList()
+                prepared=fallback.firstPlayable(request.track.copy(alternates=linked),request.quality.quality,eligible,
+                    allowAlternates=request.crossPlatform,
+                    discoverAlternates={codes->dynamicLookup(request.track,codes)},
+                    skipCandidate={source,track->
+                        id==null && source.id==request.currentSource && track.source.code==request.currentPlatform
+                    }) { candidate ->
+                    prepareManualAudio(candidate,if(eligible.size>1)sourceCandidateTimeoutMs else 18_000L)
+                }
+                guard.withLock {
+                    val latest=_state.value
+                    if(manualTransition.get()!=owner || latest.currentTrack?.id!=request.track.id ||
+                        latest.currentIndex!=request.index)return@withLock
+                    val verified=prepared
+                    if(verified==null) {
+                        _notice.value=if(id==null)"没有其他能播放这首歌曲的已授权音源。原播放未中断。"
+                            else "指定的音源无法播放这首歌曲。原播放未中断。"
+                        return@withLock
+                    }
+                    val old=engine
+                    val oldPath=stagedPath
+                    val oldRanges=activeRanges
+                    val wasPlaying=latest.isPlaying
+                    val livePos=engine.position().coerceIn(0L,verified.duration-1)
+                    try {
+                        if(livePos>0)verified.destination.seek(livePos)
+                        verified.destination.volume(stored.value.gain)
+                        if(wasPlaying) {
+                            old.pause()
+                            try {verified.destination.play()} catch(e:Exception) {old.play();throw e}
+                        }
+                    } catch(_:Exception) {
+                        _notice.value="新音源无法接续；保留原音源。"
+                        return@withLock
+                    }
+                    engine=verified.destination
+                    activeRanges=verified.range
+                    stagedPath=verified.file
+                    activeResolved=verified.candidate.track
+                    verified.transferred=true
+                    failedStreamIds.clear()
+                    oldRanges?.close();old.close()
+                    oldPath?.takeIf {it!=stagedPath}?.let{runCatching{deleteStaged(it)}}
+                    val rows=latest.queue.toMutableList()
+                    val updated=request.track.copy(durationMs=verified.duration)
+                    rows[request.index]=updated
+                    _progress.update {it.copy(positionMs=livePos,durationMs=verified.duration)}
+                    _state.value=latest.copy(queue=rows,isPlaying=wasPlaying,isBuffering=false,durationMs=verified.duration,
+                        activeProviderName=verified.candidate.source.name,activeQualityBadge=verified.candidate.quality.badge+
+                            (if(request.quality.downgradedForMetered)" · 省流" else ""),
+                        activeStreamSourceId=verified.candidate.source.id)
+                    playable=true
+                    _notice.value=null
+                    if(wasPlaying)requestLyrics(updated,verified.candidate.track)
+                    persistLocked()
+                }
+            } catch(c:CancellationException){throw c}
+            catch(_:Exception){
+                if(manualTransition.get()==owner)_notice.value="未能切换音源，原播放未改变。"
+            } finally {prepared?.close()}
+        }
+        manualTransition.getAndSet(job)?.cancel()
+        job.invokeOnCompletion{manualTransition.compareAndSet(job,null)}
+        job.start()
+        return job
+    }
     private suspend fun recoverRangeLocked() {
         val now=_state.value
         val song=now.currentTrack ?: return
@@ -485,7 +620,7 @@ internal class DesktopSession(
         openIndexLocked(now.currentIndex,true,forceSource=true,recovering=true)
     }
     private suspend fun openIndexLocked(index: Int, play: Boolean, prefer:String?=null, exclude:String?=null,
-        forceSource:Boolean=false,recovering:Boolean=false) {
+        forceSource:Boolean=false,recovering:Boolean=false,qualityOverride:AudioQuality?=null) {
         val s = _state.value
         val song = s.queue.getOrNull(index) ?: return
         if(!recovering)failedStreamIds.clear()
@@ -503,7 +638,7 @@ internal class DesktopSession(
         if (!song.isLocal) {
             val downloaded=if(forceSource)null else offline(song)
             if(downloaded!=null && openDownloaded(song,index,play,resume,downloaded)) return
-            openSourceTrack(song,index,play,resume,prefer,exclude)
+            openSourceTrack(song,index,play,resume,prefer,exclude,qualityDecision(qualityOverride))
             return
         }
         try {
@@ -569,9 +704,9 @@ internal class DesktopSession(
     }
 
     private data class StagedAudio(val duration:Long,val candidate:ScriptCandidate)
-    private suspend fun openRange(reader:DesktopAudioRanges):Long = suspendCancellableCoroutine { ready->
+    private suspend fun openRange(reader:DesktopAudioRanges,decoder:NativeSoundEngine=engine):Long = suspendCancellableCoroutine { ready->
         val opening=scope.launch(Dispatchers.IO) {
-            try { ready.resume(engine.openRange(reader)) }
+            try { ready.resume(decoder.openRange(reader)) }
             catch (failure:Exception) { ready.resumeWithException(failure) }
         }
         ready.invokeOnCancellation {reader.close();opening.cancel()}
@@ -626,7 +761,7 @@ internal class DesktopSession(
         }
     }
 
-    private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long,prefer:String?,exclude:String?) {
+    private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long,prefer:String?,exclude:String?,selection:DesktopQualityDecision) {
         val active = runCatching(scripts).getOrDefault(emptyList()).filter { it.id!=exclude && it.id !in failedStreamIds }
         try {
             check(active.isNotEmpty()) {
@@ -635,12 +770,13 @@ internal class DesktopSession(
             }
             val crossPlatform=stored.value.automaticCrossPlatform
             val linked=if(crossPlatform) (song.alternates+alternateLookup(song)).distinctBy(Track::id) else emptyList()
-            val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active,
+            val resolved=fallback.firstPlayable(song.copy(alternates=linked),selection.quality,active,
                 allowAlternates=crossPlatform,preferredSourceId=prefer,
                 discoverAlternates={codes->dynamicLookup(song,codes)}) { candidate ->
                 acceptBoundedSource(candidate,play,resume,if(active.size>1)sourceCandidateTimeoutMs else 30_000L)
             } ?: error("所有已授权音源都没能播放这首歌；可检查域名权限、脚本或音质。")
             playable=true
+            activeResolved=resolved.candidate.track
             _progress.value=PlaybackProgress(positionMs=resume.coerceAtMost(resolved.duration-1),durationMs=resolved.duration)
             _state.update { now ->
                 val rows=now.queue.toMutableList()
@@ -648,7 +784,7 @@ internal class DesktopSession(
                 now.copy(queue=rows,currentIndex=index,isPlaying=play,isBuffering=false,durationMs=resolved.duration,
                     activeProviderName=resolved.candidate.source.name,
                     activeStreamSourceId=resolved.candidate.source.id,
-                    activeQualityBadge=resolved.candidate.quality.badge,
+                    activeQualityBadge=resolved.candidate.quality.badge+(if(selection.downgradedForMetered)" · 省流" else ""),
                     canSkipPrevious=navigator.canSkipPrevious(rows.size,index,now.repeatMode),
                     canSkipNext=navigator.canSkipNext(rows.size,index,now.repeatMode))
             }

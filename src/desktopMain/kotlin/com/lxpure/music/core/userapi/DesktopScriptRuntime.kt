@@ -208,6 +208,7 @@ internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) 
     suspend fun <T : Any> firstPlayable(
         track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
         preferredSourceId:String? = null, discoverAlternates: suspend (Set<String>)->List<Track> = {emptyList()},
+        skipCandidate:(DesktopScript,Track)->Boolean={_,_->false},
         accept: suspend (ScriptCandidate) -> T?
     ): T? = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
@@ -232,6 +233,7 @@ internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) 
                         platforms.addAll(declared.keys)
                         val available = declared[candidate.source.code] ?: return@use null
                         if (quality.lxType !in available && !(available.isEmpty() && quality == AudioQuality.Q128K)) return@use null
+                        if(skipCandidate(source,candidate))return@use null
                         musicUrl(candidate, quality)
                     }
                 } catch (stop: CancellationException) {

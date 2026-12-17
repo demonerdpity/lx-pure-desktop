@@ -34,6 +34,8 @@ import com.lxpure.music.core.musicsdk.MobilePublicTransport
 import com.lxpure.music.core.musicsdk.MobilePlaylistDetail
 import com.lxpure.music.core.musicsdk.suspendRunCatching
 import com.lxpure.music.domain.model.LeaderboardItem
+import com.lxpure.music.domain.model.PlaybackQueueSource
+import com.lxpure.music.domain.model.QueueSourceType
 import com.lxpure.music.domain.model.OnlinePlaylist
 import com.lxpure.music.ui.components.LocalDesktopArtwork
 import com.lxpure.music.ui.components.GlassCard
@@ -81,7 +83,8 @@ import com.lxpure.music.core.sync.LxListPreview
 import com.lxpure.music.core.sync.LxAutoSync
 import com.lxpure.music.core.sync.LxRemoteList
 import com.lxpure.music.core.sync.emptyLxSnapshot
-import com.lxpure.music.ui.settings.LxSyncSettingsRow
+import com.lxpure.music.ui.settings.DesktopOriginalSettingsScreen
+import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.DownloadRecord
 import com.lxpure.music.domain.model.DownloadStatus
@@ -91,6 +94,8 @@ import com.lxpure.music.ui.player.FullPlayerScreen
 import com.lxpure.music.ui.player.QueueBottomSheet
 import com.lxpure.music.ui.theme.LocalLxColors
 import com.lxpure.music.ui.theme.LxPureTheme
+import com.lxpure.music.ui.library.CollectionDetailScreen
+import com.lxpure.music.ui.library.DownloadsDetailScreen
 import com.sun.jna.Platform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -131,6 +136,14 @@ fun main(args: Array<String>) {
     if(args.firstOrNull()=="--ci-preview-link-import-smoke") {
         require(args.size==3)
         verifyInstalledDesktopLinkImport(args[1],Path.of(args[2]))
+        return
+    }
+    if(args.firstOrNull()=="--ci-windows-network-cost-smoke") {
+        require(args.size==1 && Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
+            System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
+        val native=checkNotNull(DesktopNetworkCost.queryWindowsCost()) {"Windows did not return a connection cost."}
+        println("PASS queried the official Windows connection cost API without changing network settings; metered="+
+            DesktopNetworkCost.metered(native))
         return
     }
     if(args.firstOrNull()=="--ci-preview-window-smoke") {
@@ -591,16 +604,6 @@ fun main(args: Array<String>) {
         readySources=readySources,onSelectSource=onSource,onSwitchAlternateSource=onSwap,onArtistClick=onArtist)
 }
 
-@Composable private fun DesktopPlaybackSetting(title:String,description:String,enabled:Boolean,change:(Boolean)->Unit) {
-    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title)
-            Text(description,color=LocalLxColors.current.textSecondary)
-        }
-        Switch(enabled,change)
-    }
-}
-
 @Composable internal fun DesktopBackupSummary(proposal:LxBackupPreview) {
     Column(Modifier.heightIn(max=270.dp).verticalScroll(rememberScrollState()),
         verticalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -629,7 +632,7 @@ fun main(args: Array<String>) {
     var alert by remember { mutableStateOf<String?>(null) }
     val favorites=profile.localLoved
     val mode=profile.theme
-    var settings by remember { mutableStateOf(proofPane=="settings") }
+    var settings by remember { mutableStateOf(proofPane?.startsWith("settings")==true) }
     var sourcesVisible by remember { mutableStateOf(proofPane?.startsWith("sources")==true) }
     var searchVisible by remember { mutableStateOf(proofPane=="search") }
     var discoveryVisible by remember { mutableStateOf(proofPane?.startsWith("discover")==true) }
@@ -668,18 +671,21 @@ fun main(args: Array<String>) {
     var storageBusy by remember {mutableStateOf(false)}
     var stagingBytes by remember {mutableStateOf(0L)}
     var artworkBytes by remember {mutableStateOf(0)}
-    fun sizeLabel(bytes:Long):String=when {
-        bytes<=0L -> "0 MB"
-        bytes<1_000_000L -> "${(bytes+999)/1000} KB"
-        else -> java.lang.String.format(java.util.Locale.ROOT,"%.1f MB",bytes/1_000_000.0)
-    }
-
+    fun sizeLabel(bytes:Long)=com.lxpure.music.core.musicsdk.FormatUtils.formatSize(bytes)
+    var checkingRelease by remember {mutableStateOf(false)}
+    var availableRelease by remember {mutableStateOf<DesktopReleaseLookup.Result.Available?>(null)}
     var filter by remember { mutableStateOf("") }
     var choosePlaylist by remember { mutableStateOf<Track?>(null) }
     var removeSong by remember { mutableStateOf<Pair<String,Track>?>(null) }
     var trackMenu by remember { mutableStateOf<Pair<String?,Track>?>(null) }
-    var collection by remember { mutableStateOf<String?>(null) }
-    var requestedList by remember { mutableStateOf<String?>(null) }
+    var collection by remember { mutableStateOf<String?>(when(proofPane) {
+        "downloads-200"->"离线下载"
+        "favourites-200"->"我喜欢的"
+        else->null
+    }) }
+    var requestedList by remember {
+        mutableStateOf(proofCloud?.lists?.firstOrNull{it.id !in setOf("love","default")}?.id?.takeIf{proofPane=="playlist-200"})
+    }
     var naming by remember { mutableStateOf<String?>(null) }
     var titleInput by remember { mutableStateOf("") }
     var deleteAsk by remember { mutableStateOf<String?>(null) }
@@ -696,7 +702,9 @@ fun main(args: Array<String>) {
     val artwork=remember(sourcesState) {
         DesktopArtworkCache(sourcesState.filter{it.enabled}.flatMap { it.hosts }.toSet()+
             if(proofPane==null)setOf("y.gtimg.cn","qpic.y.qq.com","p3-luna.douyinpic.com","p6-luna.douyinpic.com",
-                "p1.music.126.net","p2.music.126.net","p3.music.126.net","p4.music.126.net") else emptySet())
+                 "p1.music.126.net","p2.music.126.net","p3.music.126.net","p4.music.126.net",
+                "img1.kuwo.cn","img2.kuwo.cn","img3.kuwo.cn","img4.kuwo.cn","kwimg1.kuwo.cn","kwimg2.kuwo.cn",
+                "kwimg3.kuwo.cn","kwimg4.kuwo.cn") else emptySet())
     }
     LaunchedEffect(settings,sources,artwork) {
         if(settings) {
@@ -836,6 +844,36 @@ fun main(args: Array<String>) {
         searchVisible=destination==DesktopDestination.Search
         if(searchVisible)searchSeed=""
     }
+    fun openQueueSource(source:PlaybackQueueSource) {
+        val target=source.resolveDesktopOrigin(cloud.lists.map{it.id}.toSet(),
+            profile.localPlaylists.map{it.id}.toSet(),profile.networkPlaylists.map{it.id}.toSet())
+        if(target==null) {
+            alert="未找到原歌单，当前队列曲目仍可继续播放。"
+            return
+        }
+        when(target) {
+            is DesktopQueueOrigin.PublicPlaylist -> {
+                selectDestination(DesktopDestination.Discover)
+                mobileDiscovery=mobileDiscovery.selectSource(target.data.source)
+                mobilePlaylist=target.data
+            }
+            is DesktopQueueOrigin.Chart -> {
+                selectDestination(DesktopDestination.Discover)
+                mobileDiscovery=mobileDiscovery.selectSource(target.data.source)
+                mobileLeaderboard=target.data
+            }
+            else -> {
+                selectDestination(DesktopDestination.Library)
+                when(target) {
+                    is DesktopQueueOrigin.Collection -> collection=target.title
+                    is DesktopQueueOrigin.SyncedList -> requestedList=target.id
+                    is DesktopQueueOrigin.LocalList -> localListId=target.id
+                    is DesktopQueueOrigin.NetworkList -> networkListId=target.id
+                    else -> Unit
+                }
+            }
+        }
+    }
     val currentDestination=when {
         sourcesVisible -> DesktopDestination.Sources
         settings -> DesktopDestination.Settings
@@ -869,7 +907,13 @@ fun main(args: Array<String>) {
                     }},
                     currentTrackId=state.currentTrack?.id,isPlaying=state.isPlaying,bottomPadding=0.dp,
                     onBack=::clearMobileDetails,
-                    onPlayTracks={rows,index->session.playRows(rows,index);player=true},
+                    onPlayTracks={rows,index->
+                        val origin = if(discoveryPlaylist!=null) PlaybackQueueSource(QueueSourceType.ONLINE_PLAYLIST,
+                            discoveryPlaylist.name,onlinePlaylist=discoveryPlaylist) else discoveryBoard?.let{
+                            PlaybackQueueSource(QueueSourceType.LEADERBOARD,it.name,leaderboard=it)
+                        }
+                        session.playRows(rows,index,origin);player=true
+                    },
                     onSaveToLibrary={detail,markSaved->
                         if(!mobileSaving) {
                             mobileSaving=true
@@ -886,7 +930,7 @@ fun main(args: Array<String>) {
                 DesktopLocalTrackListPane(networkPlaylist.id,networkPlaylist.title,"HTTPS 网络歌单 · 仅本机 · 不同步",
                     songs,state.currentTrack,state.isPlaying,onBack={networkListId=null},
                     onDelete={removeNetworkList=networkPlaylist},
-                    onPlay={rows,index->session.playRows(rows,index);player=true},onMore={trackMenu=null to it})
+                    onPlay={rows,index->session.playRows(rows,index,desktopPlaylistOrigin(networkPlaylist.id,networkPlaylist.title));player=true},onMore={trackMenu=null to it})
             } else if(localPlaylist!=null && !expanded) {
                 val songs=remember(localTracks,localPlaylist) {
                     if(localPlaylist.isPrivateCatalogue)localPlaylist.publicTracks
@@ -898,7 +942,7 @@ fun main(args: Array<String>) {
                             if(localPlaylist.isPrivateCatalogue)"汽水音乐 · 仅本机，不与洛雪同步" else "仅本机 · 不参与洛雪同步",
                             songs,state.currentTrack,state.isPlaying,
                             onBack={localListId=null},onDelete={removeLocalList=localPlaylist},
-                            onPlay={rows,index->session.playRows(rows,index);localListId=null;discoveryVisible=false;player=true},
+                            onPlay={rows,index->session.playRows(rows,index,desktopPlaylistOrigin(localPlaylist.id,localPlaylist.title));player=true},
                             onMore={trackMenu=null to it})
                     }
                 }
@@ -946,7 +990,7 @@ fun main(args: Array<String>) {
                     onConsumeSearchRequest={id->if(mobileSearchRequest?.id==id)mobileSearchRequest=null},
                     onSaveSearchQuery={session.rememberSearch(it)},
                     onClearSearchHistory={session.clearSearchHistory()},
-                    onPlayTracks={rows,index->session.playRows(rows,index);player=true},
+                    onPlayTracks={rows,index->session.playRows(rows,index,PlaybackQueueSource(QueueSourceType.SEARCH,"搜索结果"));player=true},
                     onTrackMore={trackMenu=null to it},onLocalSearch={localSearchOnly=true})
             } else if(searchVisible) {
                 val allTracks=remember(cloud,localTracks,networkTracks,privateCatalogue,profile.recent) {
@@ -956,173 +1000,122 @@ fun main(args: Array<String>) {
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f)) {
                         DesktopSearchPane(searchSeed,allTracks,state.currentTrack,state.isPlaying, {localSearchOnly=false},
-                            onPlay={ rows,index -> session.playRows(rows,index);player=true },
+                            onPlay={ rows,index -> session.playRows(rows,index,PlaybackQueueSource(QueueSourceType.SEARCH,"搜索结果"));player=true },
                             onMore={trackMenu=null to it},
                             onCatalogue=null,
                             history=profile.searchHistory,onSaveSearch={session.rememberSearch(it)},
                             onClearSearch={session.clearSearchHistory()})
                     }
                 }
+            } else if(settings) {
+                val offlineSize=downloadRows.filter{it.status==DownloadStatus.COMPLETED && it.filePath!=null}
+                    .sumOf {it.totalBytes.coerceAtLeast(0)}
+                DesktopOriginalSettingsScreen(
+                    settings=AppSettings(preferredQuality=preference,autoFallbackSource=profile.automaticCrossPlatform,
+                        themeMode=mode,fluidAmbientBackground=profile.animatedCover,showTranslationLyrics=profile.showLyricTranslation,
+                        wifiOnlyHighQuality=profile.meteredDataSaver,disableAutoPlayOnLaunch=profile.noAutoStart),
+                    sources=playerSources,downloadedBytes=offlineSize,cacheBytes=stagingBytes+artworkBytes.toLong(),
+                    bottomPadding=14.dp,onBack={selectDestination(DesktopDestination.Library)},
+                    onOpenSourceManager={if(sources!=null)selectDestination(DesktopDestination.Sources)
+                        else alert="本机音源管理暂不可用。"},
+                    onSelectQuality={session.setPreferredQuality(it)},onToggleAutoFallback={session.setAutomaticCrossPlatform(it)},
+                    onToggleMeteredDataSaver=if(Platform.isWindows()) ({flag:Boolean->session.setMeteredDataSaver(flag)}) else null,
+                    onToggleDisableAutoPlayOnLaunch={session.setNoAutoStart(it)},onSelectTheme={session.setTheme(it)},
+                    onToggleFluidAmbient={session.setAnimation(it)},onToggleTranslation={session.setTranslation(it)},
+                    onScanLocalMusic={if(!scanning)scanFolder()},onClearCache={if(!storageBusy)clearTemporaryStorage()},
+                    isCheckingUpdate=checkingRelease,onCheckUpdate={
+                        if(!checkingRelease) {
+                            checkingRelease=true
+                            pending.launch {
+                                val result=suspendRunCatching{DesktopReleaseLookup().check(DESKTOP_PREVIEW_VERSION)}
+                                    .getOrElse{DesktopReleaseLookup.Result.Unavailable("暂时无法查询 GitHub 正式发布。")}
+                                checkingRelease=false
+                                when(result) {
+                                    DesktopReleaseLookup.Result.NoPublicRelease->alert="目前尚没有可检查的桌面正式发布。CI 预览包不会作为更新自动安装。"
+                                    DesktopReleaseLookup.Result.Current->alert="当前已是最新正式版本。"
+                                    is DesktopReleaseLookup.Result.Available->availableRelease=result
+                                    is DesktopReleaseLookup.Result.Unavailable->alert=result.message
+                                }
+                            }
+                        }
+                    },lxAutoSync=syncHost?.sync?:proofSync,versionName=DESKTOP_PREVIEW_VERSION,
+                    desktopExtras={
+                        if(shortcuts!=null && keyPrefs!=null) GlassCard(Modifier.fillMaxWidth(),cornerRadius=20.dp) {
+                            TextButton({showKeys=true}) { Text("Windows 自定义全局快捷键") }
+                        }
+                        // Preserve the old opt-in; do not add a non-mobile fallback to the main settings.
+                        if(profile.onlineLyrics) GlassCard(Modifier.fillMaxWidth(),cornerRadius=20.dp) {
+                            Row(Modifier.fillMaxWidth().padding(14.dp),verticalAlignment=Alignment.CenterVertically) {
+                                Text("关闭旧版启用的 LRCLIB 备选歌词",Modifier.weight(1f))
+                                Switch(true,{session.setOnlineLyrics(false)})
+                            }
+                        }
+                    })
+            } else if (activeList!=null) {
+                val tracks=remember(activeList){activeList.importableTracks()}
+                val origin=desktopPlaylistOrigin(activeList.id,activeList.name)
+                val editable=activeList.id !in setOf("love","default")
+                CollectionDetailScreen(title=activeList.name,subtitle="共 "+tracks.size+" 首",
+                    tracks=tracks,currentTrackId=state.currentTrack?.id,isPlaying=state.isPlaying,bottomPadding=12.dp,
+                    showDeletePlaylistAction=editable,enableTrackSearch=true,searchScopeKey=activeList.id,
+                    onBack={selectDestination(DesktopDestination.Library)},
+                    onPlayAll={session.playRows(tracks,0,origin);player=true},
+                    onPlayTrackAt={index->session.playRows(tracks,index,origin);player=true},
+                    onTrackMore={trackMenu=activeList.id to it},
+                    onEditPlaylist=if(editable)({naming=activeList.id;titleInput=activeList.name}) else null,
+                    onDeletePlaylist=if(editable)({deleteAsk=activeList.id}) else null)
+            } else if (collection=="离线下载") {
+                val origin=collectionOrigin("离线下载")
+                val completed=downloadRows.filter{it.status==DownloadStatus.COMPLETED}.map{it.track}
+                val records=if(proofPane=="downloads-200") profile.recent.take(2).mapIndexed{idx,track->
+                    DownloadRecord(trackId=track.id,track=track,quality=AudioQuality.FLAC,
+                        status=if(idx==0)DownloadStatus.DOWNLOADING else DownloadStatus.COMPLETED,
+                        progress=if(idx==0)0.46f else 1.0f,filePath=null,totalBytes=5_000_000L,
+                        errorMessage=null,updatedAt=0L)
+                } else downloadRows
+                DownloadsDetailScreen(records,state.currentTrack?.id,state.isPlaying,bottomPadding=12.dp,
+                    onBack={selectDestination(DesktopDestination.Library)},onPlayTrack={track->
+                        val index=completed.indexOfFirst{it.id==track.id}
+                        if(index>=0)session.playRows(completed,index,origin) else session.playRows(listOf(track),0,origin)
+                        player=true
+                    },onPlayAllCompleted={rows->session.playRows(rows,0,origin);player=true},onRetryDownload={download(it)},
+                    onDeleteDownload={id->
+                        if(state.currentTrack?.id==id)alert="请先切换到其他曲目，再移除此离线文件。"
+                        else downloads?.remove(id,false)
+                    })
+            } else if(collection!=null) {
+                val label=requireNotNull(collection)
+                val origin=collectionOrigin(label)
+                val tracks=when(label) {
+                    "我喜欢的" -> (localFavorites+remoteFavorites).distinctBy(Track::id)
+                    "最近播放" -> profile.recent
+                    "本地音乐" -> localTracks
+                    else -> emptyList()
+                }
+                CollectionDetailScreen(title=label,subtitle="共 "+tracks.size+" 首",tracks=tracks,
+                    currentTrackId=state.currentTrack?.id,isPlaying=state.isPlaying,bottomPadding=12.dp,
+                    enableTrackSearch=true,searchScopeKey=label,
+                    showScanAction=label=="本地音乐",isLoading=scanning,showClearAction=label=="最近播放",
+                    emptyHint=if(label=="本地音乐")"还没有本地音频" else "暂无歌曲",
+                    onBack={selectDestination(DesktopDestination.Library)},
+                    onPlayAll={session.playRows(tracks,0,origin);player=true},
+                    onPlayTrackAt={index->session.playRows(tracks,index,origin);player=true},
+                    onTrackMore={trackMenu=null to it},onScanLocal={if(!scanning)scanFolder()},
+                    onOpenLocalFiles=if(label=="本地音乐") ::pick else null,
+                    onClearAction={clearRecentAsk=true})
             } else {
                 Column(Modifier.fillMaxSize().padding(24.dp)) {
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
                         verticalAlignment=Alignment.CenterVertically) {
-                        Text(if(settings)"设置" else activeList?.name ?: collection ?: "音乐库",
-                            Modifier.weight(1f).padding(end=8.dp),style=MaterialTheme.typography.headlineLarge,
+                        Text("音乐库",Modifier.weight(1f).padding(end=8.dp),style=MaterialTheme.typography.headlineLarge,
                             maxLines=1,overflow=TextOverflow.Ellipsis)
-                        if(activeList!=null || collection!=null) TextButton({
-                            selectDestination(DesktopDestination.Library)
-                        }) {Text("返回音乐库")}
-                        if(!settings && (collection=="本地音乐" || collection==null && activeList==null))
-                            Button(::pick) {
-                                Icon(Icons.Rounded.FolderOpen,null,Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("打开本地音频")
-                            }
+                        Button(::pick) {
+                            Icon(Icons.Rounded.FolderOpen,null,Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("打开本地音频")
+                        }
                     }
-                    if (settings) {
-                        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(16.dp)) {
-                            GlassCard(Modifier.fillMaxWidth(),cornerRadius=20.dp) {
-                                Column(Modifier.fillMaxWidth().padding(15.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                                    Text("播放与音质",style=MaterialTheme.typography.titleMedium)
-                                    FlowRow(horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-                                        AudioQuality.entries.forEach { quality ->
-                                            FilterChip(quality==preference,{session.selectQuality(quality)},label={Text(quality.badge)})
-                                        }
-                                    }
-                                    DesktopPlaybackSetting("无感自动换源兜底",
-                                        "尝试现有歌单里的同曲其他平台版本；关闭后仍可更换同平台音源。",
-                                        profile.automaticCrossPlatform,{session.setAutomaticCrossPlatform(it)})
-                                    DesktopPlaybackSetting("启动时不自动播放","默认只恢复队列与进度。关闭后，下次启动将继续播放。",
-                                        profile.noAutoStart,{session.setNoAutoStart(it)})
-                                }
-                            }
-                            Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
-                                Text("外观")
-                                ThemeMode.entries.forEach { setting ->
-                                    FilterChip(mode==setting,{session.setTheme(setting)},label={Text(setting.label)})
-                                }
-                            }
-                            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                                Text("流体氛围背景")
-                                Switch(profile.animatedCover,{session.setAnimation(it)})
-                                Text("显示歌词翻译")
-                                Switch(profile.showLyricTranslation,{session.setTranslation(it)})
-                            }
-                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(14.dp),
-                                verticalAlignment=Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("备选歌词（LRCLIB）")
-                                    Text("原平台歌词无需设置。此选项默认关闭，开启后仅在找不到原歌词时将歌曲信息发给 LRCLIB。",
-                                        color=lx.textSecondary)
-                                }
-                                Switch(profile.onlineLyrics,{session.setOnlineLyrics(it)})
-                            }
-                            if(sources!=null) TextButton({sourcesVisible=true}) { Text("自定义音源") }
-                            if(shortcuts!=null && keyPrefs!=null) {
-                                HorizontalDivider(color=lx.hairline)
-                                TextButton({showKeys=true}) { Text("Windows 自定义全局快捷键") }
-                            }
-                            HorizontalDivider(color=lx.hairline)
-                            GlassCard(Modifier.fillMaxWidth(),cornerRadius=20.dp) {
-                                Column(Modifier.padding(15.dp),verticalArrangement=Arrangement.spacedBy(9.dp)) {
-                                    Text("本地与离线存储",style=MaterialTheme.typography.titleMedium)
-                                    TextButton(::scanFolder,enabled=!scanning) {
-                                        Text(if(scanning) "扫描中…" else "扫描本机音乐文件夹")
-                                    }
-                                    if(downloads!=null) {
-                                        val offlineSize=downloadRows.filter {
-                                            it.status==DownloadStatus.COMPLETED && it.filePath!=null
-                                        }.sumOf {it.totalBytes.coerceAtLeast(0)}
-                                        Text("离线下载：${sizeLabel(offlineSize)}",color=lx.textSecondary)
-                                        TextButton({settings=false;collection="离线下载";filter=""}){Text("管理离线下载")}
-                                    }
-                                    Text("临时音频 ${sizeLabel(stagingBytes)}；封面缓存约 ${sizeLabel(artworkBytes.toLong())}",
-                                        color=lx.textSecondary)
-                                    TextButton(::clearTemporaryStorage,enabled=!storageBusy){Text("清理临时缓存")}
-                                }
-                            }
-                            HorizontalDivider(color=lx.hairline)
-                            val sync=syncHost?.sync ?: proofSync
-                            if (sync!=null) LxSyncSettingsRow(sync)
-                            else Text("本机同步资料无法安全打开，这次没有自动连接。",color=lx.textSecondary)
-                            HorizontalDivider(color=lx.hairline)
-                            Text("关于轻雪音乐",style=MaterialTheme.typography.titleMedium)
-                                Text("桌面预览 v"+DESKTOP_PREVIEW_VERSION,color=lx.textSecondary)
-                            Text("桌面原版界面验证版本",color=lx.textSecondary)
-                        }
-                    } else if (activeList!=null) {
-                        OutlinedTextField(filter,{filter=it},modifier=Modifier.fillMaxWidth(),singleLine=true,
-                            leadingIcon={Icon(Icons.Rounded.Search,null)},label={Text("筛选歌单曲目")})
-                        Row(verticalAlignment=Alignment.CenterVertically) {
-                            TextButton({requestedList=null;filter=""}) { Text("返回音乐库") }
-                            if(activeList.id !in listOf("love","default")) {
-                                TextButton({naming=activeList.id;titleInput=activeList.name}){Text("编辑歌单")}
-                                TextButton({deleteAsk=activeList.id}){Text("删除歌单")}
-                            }
-                        }
-                        val tracks = remember(activeList) { activeList.importableTracks() }
-                        val matched = tracks.filter(::isMatch)
-                        if(tracks.isNotEmpty()) TextButton({ session.playRows(tracks,0);player=true }){Text("播放全部")}
-                        LazyColumn(Modifier.weight(1f)) {
-                            if(matched.isEmpty()) item { Text(if(tracks.isEmpty()) "这个歌单还没有可显示的曲目。" else "没找到匹配的曲目。",
-                                Modifier.padding(14.dp),color=lx.textSecondary) }
-                            itemsIndexed(matched,key={ i,t -> t.id+"-"+i }) { index,t ->
-                                TrackListItem(t,state.currentTrack?.id==t.id,state.isPlaying,
-                                    onClick={session.playRows(matched,index);player=true},
-                                    onMoreClick={trackMenu=activeList.id to t},indexLabel=index+1,showSourceBadge=true)
-                            }
-                        }
-                    } else if(collection!=null) {
-                        if(collection=="本地音乐") TextButton(::scanFolder,enabled=!scanning) {
-                            Icon(Icons.Rounded.FolderOpen,null);Spacer(Modifier.width(8.dp))
-                            Text(if(scanning)"扫描中…" else "扫描音乐文件夹")
-                        }
-                        val rows=when(collection) {
-                            "我喜欢的" -> (localFavorites+remoteFavorites).distinctBy(Track::id)
-                            "最近播放" -> profile.recent
-                            "本地音乐" -> localTracks
-                            "离线下载" -> downloadRows.map { it.track }
-                            else -> emptyList()
-                        }
-                        val matched=rows.filter(::isMatch)
-                        if(rows.isNotEmpty()) Row {
-                            TextButton({session.playRows(rows,0);player=true}){Text("播放全部")}
-                            if(collection=="最近播放") TextButton({clearRecentAsk=true}){Text("清空播放历史")}
-                        }
-                        OutlinedTextField(filter,{filter=it},modifier=Modifier.fillMaxWidth(),singleLine=true,
-                            leadingIcon={Icon(Icons.Rounded.Search,null)},label={Text("筛选曲目")})
-                        LazyColumn(Modifier.weight(1f)) {
-                            if(matched.isEmpty()) item {
-                                Text(if(filter.isNotBlank()) "没找到匹配的曲目。" else "这里还没有曲目。",
-                                    Modifier.padding(14.dp),color=lx.textSecondary)
-                            }
-                            itemsIndexed(matched,key={i,t->t.id+"-"+i}){i,t->
-                                if(collection=="离线下载") {
-                                    val record=downloadRows.firstOrNull { it.trackId==t.id }
-                                    val status=when(record?.status) {
-                                        DownloadStatus.DOWNLOADING -> "下载中"
-                                        DownloadStatus.QUEUED -> "等待下载"
-                                        DownloadStatus.COMPLETED -> "已离线"
-                                        DownloadStatus.FAILED -> record.errorMessage ?: "下载失败"
-                                        else -> ""
-                                    }
-                                    Row(Modifier.fillMaxWidth().padding(horizontal=18.dp),horizontalArrangement=Arrangement.SpaceBetween,
-                                        verticalAlignment=Alignment.CenterVertically) {
-                                        Text(status,color=lx.textSecondary,modifier=Modifier.weight(1f))
-                                        if(record?.status==DownloadStatus.FAILED) TextButton({download(t)}){Text("重试")}
-                                        if(record?.status==DownloadStatus.COMPLETED) TextButton({
-                                            if(state.currentTrack?.id==t.id) alert="请先切换到其他曲目，再移除此离线文件。"
-                                            else downloads?.remove(t.id,false)
-                                        }) {Text("移除下载")}
-                                    }
-                                }
-                                TrackListItem(t,state.currentTrack?.id==t.id,state.isPlaying,
-                                    onClick={session.playRows(matched,i);player=true},onMoreClick={trackMenu=null to t},
-                                    indexLabel=i+1,showSourceBadge=true)
-                            }
-                        }
-                    } else {
+                    run {
                         OutlinedTextField(filter,{filter=it},modifier=Modifier.fillMaxWidth(),singleLine=true,
                             leadingIcon={Icon(Icons.Rounded.Search,null)}, label={Text("筛选歌单和本地音乐")})
                         val songs=localTracks.filter(::isMatch)
@@ -1198,7 +1191,7 @@ fun main(args: Array<String>) {
                             }
                             itemsIndexed(songs,key={ i,t -> t.id+"-"+i }) { i,t ->
                                 TrackListItem(t,state.currentTrack?.id==t.id,state.isPlaying,
-                                    onClick={session.playRows(songs,i);player=true},onMoreClick={trackMenu=null to t})
+                                    onClick={session.playRows(songs,i,collectionOrigin("本地音乐"));player=true},onMoreClick={trackMenu=null to t})
                             }
                         }
                     }
@@ -1222,8 +1215,8 @@ fun main(args: Array<String>) {
             }
             if(shareVisible) SimpleTextInputDialog(
                 title="导入外部歌单",
-                placeholder="粘贴网易云或 QQ 音乐歌单链接、短链或分享文案",
-                supportingText="直接导入网易云或 QQ 音乐公开歌单，不需要账号或个人 API Key。",
+                placeholder="粘贴网易云、QQ 音乐或酷我歌单链接与分享文案",
+                supportingText="直接导入网易云、QQ 音乐和酷我公开歌单，不需要账号。仅网易云和 QQ 音乐支持官方短链。",
                 confirmLabel="立即导入",
                 singleLine=false,
                 onDismiss={shareVisible=false},
@@ -1364,6 +1357,20 @@ fun main(args: Array<String>) {
                     }
                 }){Text("建立副本")}},dismissButton={TextButton({backupPreview=null}){Text("取消")}})
             }
+            availableRelease?.let { update -> AlertDialog(
+                onDismissRequest={availableRelease=null},title={Text("发现正式版本 "+update.tag)},
+                text={Text("可以到项目的 GitHub Releases 查看说明并手动下载。不会自动下载或安装。")},
+                confirmButton={TextButton({
+                    availableRelease=null
+                    pending.launch {
+                        if(!withContext(Dispatchers.IO){runCatching{
+                            val desktop=java.awt.Desktop.getDesktop()
+                            desktop.browse(update.page)
+                        }.isSuccess}) alert="无法打开浏览器。请在 GitHub 项目的 Releases 查看。"
+                    }
+                }){Text("查看正式发布")}},
+                dismissButton={TextButton({availableRelease=null}){Text("稍后")}}
+            ) }
             if(showKeys && shortcuts!=null && keyPrefs!=null) AlertDialog(
                 onDismissRequest={showKeys=false},title={Text("Windows 自定义全局快捷键")},
                 text={Column(verticalArrangement=Arrangement.spacedBy(9.dp)) {
@@ -1392,7 +1399,7 @@ fun main(args: Array<String>) {
                 dismissButton={TextButton({showKeys=false}){Text("取消")}}
             )
             if(queue) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
-                onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()})
+                onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()},onOpenQueueSource=::openQueueSource)
             (alert?:notice)?.let { warning -> if (alert!=null) AlertDialog(
                 onDismissRequest={alert=null},text={Text(warning)},confirmButton={TextButton({alert=null}){Text("知道了")}}
             ) else Surface(Modifier.align(Alignment.BottomCenter).padding(8.dp),tonalElevation=3.dp) {

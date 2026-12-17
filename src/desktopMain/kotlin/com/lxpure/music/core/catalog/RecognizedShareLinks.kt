@@ -55,10 +55,18 @@ internal fun recognizePlaylistShare(raw:String):RecognizedPlaylistShare? {
                 RecognizedPlaylistShare(MusicSource.WY,"https://music.163.com/#/playlist?id=$id",remoteId=id)
             }
             "www.kuwo.cn","kuwo.cn","m.kuwo.cn" -> {
-                val id=if(url.pathSegments.size==2 && url.pathSegments.first()=="playlist_detail")
-                    url.pathSegments.last().asPlaylistId() else null
-                if(id==null) return@mapNotNull null
-                RecognizedPlaylistShare(MusicSource.KW,"https://www.kuwo.cn/playlist_detail/$id")
+                val path=url.pathSegments.filter(String::isNotEmpty)
+                val publicPaths=setOf(listOf("playlist"),listOf("playlist_detail"),
+                    listOf("newh5app","playlist_detail"))
+                val knownPage=path in publicPaths
+                val pathId=path.takeIf{it.dropLast(1) in publicPaths}?.last()?.asPlaylistId()
+                val queryKeys=listOf("id","pid")
+                if((knownPage || pathId!=null) && queryKeys.any{
+                    it in url.queryParameterNames && url.numericalParameter(it)==null
+                })return@mapNotNull null
+                val queryIds=if(knownPage || pathId!=null)queryKeys.mapNotNull(url::numericalParameter) else emptyList()
+                val id=(listOfNotNull(pathId)+queryIds).distinct().singleOrNull()?:return@mapNotNull null
+                RecognizedPlaylistShare(MusicSource.KW,"https://www.kuwo.cn/playlist_detail/$id",remoteId=id)
             }
             else -> null
         }

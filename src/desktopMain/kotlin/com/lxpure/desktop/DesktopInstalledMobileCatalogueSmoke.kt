@@ -84,6 +84,15 @@ internal fun verifyInstalledMobileCatalogue(stamp:Path) {
                     check(store.load().localPlaylists.single().publicTracks.map {track->track.id}==soda.tracks.map {track->track.id})
                 }
                 check(ledger.view.value.lists.none{it.id.startsWith("soda_")})
+                phase("ordinary Kuwo Android recommendations, chart and true timed lyric")
+                val kuPlaylists=provider.getHotPlaylists(MusicSource.KW)
+                check(kuPlaylists.isNotEmpty() && kuPlaylists.all{it.source==MusicSource.KW})
+                val kuChart=provider.getLeaderboardDetail(provider.getLeaderboards(MusicSource.KW).first())
+                check(kuChart.tracks.isNotEmpty() && kuChart.tracks.all{it.source==MusicSource.KW && it.id=="kw_"+it.songmid})
+                val kuTrack=Track("kw_672520743","公开歌词样本","公共资料",source=MusicSource.KW,songmid="672520743")
+                check(provider.getDirectLyrics(kuTrack).lines.any{it.timeMs>0})
+                val kuSaved=saveMobileSharedPlaylist(ledger,kuChart,true)
+                check(kuSaved!=null && ledger.view.value.lists.any{it.id==kuSaved})
                 phase("original NetEase lyric fallback: timed original")
                 val publicTrack=search.first().copy(songmid="186016")
                 val lyric=provider.getDirectLyrics(publicTrack)
@@ -96,7 +105,7 @@ internal fun verifyInstalledMobileCatalogue(stamp:Path) {
 
             }
         }
-        Files.writeString(stamp,"PASS installed $DESKTOP_PREVIEW_VERSION anonymous public search, discovery, direct share import, official short links, original lyrics and isolated private catalogue")
+        Files.writeString(stamp,"PASS installed $DESKTOP_PREVIEW_VERSION anonymous public search, discovery, direct share import, official short links, original lyrics and isolated private catalogue including real Kuwo recommendations, chart and lyrics")
         true
     } catch(error:Exception) {
         // Do not include lyrics, remote user names, track data or response URLs in CI evidence.

@@ -17,11 +17,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
+internal class PublicCatalogueRefused(val status:Int):IllegalStateException("公开目录拒绝请求（HTTP $status）。")
+
 /** No login, client impersonation, cookies, signature cloning or retry after a refusal. */
 internal class MobilePublicTransport(private val fixture:(suspend(String,String?)->String?)?=null) {
     private data class HostGate(val mutex:Mutex=Mutex(),var lastCall:Long=0L)
     private val gates=ConcurrentHashMap<String,HostGate>()
-    suspend fun read(url:String,body:String?=null):String? {
+    suspend fun read(url:String,body:String?=null,stopOnRefusal:Boolean=false):String? {
         val endpoint=url.toHttpUrlOrNull()?:return null
         if(!endpoint.isHttps || endpoint.port!=443 || endpoint.username.isNotEmpty() ||
             endpoint.password.isNotEmpty() || endpoint.fragment!=null || url.length>2048 || (body?.length?:0)>8192)return null
@@ -41,6 +43,16 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
                 "/luna/h5/seo_track" -> body==null && endpoint.queryParameterNames==setOf("track_id","device_platform")
                 else -> false
             }
+            "www.kuwo.cn" -> endpoint.encodedPath=="/openapi/v1/www/lyric/getlyric" && body==null &&
+                endpoint.queryParameterNames==setOf("musicId","httpsStatus")
+            "m.kuwo.cn" -> endpoint.encodedPath=="/newh5/singles/songinfoandlrc" && body==null &&
+                endpoint.queryParameterNames==setOf("musicId","httpsStatus")
+            "wapi.kuwo.cn" -> endpoint.encodedPath=="/api/pc/classify/playlist/getRcmPlayList" && body==null &&
+                endpoint.queryParameterNames==setOf("pn","rn","order")
+            "kbangserver.kuwo.cn" -> endpoint.encodedPath=="/ksong.s" && body==null &&
+                endpoint.queryParameterNames==setOf("from","fmt","pn","rn","type","data","id","pcmp4","isbang")
+            "nplserver.kuwo.cn" -> endpoint.encodedPath=="/pl.svc" && body==null &&
+                endpoint.queryParameterNames==setOf("op","pid","pn","rn","encode","keyset","newver")
             "krcs.kugou.com" -> endpoint.encodedPath=="/search" && body==null &&
                 endpoint.queryParameterNames==setOf("ver","man","keyword","duration","hash")
             "lyrics.kugou.com" -> endpoint.encodedPath=="/download" && body==null &&
@@ -63,6 +75,7 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
                 .apply{if(body==null)get() else post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))}.build()
             try {
                 client.newCall(request).awaitResponse().use{value->
+                    if(stopOnRefusal && value.code in setOf(401,403,429)) throw PublicCatalogueRefused(value.code)
                     if(value.code!=200)return@use null
                     val reply=value.body?:return@use null
                     if(reply.contentLength()>1_500_000L || reply.contentType()?.subtype in setOf("html","xhtml+xml"))return@use null
@@ -71,6 +84,7 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
                     raw.decodeToString(throwOnInvalidSequence=true)
                 }
             } catch(cancel:CancellationException){throw cancel}
+            catch(refusal:PublicCatalogueRefused){throw refusal}
             catch(_:Exception){null}
         } }
     }
