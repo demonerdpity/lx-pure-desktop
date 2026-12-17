@@ -159,9 +159,28 @@ internal object DesktopSourceHttp : ScriptRequest {
             }
         }
     }
-    fun readApprovedImage(address:String,approved:Set<String>):ByteArray? =
+    internal fun artworkCacheTransport(cache:okhttp3.Cache,base:OkHttpClient=documentHttp):OkHttpClient =
+        base.newBuilder().cache(cache).addNetworkInterceptor { chain ->
+            val reply=chain.proceed(chain.request())
+            val mime=reply.body?.contentType()?.let{it.type+"/"+it.subtype}
+            val length=reply.body?.contentLength()?:-1L
+            if(reply.header("Set-Cookie")!=null || reply.cacheControl.isPrivate ||
+                (reply.code!=304 && (mime !in imageMimes || length !in 1..2_000_000L || reply.code!=200)))
+                reply.newBuilder().header("Cache-Control","no-store").build()
+            else reply
+        }.build()
+
+    private val imageMimes=setOf("image/png","image/jpeg","image/webp","image/gif")
+    internal fun eligiblePublicArtwork(url:URI,official:Set<String>):Boolean =
+        url.scheme.equals("https",true) && url.port in setOf(-1,443) &&
+            url.host?.lowercase(Locale.ROOT) in official && url.rawQuery==null &&
+            url.rawUserInfo==null && url.rawFragment==null
+
+    fun readApprovedImage(address:String,approved:Set<String>,official:Set<String> = emptySet(),
+        publicTransport:OkHttpClient?=null):ByteArray? =
         permittedSourceUri(address,approved)?.let { url ->
-            runCatching { readDocument(url,2_000_000,setOf("image/png","image/jpeg","image/webp","image/gif")) }.getOrNull()
+            val client=publicTransport?.takeIf{eligiblePublicArtwork(url,official)}?:documentHttp
+            runCatching { readDocument(url,2_000_000,imageMimes,client) }.getOrNull()
         }
 
     private fun readDocument(address:URI,max:Int,allowedMime:Set<String>?,transport:OkHttpClient=documentHttp):ByteArray {
@@ -222,25 +241,26 @@ internal object DesktopSourceHttp : ScriptRequest {
             catch(_:Exception){false}
         }
 
-    suspend fun range(candidate:ScriptCandidate):DesktopAudioRanges? =
-        rangeApprovedAudio(candidate.uri,candidate.source.hosts)
+    suspend fun range(candidate:ScriptCandidate,cache:DesktopAudioRangeCache?=null):DesktopAudioRanges? =
+        rangeApprovedAudio(candidate.uri,candidate.source.hosts,cache,candidate.source.contentId+":"+candidate.quality.lxType)
 
-    suspend fun rangeApprovedAudio(input:URI,hosts:Set<String>):DesktopAudioRanges? {
+    suspend fun rangeApprovedAudio(input:URI,hosts:Set<String>,cache:DesktopAudioRangeCache?=null,
+        partition:String=""):DesktopAudioRanges? {
         val uri=permittedSourceUri(input.toASCIIString(),hosts) ?: return null
-        return DesktopAudioRanges.probe(seekableHttp,uri.toString().toHttpUrl())
+        return DesktopAudioRanges.probe(seekableHttp,uri.toString().toHttpUrl(),cache,partition)
     }
 
     /** Private bounded staging. Selecting another song cancels the HTTP call and any partial file. */
-    suspend fun stage(candidate: ScriptCandidate, directory: Path): Path? =
-        stageApprovedAudio(candidate.uri,candidate.source.hosts,directory)
+    suspend fun stage(candidate:ScriptCandidate,directory:Path,onBytes:((Long,Long?)->Unit)?=null):Path? =
+        stageApprovedAudio(candidate.uri,candidate.source.hosts,directory,onBytes)
 
-    suspend fun stageApprovedAudio(input:URI,hosts:Set<String>,directory:Path):Path? {
+    suspend fun stageApprovedAudio(input:URI,hosts:Set<String>,directory:Path,onBytes:((Long,Long?)->Unit)?=null):Path? {
         val target=permittedSourceUri(input.toASCIIString(),hosts) ?: return null
         val request=Request.Builder().url(target.toString().toHttpUrl()).get().build()
-        return receiveAuthorizedAudio(mediaHttp.newCall(request),directory)
+        return receiveAuthorizedAudio(mediaHttp.newCall(request),directory,onBytes)
     }
 
-    internal suspend fun receiveAuthorizedAudio(transfer:Call,directory:Path):Path? =
+    internal suspend fun receiveAuthorizedAudio(transfer:Call,directory:Path,onBytes:((Long,Long?)->Unit)?=null):Path? =
         suspendCancellableCoroutine { waiting ->
             waiting.invokeOnCancellation { transfer.cancel() }
             transfer.enqueue(object:Callback {
@@ -262,6 +282,9 @@ internal object DesktopSourceHttp : ScriptRequest {
                                     Files.newOutputStream(path).use { out ->
                                         val buffer=ByteArray(32*1024)
                                         var total=0L
+                                        var lastEmit=0L
+                                        val expected=body.contentLength().takeIf{it>0L}
+                                        onBytes?.invoke(0L,expected)
                                         while(true) {
                                             if(call.isCanceled()) throw IOException("Staging cancelled.")
                                             val count=input.read(buffer)
@@ -269,8 +292,16 @@ internal object DesktopSourceHttp : ScriptRequest {
                                             total+=count
                                             require(total<=MAX_AUDIO_BYTES)
                                             out.write(buffer,0,count)
+                                            if(onBytes!=null) {
+                                                val now=System.nanoTime()
+                                                if(lastEmit==0L || now-lastEmit>=300_000_000L) {
+                                                    onBytes(total,expected)
+                                                    lastEmit=now
+                                                }
+                                            }
                                         }
-                                        require(total>0)
+                                        require(total>0 && (expected==null || total==expected))
+                                        onBytes?.invoke(total,expected)
                                     }
                                 }
                                 path

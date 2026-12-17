@@ -475,7 +475,7 @@ internal class DesktopSession(
                 _notice.value="未选中可播放的 ${LocalMusicReader.supportedDescription}。"
                 return@withLock
             }
-            _localSongs.update { (it+songs).distinctBy(Track::id).take(2500) }
+            _localSongs.update { (songs+it).distinctBy(Track::id).take(2500) }
             _state.update { it.copy(queue=songs,currentIndex=0,queueSource=PlaybackQueueSource(QueueSourceType.LOCAL,"本地音乐")) }
             navigator.onQueueReplaced(songs.size,0,_state.value.repeatMode)
             openIndexLocked(0,play)
@@ -528,6 +528,7 @@ internal class DesktopSession(
                 prepared.range?.let { reader ->
                     try {
                         prepared.duration=openRange(reader,prepared.destination)
+                        if(!completeDecodedSource(candidate,prepared.duration) || reader.failed)reader.discardCachedEntity()
                         check(completeDecodedSource(candidate,prepared.duration) && !reader.failed)
                         return@withTimeoutOrNull true
                     } catch(c:CancellationException){throw c}
@@ -691,6 +692,7 @@ internal class DesktopSession(
         val song=now.currentTrack ?: return
         val failed=now.activeStreamSourceId ?: return
         val previous=activeRanges?.failure
+        if(previous!=AudioRangeFailure.TRANSIENT)activeRanges?.discardCachedEntity()
         val retryDelay=if(song.source!=MusicSource.HTTPS && previous==AudioRangeFailure.TRANSIENT)
             DesktopPlaybackRecoveryPolicy.knownTransientRetryDelay(transientStreamRetries) else null
         val position=maxOf(_progress.value.positionMs,engine.position())
@@ -820,6 +822,7 @@ internal class DesktopSession(
                     activeRanges=stream
                     try {
                         val duration=openRange(stream)
+                        if(!completeDecodedSource(candidate,duration) || stream.failed)stream.discardCachedEntity()
                         check(completeDecodedSource(candidate,duration) && !stream.failed)
                         if(resume>0L)engine.seek(resume.coerceAtMost(duration-1))
                         engine.volume(stored.value.gain)

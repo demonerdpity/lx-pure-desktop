@@ -28,7 +28,8 @@ private class AudioRangeFault(val failure:AudioRangeFailure):IOException()
 /** Sized, immutable encoded-media byte source, holding at most four 64 KiB chunks. */
 internal class DesktopAudioRanges private constructor(
     private val factory:Call.Factory, private val endpoint:HttpUrl, private val stamp:String,
-    val length:Long, val format:Int, first:ByteArray
+    val length:Long, val format:Int, first:ByteArray,
+    private val disk:DesktopAudioRangeCache.VerifiedEntity?
 ):AutoCloseable {
     private val stopped=AtomicBoolean()
     private val incident=AtomicReference<AudioRangeFailure?>()
@@ -58,7 +59,8 @@ internal class DesktopAudioRanges private constructor(
             if(stopped.get()) return -1
             val position=offset+written
             val begin=(position/PAGE)*PAGE
-            val response=pages[begin] ?: readChunk(begin).also {
+            val expected=minOf(length-begin,PAGE).toInt()
+            val response=pages[begin] ?: (disk?.get(begin,expected) ?: readChunk(begin)).also {
                 pages[begin]=it
                 while(pages.size>4) pages.entries.iterator().also{entry->entry.next();entry.remove()}
             }
@@ -85,10 +87,13 @@ internal class DesktopAudioRanges private constructor(
                 else require(it.header("Last-Modified")==stamp)
                 val bytes=readResponse(it,begin,until,knownSize=length)?.data ?: error("分段响应已变化。")
                 transferred.addAndGet(bytes.size.toLong())
+                if(canStore(it))disk?.put(begin,bytes)
+                else disk?.invalidate()
                 bytes
             }
         } finally {active.compareAndSet(call,null)}
     }
+    fun discardCachedEntity() {disk?.invalidate()}
     override fun close() {
         stopped.set(true)
         active.getAndSet(null)?.cancel()
@@ -97,7 +102,10 @@ internal class DesktopAudioRanges private constructor(
         private const val PAGE=65_536L
         private const val MAX_MEDIA=180_000_000L
         private val header=Regex("""^bytes (\d+)-(\d+)/(\d+)$""")
-        internal suspend fun probe(factory:Call.Factory, endpoint:HttpUrl):DesktopAudioRanges? =
+        private fun canStore(reply:Response):Boolean = !reply.cacheControl.noStore && !reply.cacheControl.isPrivate &&
+            reply.header("Set-Cookie")==null && reply.header("Vary")!="*"
+        internal suspend fun probe(factory:Call.Factory,endpoint:HttpUrl,cache:DesktopAudioRangeCache?=null,
+            partition:String=""):DesktopAudioRanges? =
             suspendCancellableCoroutine { wait->
                 val call=factory.newCall(rangeRequest(endpoint,0,PAGE-1,null))
                 wait.invokeOnCancellation {call.cancel()}
@@ -112,7 +120,9 @@ internal class DesktopAudioRanges private constructor(
                                     ?: return@use null
                                 val recognized=sniff(start.data)
                                 if(recognized==0)return@use null
-                                DesktopAudioRanges(factory,endpoint,token,start.total,recognized,start.data)
+                                val local=if(token.startsWith('"') && canStore(r))cache?.verifiedEntity(endpoint,token,start.total,partition) else null
+                                local?.put(0L,start.data)
+                                DesktopAudioRanges(factory,endpoint,token,start.total,recognized,start.data,local)
                             }
                         }.getOrNull()
                         wait.resume(seekable) {_,abandoned,_->abandoned?.close()}

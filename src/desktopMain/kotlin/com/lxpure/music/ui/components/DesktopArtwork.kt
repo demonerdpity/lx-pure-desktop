@@ -12,14 +12,21 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.file.Path
+import kotlin.io.path.extension
+import com.lxpure.desktop.LocalMusicTags
 import javax.imageio.ImageIO
 import javax.imageio.stream.MemoryCacheImageInputStream
 
 internal fun interface ArtworkAccess { suspend fun image(uri:String,thumbnail:Boolean):ImageBitmap? }
 internal val LocalDesktopArtwork=staticCompositionLocalOf<ArtworkAccess?> {null}
 
-/** No public CDN is contacted unless the user has explicitly approved its exact HTTPS domain. */
-internal class DesktopArtworkCache(private val domains:Set<String>):ArtworkAccess {
+/** Only known catalogue CDNs and user-approved hosts can supply images.
+ * Only public catalogue URLs without an authorization query can use the private disk cache.
+ */
+internal class DesktopArtworkCache(private val domains:Set<String>,
+    private val publicDomains:Set<String> = emptySet(),private val publicTransport:okhttp3.OkHttpClient?=null,
+    private val localFile:(String)->Path?={null}):ArtworkAccess {
     private data class Key(val value:String,val pixels:Int)
     private val cache=LinkedHashMap<Key,ImageBitmap>(12,0.75f,true)
     private var cachedBytes=0
@@ -28,7 +35,9 @@ internal class DesktopArtworkCache(private val domains:Set<String>):ArtworkAcces
     fun clearCache()=synchronized(cache){epoch++;cache.clear();cachedBytes=0}
     private val loading=Semaphore(2)
     override suspend fun image(uri:String, thumbnail:Boolean):ImageBitmap? {
-        if(permittedSourceUri(uri,domains)==null) return null
+        val keyLocal=uri.takeIf{it.matches(Regex("local-audio:local_[a-f0-9]{20}"))}?.removePrefix("local-audio:")
+        val local=keyLocal?.let(localFile)
+        if(keyLocal!=null && local==null || keyLocal==null && permittedSourceUri(uri,domains)==null)return null
         val key=Key(uri,if(thumbnail) 144 else 520)
         synchronized(cache){cache[key]?.let{return it}}
         return loading.withPermit {
@@ -37,7 +46,8 @@ internal class DesktopArtworkCache(private val domains:Set<String>):ArtworkAcces
                 epoch
             }
             val image=withContext(Dispatchers.IO) {
-                val bytes=DesktopSourceHttp.readApprovedImage(uri,domains) ?: return@withContext null
+                val bytes=(if(local!=null)LocalMusicTags.cover(local,local.extension)
+                    else DesktopSourceHttp.readApprovedImage(uri,domains,publicDomains,publicTransport))?:return@withContext null
                 runCatching { decodeThumbnail(bytes,key.pixels) }.getOrNull()
             } ?: return@withPermit null
             synchronized(cache) {

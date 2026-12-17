@@ -8,6 +8,16 @@ internal class DesktopSyncHost : AutoCloseable {
     val hotkeyFile:Path get()=root.resolve("hotkeys.v1.json")
     val ledger:DesktopLxLedger
     val sync:LxAutoSync
+    val audioRangeCache by lazy {com.lxpure.music.core.userapi.DesktopAudioRangeCache(root.resolve("temporary-stream-pages"))}
+    private val artworkDiskState=lazy {okhttp3.Cache(privateRoot(root.resolve("temporary-public-artwork")).toFile(),64L*1024*1024)}
+    private val artworkDisk by artworkDiskState
+    val publicArtworkTransport by lazy {com.lxpure.music.core.userapi.DesktopSourceHttp.artworkCacheTransport(artworkDisk)}
+    fun publicArtworkBytes():Long=artworkDisk.size()
+    fun clearPublicArtwork():Long {
+        val before=artworkDisk.size()
+        artworkDisk.evictAll()
+        return before
+    }
     val downloads by lazy { com.lxpure.desktop.DesktopDownloads(root.resolve("downloads"),scripts={sourceLibrary.active()}) }
     val playbackStore by lazy { com.lxpure.desktop.DesktopPlaybackStore(root.resolve("playback")) }
     val qqCatalogue by lazy { com.lxpure.music.core.catalog.QqPersonalCatalogueSettings(root.resolve("catalogue")) }
@@ -22,6 +32,6 @@ internal class DesktopSyncHost : AutoCloseable {
         }
     }
     override fun close() {
-        try { sync.close() } finally { profile.close() }
+        try {sync.close()} finally { try {if(artworkDiskState.isInitialized())artworkDisk.close()} finally {profile.close()} }
     }
 }

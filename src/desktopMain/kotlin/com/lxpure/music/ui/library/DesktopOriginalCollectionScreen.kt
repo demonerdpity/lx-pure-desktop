@@ -571,7 +571,10 @@ fun DownloadsDetailScreen(
                             Spacer(Modifier.height(3.dp))
                             val statusText = when (record.status) {
                                 DownloadStatus.QUEUED -> "等待中…"
-                                DownloadStatus.DOWNLOADING -> "下载中 ${(record.progress * 100).toInt()}%"
+                                DownloadStatus.DOWNLOADING -> if(record.totalBytes>0)
+                                    "下载中 ${(record.progress * 100).toInt()}%"
+                                else if(record.transferredBytes>0) "下载中 · 已接收 "+FormatUtils.formatSize(record.transferredBytes)
+                                else "正在下载…"
                                 DownloadStatus.COMPLETED -> "${record.track.artist} · ${record.quality.badge} · ${FormatUtils.formatSize(record.totalBytes)}"
                                 DownloadStatus.FAILED -> "失败：${record.errorMessage ?: "点击重试"}"
                             }
@@ -584,7 +587,10 @@ fun DownloadsDetailScreen(
                             )
                             if (record.status == DownloadStatus.DOWNLOADING) {
                                 Spacer(Modifier.height(6.dp))
-                                LinearProgressIndicator(
+                                if(record.totalBytes<=0) LinearProgressIndicator(
+                                    modifier=Modifier.fillMaxWidth().padding(top=6.dp).height(3.dp).clip(RoundedCornerShape(50)),
+                                    color=lxColors.accent,trackColor=lxColors.hairline
+                                ) else LinearProgressIndicator(
                                     progress = { record.progress },
                                     modifier = Modifier
                                         .fillMaxWidth()

@@ -55,7 +55,7 @@ class DesktopPlaybackRecoveryParityTest {
             assertEquals(listOf(preview.id,complete.id,preview.id),attempted)
             attempted.clear()
             DesktopDownloads(root.resolve("downloads"),scripts={listOf(preview,complete)},resolver=resolver,
-                fetch={candidate,folder->staged(candidate.source.id,folder)}).use { download ->
+                fetch={candidate,folder,_->staged(candidate.source.id,folder)}).use { download ->
                 download.enqueue(song,AudioQuality.FLAC).join()
                 assertEquals(listOf(preview.id,complete.id),attempted)
                 assertEquals(DownloadStatus.COMPLETED,download.records.value.single().status)

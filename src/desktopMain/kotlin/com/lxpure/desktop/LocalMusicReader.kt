@@ -55,11 +55,13 @@ internal object LocalMusicReader {
         val absolute=file.toAbsolutePath().normalize()
         val id=MessageDigest.getInstance("SHA-256").digest(absolute.toString().toByteArray(StandardCharsets.UTF_8))
             .take(10).joinToString("") { "%02x".format(it.toInt() and 255) }
-        val tags=if(file.extension.equals("flac",true)) runCatching{readFlacTags(absolute)}.getOrDefault(emptyMap()) else emptyMap()
+        val tags=if(file.extension.equals("flac",true))runCatching{readFlacTags(absolute)}.getOrDefault(emptyMap())
+            else LocalMusicTags.read(absolute,file.extension)
         val artist=tags["ARTIST"].orEmpty().filter(String::isNotBlank).distinct().joinToString(" / ")
         return Track(id="local_$id",title=tags["TITLE"]?.firstOrNull().orEmpty().ifBlank { file.nameWithoutExtension },
             artist=artist.ifBlank{"本地音乐"},album=tags["ALBUM"]?.firstOrNull().orEmpty(),
-            source=MusicSource.LOCAL,localUri=absolute.toString(),artistNames=ArtistParser.extractArtists(artist))
+            source=MusicSource.LOCAL,localUri=absolute.toString(),artistNames=ArtistParser.extractArtists(artist),
+            coverUrl=if(file.extension.lowercase() in setOf("flac","mp3","m4a"))"local-audio:local_"+id else null)
     }
 
     private fun readFlacTags(file:Path):Map<String,List<String>> = DataInputStream(

@@ -359,7 +359,7 @@ fun main(args: Array<String>) {
         """.trimIndent(),setOf(host))
         try {
             runBlocking {
-                DesktopDownloads(root,scripts={listOf(script)},fetch={_,cache->
+                DesktopDownloads(root,scripts={listOf(script)},fetch={_,cache,_->
                     Files.copy(audio,cache.resolve("staged-synthetic.audio"))
                 },resolver=DesktopSourceFallback(DesktopScriptRuntime())).use { downloads->
                     downloads.enqueue(track,AudioQuality.FLAC).join()
@@ -476,6 +476,7 @@ fun main(args: Array<String>) {
     }
     val sources = runCatching { host?.sourceLibrary }.getOrNull()
     val store=runCatching { host?.playbackStore }.getOrNull()
+    val rangeCache=runCatching{host?.audioRangeCache}.getOrNull()
     val downloads=runCatching { host?.downloads }.getOrNull()
     val mobilePlayerCatalogue=if(bench==null)MobilePublicCatalogue() else null
     val session=DesktopSession(silent=bench!=null, store=store,offline={ downloads?.available(it) },
@@ -491,7 +492,7 @@ fun main(args: Array<String>) {
             sources?.let { DesktopSourceHttp.stageApprovedAudio(uri,setOf(uri.host.lowercase(java.util.Locale.ROOT)),it.staged) }
         },scripts={if(benchmarkSource!=null) listOf(benchmarkSource) else sources?.active().orEmpty()},
         range={candidate ->
-            if(bench==null) DesktopSourceHttp.range(candidate)
+            if(bench==null) DesktopSourceHttp.range(candidate,rangeCache)
             else if(benchmarkRange!=null && candidate.uri.host=="audio.synthetic.example")
                 DesktopAudioRanges.probe(benchmarkRange,"http://127.0.0.1:19529/silent.flac".toHttpUrl())
             else null
@@ -691,6 +692,8 @@ fun main(args: Array<String>) {
     var storageBusy by remember {mutableStateOf(false)}
     var stagingBytes by remember {mutableStateOf(0L)}
     var artworkBytes by remember {mutableStateOf(0)}
+    var rangedCacheBytes by remember {mutableStateOf(0L)}
+    var publicArtworkDiskBytes by remember {mutableStateOf(0L)}
     fun sizeLabel(bytes:Long)=com.lxpure.music.core.musicsdk.FormatUtils.formatSize(bytes)
     var costProbe by remember {mutableStateOf<DesktopNetworkCost.Probe?>(null)}
     var costReady by remember {mutableStateOf(false)}
@@ -727,17 +730,25 @@ fun main(args: Array<String>) {
     val cloud by (syncHost?.ledger?.view?:empty).collectAsState()
     val activeSources=remember(sources){sources?.sources?:MutableStateFlow(emptyList())}
     val sourcesState by activeSources.collectAsState()
-    val artwork=remember(sourcesState) {
-        DesktopArtworkCache(sourcesState.filter{it.enabled}.flatMap { it.hosts }.toSet()+
-            if(proofPane==null)setOf("y.gtimg.cn","qpic.y.qq.com","p3-luna.douyinpic.com","p6-luna.douyinpic.com",
-                 "p1.music.126.net","p2.music.126.net","p3.music.126.net","p4.music.126.net",
-                "img1.kuwo.cn","img2.kuwo.cn","img3.kuwo.cn","img4.kuwo.cn","kwimg1.kuwo.cn","kwimg2.kuwo.cn",
-                "kwimg3.kuwo.cn","kwimg4.kuwo.cn") else emptySet())
+    val localArtworkPaths=remember(localTracks) {
+        localTracks.filter(Track::isLocal).mapNotNull { track ->
+            runCatching{track.localUri?.let{track.id to Path.of(it)}}.getOrNull()
+        }.toMap()
+    }
+    val artwork=remember(sourcesState,localArtworkPaths) {
+        val official=if(proofPane==null)setOf("y.gtimg.cn","qpic.y.qq.com","p3-luna.douyinpic.com","p6-luna.douyinpic.com",
+            "p1.music.126.net","p2.music.126.net","p3.music.126.net","p4.music.126.net",
+            "img1.kuwo.cn","img2.kuwo.cn","img3.kuwo.cn","img4.kuwo.cn","kwimg1.kuwo.cn","kwimg2.kuwo.cn",
+            "kwimg3.kuwo.cn","kwimg4.kuwo.cn") else emptySet()
+        DesktopArtworkCache(sourcesState.filter{it.enabled}.flatMap{it.hosts}.toSet()+official,
+            official,runCatching{syncHost?.publicArtworkTransport}.getOrNull(),localFile=localArtworkPaths::get)
     }
     LaunchedEffect(settings,sources,artwork) {
         if(settings) {
             artworkBytes=artwork.estimatedCacheBytes()
+            publicArtworkDiskBytes=withContext(Dispatchers.IO){runCatching{syncHost?.publicArtworkBytes()?:0L}.getOrDefault(0L)}
             stagingBytes=sources?.let { entry -> runCatching {session.inspectTemporaryAudio(entry.staged).bytes}.getOrDefault(0L) }?:0L
+            rangedCacheBytes=withContext(Dispatchers.IO){runCatching{syncHost?.audioRangeCache?.bytes()?:0L}.getOrDefault(0L)}
         }
     }
     fun clearTemporaryStorage() {
@@ -745,6 +756,10 @@ fun main(args: Array<String>) {
         storageBusy=true
         pending.launch {
             val stats=sources?.let { entry -> runCatching {session.inspectTemporaryAudio(entry.staged,clear=true)}.getOrNull() }
+            val freedPages=withContext(Dispatchers.IO){runCatching{syncHost?.audioRangeCache?.clear()?:0L}.getOrNull()}
+            rangedCacheBytes=withContext(Dispatchers.IO){runCatching{syncHost?.audioRangeCache?.bytes()?:0L}.getOrDefault(0L)}
+            val freedImages=withContext(Dispatchers.IO){runCatching{syncHost?.clearPublicArtwork()?:0L}.getOrNull()}
+            publicArtworkDiskBytes=withContext(Dispatchers.IO){runCatching{syncHost?.publicArtworkBytes()?:0L}.getOrDefault(0L)}
             artwork.clearCache()
             artworkBytes=0
             if(stats!=null) stagingBytes=stats.bytes
@@ -752,7 +767,8 @@ fun main(args: Array<String>) {
             alert=when {
                 sources!=null && stats==null -> "已清理封面缓存，暂时无法读取临时音频目录。"
                 (stats?.failed?:0)>0 -> "已清理可用缓存，仍有临时文件未能移除。正在播放和离线下载未动。"
-                (stats?.removed?:0)>0 -> "已清理 ${sizeLabel(requireNotNull(stats).freed)} 临时文件；正在播放和离线下载未动。"
+                freedPages==null || freedImages==null -> "已清理可用缓存，部分播放或封面缓存暂不可访问。"
+                (stats?.removed?:0)>0 || freedPages+freedImages>0L -> "已清理 ${sizeLabel((stats?.freed?:0L)+freedPages+freedImages)} 临时文件；正在播放和离线下载未动。"
                 else -> "已清理封面缓存；没有需要清理的闲置音频。"
             }
         }
@@ -1042,7 +1058,7 @@ fun main(args: Array<String>) {
                     settings=AppSettings(preferredQuality=preference,autoFallbackSource=profile.automaticCrossPlatform,
                         themeMode=mode,fluidAmbientBackground=profile.animatedCover,showTranslationLyrics=profile.showLyricTranslation,
                         wifiOnlyHighQuality=profile.meteredDataSaver,disableAutoPlayOnLaunch=profile.noAutoStart),
-                    sources=playerSources,downloadedBytes=offlineSize,cacheBytes=stagingBytes+artworkBytes.toLong(),
+                    sources=playerSources,downloadedBytes=offlineSize,cacheBytes=stagingBytes+rangedCacheBytes+publicArtworkDiskBytes+artworkBytes.toLong(),
                     bottomPadding=14.dp,onBack={selectDestination(DesktopDestination.Library)},
                     onOpenSourceManager={if(sources!=null)selectDestination(DesktopDestination.Sources)
                         else alert="本机音源管理暂不可用。"},

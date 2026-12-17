@@ -27,12 +27,13 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 /** Requested downloads only; bounded, single-writer, separate from the temporary playback file. */
 internal class DesktopDownloads(
     profile:Path,
     private val scripts:()->List<DesktopScript>,
-    private val fetch:suspend (ScriptCandidate,Path)->Path?={candidate,root->DesktopSourceHttp.stage(candidate,root)},
+    private val fetch:suspend (ScriptCandidate,Path,(Long,Long?)->Unit)->Path?={c,root,onBytes->DesktopSourceHttp.stage(c,root,onBytes)},
     private val resolver:DesktopSourceFallback=DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ):AutoCloseable {
     private val root=privateRoot(profile)
@@ -41,6 +42,7 @@ internal class DesktopDownloads(
     private val index=root.resolve("downloads.v1.protected")
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private val operation=Mutex()
+    private val activeJobs=ConcurrentHashMap<String,Job>()
     private val json=Json {ignoreUnknownKeys=true}
     private var done=load()
     private val state=MutableStateFlow(done.map(::display))
@@ -62,13 +64,10 @@ internal class DesktopDownloads(
     }?.filePath?.let { Path.of(it) }?.takeIf { Files.isRegularFile(it,NOFOLLOW_LINKS) }
 
     fun enqueue(track:Track,quality:AudioQuality,allowAlternates:Boolean=true):Job {
-        if(track.isLocal || available(track)!=null ||
-            state.value.any { it.trackId==track.id && it.status in listOf(DownloadStatus.QUEUED,DownloadStatus.DOWNLOADING) }) {
-            return completedJob()
-        }
+        if(track.isLocal || available(track)!=null)return completedJob()
+        activeJobs[track.id]?.let{return it}
         val jobRecord=DownloadRecord(track.id,track,quality,DownloadStatus.QUEUED,0f,null,0,null,System.currentTimeMillis())
-        update(jobRecord)
-        return scope.launch {
+        val job=scope.launch(start=CoroutineStart.LAZY) {
             operation.withLock {
                 update(jobRecord.copy(status=DownloadStatus.DOWNLOADING))
                 var staged:Path?=null
@@ -76,7 +75,19 @@ internal class DesktopDownloads(
                 try {
                     check(done.size<maxCount && done.sumOf { it.size } < maxBytes) { "离线空间已满，请先移除旧下载。" }
                     val resolved=resolver.firstPlayable(track,quality,scripts(),allowAlternates=allowAlternates) { candidate ->
-                        val path=try {fetch(candidate,cache)} catch(cancel:CancellationException) {throw cancel}
+                        val loading=jobRecord.copy(status=DownloadStatus.DOWNLOADING,quality=candidate.quality)
+                        update(loading)
+                        val path=try {fetch(candidate,cache){transferred,expected->
+                            if(transferred>=0) {
+                                val progress=if(expected!=null && expected>0)
+                                    (transferred.toDouble()/expected).coerceIn(0.0,0.99).toFloat() else 0f
+                                state.update { rows -> rows.map { row ->
+                                    if(row.trackId==track.id && row.status==DownloadStatus.DOWNLOADING)
+                                        loading.copy(progress=progress,totalBytes=expected?:0L,transferredBytes=transferred)
+                                    else row
+                                }}
+                            }
+                        }} catch(cancel:CancellationException) {throw cancel}
                         catch (_:Exception) {null} ?: return@firstPlayable null
                         val length=runCatching {
                             NativeSoundEngine(silent=true).use { decoder -> decoder.open(path) }
@@ -110,11 +121,27 @@ internal class DesktopDownloads(
                 }
             }
         }
+        val previous=activeJobs.putIfAbsent(track.id,job)
+        if(previous!=null) {
+            job.cancel()
+            return previous
+        }
+        update(jobRecord)
+        job.invokeOnCompletion { reason->
+            if(activeJobs.remove(track.id,job) && reason is CancellationException) {
+                state.update { rows -> rows.filterNot { record ->
+                    record.trackId==track.id && record.status in setOf(DownloadStatus.QUEUED,DownloadStatus.DOWNLOADING)
+                }}
+            }
+        }
+        job.start()
+        return job
     }
 
-    fun remove(id:String,currentlyPlaying: Boolean):Job = scope.launch {
+    fun remove(id:String,currentlyPlaying:Boolean):Job=scope.launch {
+        if(currentlyPlaying)return@launch
+        activeJobs[id]?.cancelAndJoin()
         operation.withLock {
-            if(currentlyPlaying) return@withLock
             val previous=done.find { it.track.id==id }
             val path=previous?.let(::path)
             // Do not hide an in-use file that Windows would not let us remove.

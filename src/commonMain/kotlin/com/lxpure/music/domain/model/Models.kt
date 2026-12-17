@@ -298,7 +298,8 @@ data class DownloadRecord(
     val filePath: String?,
     val totalBytes: Long,
     val errorMessage: String?,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val transferredBytes:Long=0L
 )
 
 data class AppSettings(
