@@ -1,6 +1,8 @@
 package com.lxpure.desktop
 
 import com.lxpure.music.core.musicsdk.LrcParser
+import com.lxpure.music.core.musicsdk.MobilePlaylistDetail
+import com.lxpure.music.domain.model.ParsedLyrics
 import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.core.player.QueueNavigationOutcome
@@ -49,6 +51,8 @@ internal class DesktopSession(
     private val networkStage:suspend (URI)->Path?={null},
     private val networkLyrics:(URI)->String?=DesktopSourceHttp::readUserPlaylistLyrics,
     private val sourceCandidateTimeoutMs:Long=5000L,
+    private val nativeLyricLookup: suspend (Track)->ParsedLyrics = {ParsedLyrics()},
+    private val dynamicLookup: suspend (Track,Set<String>)->List<Track> = { _,_->emptyList() },
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
     private val engine = NativeSoundEngine(silent)
@@ -104,7 +108,7 @@ internal class DesktopSession(
     private val _quality = MutableStateFlow(initial.quality)
     val preferredQuality = _quality.asStateFlow()
     private fun releaseAudio() {
-        lyricWorker?.cancel();lyricWorker=null
+        lyricWorker?.cancel();lyricWorker=null;activeLyricTrack=null
         activeRanges?.close()
         engine.unload()
         activeRanges=null
@@ -198,21 +202,29 @@ internal class DesktopSession(
         stored.update { it.copy(onlineLyrics=enabled) }
         val current=_state.value
         if(current.currentTrack?.source==MusicSource.HTTPS) { persistLocked();return@withLock }
-        if(!enabled) {
-            lyricWorker?.cancel();lyricWorker=null
-            if(current.currentTrack?.isLocal==false) _state.update { it.copy(lyrics=LrcParser.parse(null,null)) }
-        } else if(current.isPlaying && current.activeProviderName!="离线下载") {
-            current.currentTrack?.takeUnless(Track::isLocal)?.let(::requestLyrics)
+        if(current.isPlaying && current.activeProviderName!="离线下载") {
+            if(!enabled && current.currentTrack?.isLocal==false)
+                _state.update { it.copy(lyrics=ParsedLyrics()) }
+            current.currentTrack?.takeUnless(Track::isLocal)?.let { requestLyrics(it,activeLyricTrack) }
         }
         persistLocked()
     } }
-    private fun requestLyrics(track:Track) {
-        if(track.isLocal || track.source==MusicSource.HTTPS || !stored.value.onlineLyrics)return
+    private var activeLyricTrack:Track?=null
+    private fun requestLyrics(track:Track,resolvedTrack:Track?=null) {
+        if(track.isLocal || track.source==MusicSource.HTTPS)return
+        activeLyricTrack=resolvedTrack
         lyricWorker?.cancel()
         lyricWorker=scope.launch {
-            val ready=lyricLookup.lookup(track) ?: return@launch
+            // Android's direct/original-before-resolved-and-alternates ordering.
+            val native=(listOfNotNull(track,resolvedTrack)+track.alternates)
+                .filter {it.source in setOf(MusicSource.WY,MusicSource.SODA) && !it.isLocal && it.songmid.isNotBlank()}
+                .distinctBy{it.source to it.songmid}
+                .firstNotNullOfOrNull { nativeLyricLookup(it).takeUnless(ParsedLyrics::isEmpty) }
+            val ready=native?:if(stored.value.onlineLyrics)lyricLookup.lookup(track) else null
+            if(ready==null)return@launch
             guard.withLock {
-                if(_state.value.currentTrack?.id==track.id && stored.value.onlineLyrics) _state.update { it.copy(lyrics=ready) }
+                if(_state.value.currentTrack?.id==track.id && (native!=null || stored.value.onlineLyrics))
+                    _state.update { it.copy(lyrics=ready) }
             }
         }
     }
@@ -294,6 +306,25 @@ internal class DesktopSession(
             _localSongs.value=songs
             stored.value=updated
             true
+        }
+    }
+    /** Qishui is not representable in the official LX sync protocol; store only private metadata. */
+    suspend fun savePrivateCataloguePlaylist(detail:MobilePlaylistDetail,chart:Boolean):String?=withContext(Dispatchers.IO) {
+        guard.withLock {
+            val target=writableStore?:error("本机音乐库无法安全保存。")
+            require(detail.playlist.source==MusicSource.SODA && !detail.hasMore)
+            val id=(if(chart)"soda_chart_" else "soda_")+detail.playlist.id
+            val local=snapshot()
+            if(local.localPlaylists.any{it.id==id})return@withLock null
+            require(local.localPlaylists.size<MAX_LOCAL_PLAYLISTS) {"本机歌单已经达到上限。"}
+            val rows=detail.tracks
+            val title=detail.playlist.name.filterNot(Char::isISOControl).trim().take(100)
+            val playlist=DesktopLocalPlaylist(id,title,rows.map(Track::id),rows,detail.playlist.coverUrl)
+                .valid()?:error("汽水音乐没有返回可完整保存的曲目。")
+            val updated=local.copy(localPlaylists=local.localPlaylists+playlist)
+            target.save(updated)
+            stored.value=updated
+            id
         }
     }
     suspend fun removeLocalPlaylist(id:String):Boolean=withContext(Dispatchers.IO) {
@@ -609,7 +640,8 @@ internal class DesktopSession(
             val crossPlatform=stored.value.automaticCrossPlatform
             val linked=if(crossPlatform) (song.alternates+alternateLookup(song)).distinctBy(Track::id) else emptyList()
             val resolved=fallback.firstPlayable(song.copy(alternates=linked),_quality.value,active,
-                allowAlternates=crossPlatform,preferredSourceId=prefer) { candidate ->
+                allowAlternates=crossPlatform,preferredSourceId=prefer,
+                discoverAlternates={codes->dynamicLookup(song,codes)}) { candidate ->
                 acceptBoundedSource(candidate,play,resume,if(active.size>1)sourceCandidateTimeoutMs else 30_000L)
             } ?: error("所有已授权音源都没能播放这首歌；可检查域名权限、脚本或音质。")
             playable=true
@@ -626,7 +658,7 @@ internal class DesktopSession(
             }
             if(play) {
                 rememberCurrent()
-                requestLyrics(song.copy(durationMs=resolved.duration))
+                requestLyrics(song.copy(durationMs=resolved.duration),resolved.candidate.track)
             }
             persistLocked()
         } catch (cancel:CancellationException) {

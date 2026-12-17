@@ -18,9 +18,10 @@ import com.lxpure.music.domain.model.UserApiSource
 import java.util.Locale
 
 @Serializable internal data class StoredSource(
-    val name: String, val code: String, val hosts: Set<String>, val enabled: Boolean = true
+    val name: String, val code: String, val hosts: Set<String>, val enabled: Boolean = true,
+    val sourceUrl:String?=null, val stableId:String?=null
 ) {
-    val script by lazy { DesktopScript(name, code, hosts) }
+    val script by lazy { DesktopScript(name, code, hosts,stableId) }
 }
 internal data class PendingSource(val name: String, val version: String, val raw: String)
 internal class DesktopSourceLibrary(profile: Path) {
@@ -78,17 +79,51 @@ internal class DesktopSourceLibrary(profile: Path) {
         return PendingSource(meta.name.take(60),meta.version.take(24),normalized)
     }
 
-    @Synchronized fun import(items:List<PendingSource>,hosts:Set<String>,activate:Boolean=true):Int {
+    @Synchronized fun import(items:List<PendingSource>,hosts:Set<String>,activate:Boolean=true,
+        sourceUrl:String?=null):Int {
+        val boundUrl=sourceUrl?.let {desktopScriptImportAddress(it).toASCIIString()}
         require(items.isNotEmpty() && items.size<=30) {"一次最多导入 30 个音源。"}
         require((hosts.isNotEmpty() || !activate) && hosts.size<=24 && hosts.all(::admissibleHost)) {
             "请明确授权音源能访问的 HTTPS 域名。"
         }
         val prior=state.value
-        val incoming=items.map { first -> StoredSource(first.name,first.raw,hosts,activate) }.distinctBy { it.script.id }
-            .filter { item -> prior.none { it.script.id==item.script.id } }
+        val prepared=items.map { first -> StoredSource(first.name,first.raw,hosts,activate,boundUrl) }
+            .distinctBy { it.script.contentId }
+        val hashes=prepared.map {it.script.contentId}.toSet()
+        val incoming=prepared.filter { item -> prior.none { it.script.contentId==item.script.contentId } }
         require(prior.size+incoming.size<=30) {"最多保存 30 个音源。"}
-        if(incoming.isNotEmpty()) save(prior+incoming)
+        // Old imports can acquire their missing update link when the user pastes it again.
+        // Do not silently replace an existing update link or remove an existing authorization.
+        val rebound=prior.map { item ->
+            if(item.script.contentId !in hashes) item else item.copy(
+                sourceUrl=item.sourceUrl?:boundUrl,
+                enabled=item.enabled || activate,
+                hosts=if(activate && !item.enabled)hosts else item.hosts
+            )
+        }
+        if(incoming.isNotEmpty() || rebound!=prior) save(rebound+incoming)
         return incoming.size
+    }
+    @Synchronized fun replaceFromUpdate(original:StoredSource,downloaded:List<PendingSource>):Boolean {
+        val entries=state.value.toMutableList()
+        val index=entries.indexOfFirst{it.script.id==original.script.id}
+        require(index>=0) {"该音源已被移除。"}
+        val live=entries[index]
+        require(live.sourceUrl==original.sourceUrl && live.code==original.code) {"音源已发生变化，请重新检查。"}
+        val eligible=if(downloaded.size==1)downloaded.single()
+        else {
+            val expected=LxScriptParser.parse(live.code,live.name).id
+            downloaded.filter {LxScriptParser.parse(it.raw,it.name).id==expected}.singleOrNull()
+                ?:error("更新包中没有唯一对应的脚本，未替换现有音源。")
+        }
+        if(LxScriptParser.normalizeScript(live.code).trim()==eligible.raw.trim())return false
+        val candidate=live.copy(name=eligible.name,code=eligible.raw,stableId=live.script.id)
+        require(entries.none {it.script.id!=live.script.id && it.script.contentId==candidate.script.contentId}) {
+            "相同脚本已经保存在另一个音源中，未替换现有音源。"
+        }
+        entries[index]=candidate
+        save(entries)
+        return true
     }
     @Synchronized fun order(id: String, delta: Int) {
         val list=state.value.toMutableList()

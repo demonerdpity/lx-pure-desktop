@@ -40,6 +40,7 @@ import java.awt.Frame
     val linkImport=remember(library){DesktopScriptLinkImport(library)}
     val scope=rememberCoroutineScope()
     var pending by remember { mutableStateOf<List<PendingSource>?>(null) }
+    var pendingAddress by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<StoredSource?>(null) }
     var showPaste by remember { mutableStateOf(false) }
     var paste by remember { mutableStateOf("") }
@@ -52,6 +53,12 @@ import java.awt.Frame
     var allowed by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
+    fun prepare(result:List<PendingSource>,address:String?=null) {
+        pendingAddress=address
+        allowed=DesktopSourceLibrary.suggestHosts(result).joinToString(", ")
+        pending=result
+    }
+
     fun action(fn:()->Unit) {
         scope.launch {
             if(saving) return@launch
@@ -76,7 +83,7 @@ import java.awt.Frame
                             .files.firstOrNull()?.toPath()
                         if(path!=null) scope.launch {
                             val result=withContext(Dispatchers.IO) { runCatching { library.read(path) } }
-                            result.onSuccess { allowed="";pending=it }.onFailure { message=it.message ?: "文件解析失败。" }
+                            result.onSuccess { prepare(it) }.onFailure { message=it.message ?: "文件解析失败。" }
                         }
                     },enabled=!saving) { Icon(Icons.Rounded.FolderOpen,null);Spacer(Modifier.width(8.dp));Text("从文件导入") }
                     TextButton({paste="";showPaste=true},enabled=!saving) {
@@ -88,6 +95,16 @@ import java.awt.Frame
                     TextButton({export=emptySet()},enabled=entries.isNotEmpty() && !saving) {
                         Icon(Icons.Rounded.IosShare,null);Spacer(Modifier.width(8.dp));Text("导出")
                     }
+                    TextButton({
+                        scope.launch {
+                            saving=true
+                            val result=withContext(Dispatchers.IO){runCatching{linkImport.refreshAll()}}
+                            saving=false
+                            result.onSuccess { summary->
+                                message="更新 ${summary.updated} 个 · 已最新 ${summary.current} 个 · 失败 ${summary.failed} 个 · 跳过本地 ${summary.localOnly} 个。"
+                            }.onFailure {message=it.message?:"无法检查更新。"}
+                        }
+                    },enabled=!saving && entries.any {it.sourceUrl!=null}) {Text("全部更新")}
                 }
             }
         }
@@ -114,6 +131,15 @@ import java.awt.Frame
                             TextButton({editHosts=source.hosts.joinToString(", ");editing=source},enabled=!saving) {
                                 Text("配置域名")
                             }
+                            if(source.sourceUrl!=null)TextButton({
+                                scope.launch {
+                                    saving=true
+                                    val result=withContext(Dispatchers.IO){runCatching{linkImport.refresh(source)}}
+                                    saving=false
+                                    result.onSuccess {message=if(it)"已更新 ${source.name}。" else "已经是最新版本。"}
+                                        .onFailure {message=it.message?:"没有更新音源。"}
+                                }
+                            },enabled=!saving){Text("检查更新")}
                             IconButton({action { library.order(source.script.id,-1) }},enabled=!saving && i>0) {
                                 Icon(Icons.Rounded.ArrowUpward,"提高优先级")
                             }
@@ -134,7 +160,7 @@ import java.awt.Frame
             val raw=paste
             scope.launch {
                 val result=withContext(Dispatchers.IO) { runCatching { library.parse(raw) } }
-                result.onSuccess { allowed="";pending=it;showPaste=false;paste="" }
+                result.onSuccess { prepare(it);showPaste=false;paste="" }
                     .onFailure { message=it.message ?: "脚本解析失败。" }
             }
         },enabled=paste.isNotBlank()){Text("下一步")}},
@@ -142,7 +168,7 @@ import java.awt.Frame
     )
     if(showUrl) AlertDialog(onDismissRequest={if(!saving)showUrl=false},title={Text("从链接导入音源")},
         text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
-            Text("粘贴 HTTPS 脚本或音源包链接，轻雪直接下载并导入。新音源先停用，不会自动运行。")
+            Text("粘贴 HTTPS 脚本或音源包链接。轻雪会直接读取并保留链接，方便下次检查更新。")
             OutlinedTextField(remote,{if(it.length<=2048){remote=it;linkError=null}},singleLine=true,
                 label={Text("HTTPS 音源链接")},modifier=Modifier.fillMaxWidth(),isError=linkError!=null,enabled=!saving)
             linkError?.let { Text(it,color=colors.danger) }
@@ -151,15 +177,14 @@ import java.awt.Frame
             scope.launch {
                 if(saving)return@launch
                 saving=true;linkError=null
-                val result=withContext(Dispatchers.IO) {runCatching { linkImport.addDisabled(url) }}
+                val result=withContext(Dispatchers.IO) {runCatching { linkImport.prepare(url) }}
                 saving=false
-                result.onSuccess { receipt ->
+                result.onSuccess { proposal ->
                     showUrl=false;remote=""
-                    message=if(receipt.saved==0) "这些音源已在列表中。"
-                        else "已从链接导入 ${receipt.saved} 个音源。首次保存为停用，可在列表里配置域名并启用。"
+                    prepare(proposal.entries,proposal.address)
                 }.onFailure {linkError=it.message?:"未读到音源。"}
             }
-        },enabled=!saving && remote.isNotBlank()){Text(if(saving)"正在导入…" else "导入")}},
+        },enabled=!saving && remote.isNotBlank()){Text(if(saving)"正在读取…" else "读取链接")}},
         dismissButton={TextButton({showUrl=false},enabled=!saving){Text("取消")}})
     export?.let { checked ->
         AlertDialog(onDismissRequest={if(!saving)export=null},title={Text("导出音源包")},
@@ -187,13 +212,13 @@ import java.awt.Frame
             dismissButton={TextButton({export=null},enabled=!saving){Text("取消")}})
     }
     pending?.let { items ->
-        val suggested=remember(items){DesktopSourceLibrary.suggestHosts(items)}
         fun commit(activate:Boolean) {
             val domains=allowed
+            val originalAddress=pendingAddress
             scope.launch {
                 saving=true
                 val result=withContext(Dispatchers.IO) { runCatching {
-                    library.import(items,if(activate)DesktopSourceLibrary.parseHosts(domains) else emptySet(),activate)
+                    library.import(items,if(activate)DesktopSourceLibrary.parseHosts(domains) else emptySet(),activate,originalAddress)
                 } }
                 saving=false
                 result.onSuccess { imported ->
@@ -210,16 +235,14 @@ import java.awt.Frame
             text={Column(Modifier.heightIn(max=386.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                 Text(items.take(5).joinToString("、") { it.name }+(if(items.size>5)" 等 ${items.size} 个音源" else ""))
                 Text("可先保存为停用。要播放时，只授权你信任且有权使用的域名；脚本不能访问本地文件或未授权地址。")
-                if(suggested.isNotEmpty()) TextButton({
-                    allowed=suggested.joinToString(", ")
-                }){Text("填入脚本内检测到的候选域名")}
+                if(allowed.isNotBlank())Text("下方为脚本文本中的候选域名。请删除不信任的域名再授权。",color=colors.textSecondary)
                 OutlinedTextField(allowed,{if(it.length<=4000)allowed=it},label={
                     Text("HTTPS 域名（用逗号或换行分隔）")
                 },leadingIcon={Icon(Icons.Rounded.Link,null)},maxLines=4)
             }},
             confirmButton={FlowRow(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                 TextButton({commit(activate=false)},enabled=!saving){Text("先保存为停用")}
-                TextButton({commit(activate=true)},enabled=!saving && allowed.isNotBlank()){Text("授权并启用")}
+                TextButton({commit(activate=true)},enabled=!saving && allowed.isNotBlank()){Text("导入并启用")}
             }},
             dismissButton={TextButton({pending=null},enabled=!saving){Text("取消")}}
         )

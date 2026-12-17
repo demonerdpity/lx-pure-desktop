@@ -4,7 +4,7 @@ import com.lxpure.music.domain.model.MusicSource
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-internal data class RecognizedPlaylistShare(val site:MusicSource,val page:String,val qqId:Long?=null)
+internal data class RecognizedPlaylistShare(val site:MusicSource,val page:String,val qqId:Long?=null,val remoteId:String?=qqId?.toString())
 internal data class OfficialDiscoverPage(val site:MusicSource,val name:String,val page:String)
 
 // Fixed public web entries, not reverse-engineered catalogue endpoints. System browser, only when clicked.
@@ -32,7 +32,13 @@ internal fun recognizePlaylistShare(raw:String):RecognizedPlaylistShare? {
             return@mapNotNull null
         when(url.host) {
             "i2.y.qq.com","y.qq.com" -> {
-                val id=QqPersonalCatalog.playlistId(url.toString()) ?:return@mapNotNull null
+                val path=url.pathSegments
+                val pathId=if(path.size>=2 && path[path.lastIndex-1].lowercase() in setOf("playlist","playsquare"))
+                    path.last().removeSuffix(".html").asPlaylistId() else null
+                val queryIds=if(path.any {it.lowercase() in setOf("playlist","playsquare")})
+                    listOf("id","tid","disstid").mapNotNull(url::numericalParameter) else emptyList()
+                val id=(listOfNotNull(pathId)+queryIds).distinct().singleOrNull()?.toLongOrNull()
+                    ?:return@mapNotNull null
                 RecognizedPlaylistShare(MusicSource.TX,"https://i2.y.qq.com/a/playlist/$id",id)
             }
             "music.163.com","y.music.163.com" -> {
@@ -42,7 +48,7 @@ internal fun recognizePlaylistShare(raw:String):RecognizedPlaylistShare? {
                         ?.let { ("https://music.163.com"+it).toHttpUrlOrNull()?.numericalParameter("id") }
                     else -> null
                 }?:return@mapNotNull null
-                RecognizedPlaylistShare(MusicSource.WY,"https://music.163.com/#/playlist?id=$id")
+                RecognizedPlaylistShare(MusicSource.WY,"https://music.163.com/#/playlist?id=$id",remoteId=id)
             }
             "www.kuwo.cn","kuwo.cn","m.kuwo.cn" -> {
                 val id=if(url.pathSegments.size==2 && url.pathSegments.first()=="playlist_detail")

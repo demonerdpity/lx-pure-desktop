@@ -13,6 +13,8 @@ internal sealed interface DesktopScriptResponse {
 }
 internal data class DesktopScriptDownload(val text:String,val origin:URI)
 internal data class DesktopScriptImportReceipt(val matched:Int,val saved:Int,val originHost:String)
+internal data class DesktopScriptLinkProposal(val entries:List<PendingSource>,val address:String,val originHost:String)
+internal data class DesktopScriptUpdateSummary(val updated:Int,val current:Int,val failed:Int,val localOnly:Int)
 
 /**
  * The UI and the installed-app proof share this complete link-to-library entry point.
@@ -22,10 +24,33 @@ internal class DesktopScriptLinkImport(
     private val library:DesktopSourceLibrary,
     private val load:(String)->DesktopScriptDownload=DesktopSourceHttp::fetchUserChosenScript
 ) {
+    fun prepare(address:String):DesktopScriptLinkProposal {
+        val original=desktopScriptImportAddress(address).toASCIIString()
+        val file=load(original)
+        return DesktopScriptLinkProposal(library.parse(file.text),original,file.origin.host)
+    }
     fun addDisabled(address:String):DesktopScriptImportReceipt {
-        val file=load(address)
-        val entries=library.parse(file.text)
-        return DesktopScriptImportReceipt(entries.size,library.import(entries,emptySet(),activate=false),file.origin.host)
+        val found=prepare(address)
+        val count=library.import(found.entries,emptySet(),activate=false,sourceUrl=found.address)
+        return DesktopScriptImportReceipt(found.entries.size,count,found.originHost)
+    }
+    fun refresh(source:StoredSource):Boolean {
+        val address=source.sourceUrl?:error("该本地脚本未绑定在线更新链接。")
+        return library.replaceFromUpdate(source,prepare(address).entries)
+    }
+    fun refreshAll():DesktopScriptUpdateSummary {
+        val local=library.sources.value
+        val downloads=mutableMapOf<String,Result<List<PendingSource>>>()
+        var updated=0;var current=0;var failed=0;var localOnly=0
+        for(source in local) {
+            val address=source.sourceUrl
+            if(address==null){localOnly++;continue}
+            val found=downloads.getOrPut(address){runCatching{prepare(address).entries}}
+            found.mapCatching{library.replaceFromUpdate(source,it)}.fold(
+                onSuccess={if(it)updated++ else current++},
+                onFailure={failed++})
+        }
+        return DesktopScriptUpdateSummary(updated,current,failed,localOnly)
     }
 }
 

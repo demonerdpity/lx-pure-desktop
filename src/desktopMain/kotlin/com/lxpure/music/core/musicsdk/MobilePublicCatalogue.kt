@@ -1,0 +1,149 @@
+package com.lxpure.music.core.musicsdk
+
+import com.lxpure.music.core.musicsdk.LxTrackMatch.artistTokens
+import com.lxpure.music.core.musicsdk.LxTrackMatch.hasVariantMismatch
+import com.lxpure.music.core.musicsdk.LxTrackMatch.isTrackMatch
+import com.lxpure.music.core.musicsdk.LxTrackMatch.normalizeText
+import com.lxpure.music.core.musicsdk.LxTrackMatch.platformPriority
+import com.lxpure.music.core.musicsdk.LxTrackMatch.selectPrimaryAndAlternates
+import com.lxpure.music.domain.model.ArtistParser
+import com.lxpure.music.domain.model.LeaderboardItem
+import com.lxpure.music.domain.model.MusicSource
+import com.lxpure.music.domain.model.OnlinePlaylist
+import com.lxpure.music.domain.model.ParsedLyrics
+import com.lxpure.music.domain.model.Track
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlin.math.abs
+
+/** Mobile MusicAggregator behaviour, limited to providers with verified ordinary anonymous routes. */
+internal class MobilePublicCatalogue(private val transport:MobilePublicTransport=MobilePublicTransport()) {
+    val qq=MobilePublicQqProvider(transport)
+    val netEase=MobilePublicNetEaseProvider(transport)
+    val qishui=MobilePublicQishuiProvider(transport)
+    private val netEaseLyrics=MobilePublicNetEaseLyrics(transport)
+    suspend fun getDirectLyrics(track:Track):ParsedLyrics=when(track.source) {
+        MusicSource.WY -> netEaseLyrics.getLyric(track.songmid)
+        MusicSource.SODA -> qishui.getLyric(track.songmid)
+        else -> ParsedLyrics()
+    }
+    val availableDiscoverySources=setOf(MusicSource.WY,MusicSource.TX,MusicSource.SODA)
+    val supportedSearchSources=listOf(MusicSource.WY,MusicSource.TX)
+    fun getLeaderboards(source:MusicSource):List<LeaderboardItem> = when(source) {
+        MusicSource.WY -> netEase.leaderboards
+        MusicSource.TX -> qq.leaderboards
+        MusicSource.SODA -> qishui.leaderboards
+        else -> emptyList()
+    }
+    suspend fun getHotPlaylists(source:MusicSource):List<OnlinePlaylist> = when(source) {
+        MusicSource.WY -> netEase.getHotPlaylists()
+        MusicSource.TX -> qq.getHotPlaylists()
+        MusicSource.SODA -> qishui.getHotPlaylists()
+        else -> emptyList()
+    }
+    suspend fun getPlaylistDetail(source:MusicSource,id:String):MobilePlaylistDetail = when(source) {
+        MusicSource.WY -> netEase.getPlaylistDetail(id)
+        MusicSource.TX -> qq.getCompletePlaylist(id)
+        MusicSource.SODA -> qishui.getPlaylistDetail(id)
+        else -> error("这一平台没有可直接读取的公开歌单。")
+    }
+    suspend fun getLeaderboardDetail(board:LeaderboardItem):MobilePlaylistDetail =
+        when(board.source) {
+            MusicSource.TX -> qq.getLeaderboardDetail(board)
+            MusicSource.SODA -> qishui.getLeaderboardDetail(board)
+            MusicSource.WY -> netEase.getPlaylistDetail(board.bangId)
+            else -> error("这一平台没有可直接读取的公开榜单。")
+        }
+
+    suspend fun searchSinglePlatform(source:MusicSource,query:String,page:Int,limit:Int):List<Track> =
+        when(source) {
+            MusicSource.WY -> netEase.search(query,page,limit)
+            MusicSource.TX -> qq.search(query,page,limit)
+            else -> emptyList()
+        }
+
+    /**
+     * Queries WY, TX, KW, KG concurrently and deduplicates identical tracks while preserving
+     * alternate platform tracks on the primary item for instant silent fallback.
+     */
+    suspend fun searchAggregated(query: String, limitPerPlatform: Int = 15): List<Track> = coroutineScope {
+        val platforms = supportedSearchSources
+        if(platforms.size==1)return@coroutineScope searchSinglePlatform(platforms.single(),query,1,limitPerPlatform)
+        val batches = platforms.map { platform ->
+            async { suspendRunCatching { searchSinglePlatform(platform, query, 1, limitPerPlatform) }.getOrDefault(emptyList()) }
+        }.awaitAll()
+
+        // Interleave by rank so top matches from all platforms surface fairly
+        val interleaved = mutableListOf<Track>()
+        val maxLen = batches.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
+            batches.forEach { batch ->
+                if (i < batch.size) interleaved.add(batch[i])
+            }
+        }
+
+        // Group only truly equivalent cross-platform tracks (never collapsing distinct durations or same-platform tracks)
+        val groups = mutableListOf<MutableList<Track>>()
+        val keyBuckets = HashMap<String, MutableList<MutableList<Track>>>()
+
+        interleaved.forEach { track ->
+            val key = normalizeKey(track.title, track.artist)
+            val buckets = keyBuckets.getOrPut(key) { mutableListOf() }
+            val matchingGroup = buckets.firstOrNull { group ->
+                val head = group.first()
+                group.none { it.source == track.source } &&
+                    !hasVariantMismatch(head.title, track.title) &&
+                    (head.durationMs <= 0L || track.durationMs <= 0L || abs(head.durationMs - track.durationMs) <= 12_000L)
+            }
+            if (matchingGroup != null) {
+                matchingGroup.add(track)
+            } else {
+                val newGroup = mutableListOf(track)
+                buckets.add(newGroup)
+                groups.add(newGroup)
+            }
+        }
+
+        groups.map { group -> selectPrimaryAndAlternates(group) }
+    }
+
+    /**
+     * Searches other platforms for equivalent tracks to enable silent cross-platform fallback.
+     */
+    suspend fun findAlternativeTracks(track: Track, allowedPlatformCodes: Set<String>): List<Track> = coroutineScope {
+        val targetPlatforms = supportedSearchSources
+            .filter { it != track.source && it.code in allowedPlatformCodes }
+        if (targetPlatforms.isEmpty()) return@coroutineScope emptyList()
+
+        val fTitle = normalizeText(track.title)
+        if (fTitle.isEmpty()) return@coroutineScope emptyList()
+
+        val primaryArtist = ArtistParser.extractArtists(track).firstOrNull().orEmpty()
+        val query = "${track.title} $primaryArtist".trim()
+
+        val candidates = targetPlatforms.map { platform ->
+            async { suspendRunCatching { searchSinglePlatform(platform, query, 1, 10) }.getOrDefault(emptyList()) }
+        }.awaitAll().flatten()
+
+        candidates.filter { candidate ->
+            isTrackMatch(track, candidate)
+        }.sortedWith(
+            compareBy<Track> { if (normalizeText(it.title) == fTitle) 0 else 1 }
+                .thenByDescending { platformPriority(it.source) }
+                .thenBy { candidate ->
+                    if (track.durationMs > 0L && candidate.durationMs > 0L) {
+                        abs(track.durationMs - candidate.durationMs)
+                    } else {
+                        3000L
+                    }
+                }
+        )
+    }
+
+
+    private fun normalizeKey(title: String, artist: String):String {
+        val sortedArtists=artistTokens(artist).sorted().joinToString("_")
+        return "${normalizeText(title)}_$sortedArtists"
+    }
+}

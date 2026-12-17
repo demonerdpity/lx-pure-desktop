@@ -24,10 +24,20 @@ private val reservedNames=Regex("(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.
 private val localTrackId=Regex("local_[0-9a-f]{20}")
 
 @Serializable
-internal data class DesktopLocalPlaylist(val id:String,val title:String,val trackIds:List<String>) {
+internal data class DesktopLocalPlaylist(val id:String,val title:String,val trackIds:List<String>,
+    val publicTracks:List<Track> = emptyList(),val artwork:String?=null) {
+    val isPrivateCatalogue:Boolean get()=publicTracks.isNotEmpty()
     fun valid():DesktopLocalPlaylist? {
-        if(!id.matches(Regex("m3u_[0-9a-f]{24}")) || title.isBlank() ||
-            title.length>100 || title.any(Char::isISOControl)) return null
+        if(title.isBlank() || title.length>100 || title.any(Char::isISOControl)) return null
+        if(id.matches(Regex("soda_(?:chart_)?[1-9][0-9]{0,18}"))) {
+            if(publicTracks.isEmpty() || publicTracks.size>MAX_LOCAL_PLAYLIST_TRACKS ||
+                publicTracks.map(Track::id)!=trackIds || trackIds.toSet().size!=trackIds.size ||
+                publicTracks.any {it.source!=MusicSource.SODA || it.isLocal || it.localUri!=null ||
+                    !it.id.matches(Regex("soda_[1-9][0-9]{0,18}")) || it.id!="soda_"+it.songmid ||
+                    it.title.isBlank() || it.title.length>512})return null
+            return this
+        }
+        if(!id.matches(Regex("m3u_[0-9a-f]{24}")) || publicTracks.isNotEmpty())return null
         val rows=trackIds.filter(localTrackId::matches).distinct().take(MAX_LOCAL_PLAYLIST_TRACKS)
         return if(rows.isNotEmpty()) copy(trackIds=rows) else null
     }

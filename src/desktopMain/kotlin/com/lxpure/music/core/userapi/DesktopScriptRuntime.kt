@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import java.net.URI
 import java.net.URLDecoder
@@ -36,9 +37,12 @@ internal interface NativeScriptApi : Library {
 }
 
 /** Only hosts individually approved at import time; permission is per script, never global. */
-internal data class DesktopScript(val name: String, val code: String, val hosts: Set<String>) {
-    val id = java.security.MessageDigest.getInstance("SHA-256").digest(code.toByteArray())
+internal data class DesktopScript(
+    val name: String, val code: String, val hosts: Set<String>, private val storedId:String?=null
+) {
+    val contentId = java.security.MessageDigest.getInstance("SHA-256").digest(code.toByteArray())
         .joinToString("") { "%02x".format(it) }
+    val id=storedId?:contentId
 }
 internal fun interface ScriptRequest { fun request(source: DesktopScript, url: String, options: JsonObject): JsonObject }
 
@@ -198,39 +202,58 @@ internal data class ScriptCandidate(val source: DesktopScript, val track: Track,
 /**
  * Same LX request IDs/payload and descending quality order as Android. Desktop intentionally probes
  * scripts in priority order at a given quality rather than racing many HTTP requests while gaming.
- * Will only use pre-linked alternatives from caller; it does not silently select a different song.
+ * Like mobile, discovers authorized equivalent tracks only after primary and attached matches fail.
  */
 internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) {
     suspend fun <T : Any> firstPlayable(
         track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
-        preferredSourceId:String? = null, accept: suspend (ScriptCandidate) -> T?
+        preferredSourceId:String? = null, discoverAlternates: suspend (Set<String>)->List<Track> = {emptyList()},
+        accept: suspend (ScriptCandidate) -> T?
     ): T? = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
-        val scripts = ordered.take(20)
+        fun remaining()=18_000L-(System.nanoTime()-started)/1_000_000L
+        val scripts = ordered.take(30)
         val failed = mutableSetOf<String>()
-        val candidates = if (allowAlternates) listOf(track) + track.alternates.distinctBy { it.id }.take(8) else listOf(track)
+        val attached=if(allowAlternates)track.alternates.distinctBy(Track::id).take(8) else emptyList()
+        val candidates=listOf(track)+attached
         val preferredSources = scripts.filter { it.id==preferredSourceId }
         val others=scripts.filterNot { it.id==preferredSourceId }
         val bands=listOf(preferredSources,others).filter { it.isNotEmpty() }
-        for (candidate in candidates) for (band in bands) for (quality in AudioQuality.fallbackChain(preferred)) for (source in band) {
-            coroutineContext.ensureActive()
-            if (System.nanoTime() - started > 12_000_000_000L) return@withContext null
-            if (source.id in failed) continue
-            val result = try {
-                runtime.use(source) {
-                    val declared = supported()
-                    if (declared.isEmpty()) failed.add(source.id)
-                    val available = declared[candidate.source.code] ?: return@use null
-                    if (quality.lxType !in available && !(available.isEmpty() && quality == AudioQuality.Q128K)) return@use null
-                    musicUrl(candidate, quality)
-                }
-            } catch (stop: CancellationException) {
-                throw stop
-            } catch (_: Exception) {
-                failed.add(source.id); null
-            } ?: continue
-            accept(ScriptCandidate(source, candidate, quality, result))?.let { return@withContext it }
+        val platforms=mutableSetOf<String>()
+        suspend fun resolve(rows:List<Track>):T? {
+            for (candidate in rows) for (band in bands) for (quality in AudioQuality.fallbackChain(preferred)) for (source in band) {
+                coroutineContext.ensureActive()
+                if (remaining()<=0) return null
+                if (source.id in failed) continue
+                val result = try {
+                    runtime.use(source) {
+                        val declared = supported()
+                        if (declared.isEmpty()) failed.add(source.id)
+                        platforms.addAll(declared.keys)
+                        val available = declared[candidate.source.code] ?: return@use null
+                        if (quality.lxType !in available && !(available.isEmpty() && quality == AudioQuality.Q128K)) return@use null
+                        musicUrl(candidate, quality)
+                    }
+                } catch (stop: CancellationException) {
+                    throw stop
+                } catch (_: Exception) {
+                    failed.add(source.id); null
+                } ?: continue
+                accept(ScriptCandidate(source, candidate, quality, result))?.let { return it }
+            }
+            return null
         }
-        null
+
+        resolve(candidates)?.let {return@withContext it}
+        val supported=platforms.intersect(setOf("wy","tx","kw","kg"))
+        val remainingPlatforms=(supported-candidates.map {it.source.code}.toSet()).ifEmpty {supported}
+        val budget=remaining().coerceAtMost(3500)
+        if(!allowAlternates || budget<=0 || remainingPlatforms.isEmpty())return@withContext null
+        val alternate=withTimeoutOrNull(budget){discoverAlternates(remainingPlatforms)}.orEmpty()
+            .filter { candidate -> candidates.none { it.id==candidate.id } &&
+                candidate.source.code in remainingPlatforms &&
+                com.lxpure.music.core.musicsdk.LxTrackMatch.isTrackMatch(track,candidate) }
+            .distinctBy(Track::source).take(3)
+        resolve(alternate)
     }
 }

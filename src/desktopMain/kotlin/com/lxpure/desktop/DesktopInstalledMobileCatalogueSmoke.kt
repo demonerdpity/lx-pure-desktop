@@ -1,0 +1,68 @@
+package com.lxpure.desktop
+
+import com.lxpure.music.core.musicsdk.MobilePublicCatalogue
+import com.lxpure.music.core.sync.DesktopLxLedger
+import com.lxpure.music.domain.model.MusicSource
+import com.sun.jna.Platform
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.system.exitProcess
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
+/** Run the same public provider, direct share import and private save paths as the installed UI. */
+internal fun verifyInstalledMobileCatalogue(stamp:Path) {
+    require(Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
+        System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
+    val temp=Files.createTempDirectory("lx-public-mobile-proof")
+    fun phase(text:String){Files.writeString(stamp,"TEST $text")}
+    val verified=try {
+        val provider=MobilePublicCatalogue()
+        runBlocking {
+            withTimeout(95_000) {
+                phase("ordinary NetEase catalogue search")
+                val search=provider.searchSinglePlatform(MusicSource.WY,"晴天",1,5)
+                check(search.isNotEmpty() && search.all {it.source==MusicSource.WY && it.songmid.isNotBlank()})
+                phase("ordinary QQ search and original Android grouping")
+                val qqSearch=provider.searchSinglePlatform(MusicSource.TX,"晴天",1,5)
+                check(qqSearch.isNotEmpty() && qqSearch.all {it.source==MusicSource.TX && it.songmid.isNotBlank()})
+                phase("ordinary NetEase and QQ discovery rows")
+                check(provider.getHotPlaylists(MusicSource.WY).isNotEmpty())
+                check(provider.getHotPlaylists(MusicSource.TX).isNotEmpty())
+                phase("direct public NetEase share -> read -> dedicated isolated ledger")
+                val ledger=DesktopLxLedger(temp.resolve("sync"))
+                val share=readMobileSharedPlaylist("https://music.163.com/#/playlist?id=3778678",provider)
+                check(share.tracks.isNotEmpty() && share.tracks.all {it.source==MusicSource.WY})
+                val target=saveMobileSharedPlaylist(ledger,share)
+                check(target!=null && ledger.view.value.lists.any {it.id==target && it.tracks.isNotEmpty()})
+                check(saveMobileSharedPlaylist(ledger,share)==null)
+                phase("real public QQ chart with original Android decoder")
+                val qq=provider.getLeaderboardDetail(provider.getLeaderboards(MusicSource.TX).first())
+                check(qq.tracks.isNotEmpty() && qq.tracks.all {it.source==MusicSource.TX})
+                phase("Qishui mobile fallback playlists and public chart")
+                check(provider.getHotPlaylists(MusicSource.SODA).isNotEmpty())
+                val soda=provider.getLeaderboardDetail(provider.getLeaderboards(MusicSource.SODA).first())
+                check(soda.tracks.isNotEmpty() && soda.tracks.all{it.source==MusicSource.SODA})
+                phase("Qishui private save -> encrypted profile, not the sync ledger")
+                val store=DesktopPlaybackStore(temp.resolve("playback"))
+                DesktopSession(silent=true,store=store).use {
+                    checkNotNull(it.savePrivateCataloguePlaylist(soda,true))
+                    check(store.load().localPlaylists.single().publicTracks.map {track->track.id}==soda.tracks.map {track->track.id})
+                }
+                check(ledger.view.value.lists.none{it.id.startsWith("soda_")})
+                phase("original NetEase lyric fallback: timed original")
+                val publicTrack=search.first().copy(songmid="186016")
+                val lyric=provider.getDirectLyrics(publicTrack)
+                check(lyric.lines.isNotEmpty() && lyric.lines.any{it.timeMs>0})
+            }
+        }
+        Files.writeString(stamp,"PASS installed $DESKTOP_PREVIEW_VERSION anonymous public search, discovery, direct share import, original lyrics and isolated private catalogue")
+        true
+    } catch(error:Exception) {
+        // Do not include lyrics, remote user names, track data or response URLs in CI evidence.
+        val safePhase=runCatching{Files.readString(stamp)}.getOrDefault("TEST unknown")
+        Files.writeString(stamp,"FAIL $safePhase ${error.javaClass.simpleName}")
+        false
+    } finally {temp.toFile().deleteRecursively()}
+    exitProcess(if(verified)0 else 1)
+}
