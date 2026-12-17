@@ -7,6 +7,7 @@ import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.DownloadStatus
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -95,6 +96,31 @@ class DesktopPlaybackRecoveryParityTest {
                 assertEquals(3,player.state.value.queue.size)
             }
         } finally {room.toFile().deleteRecursively()}
+    }
+
+    @Test fun androidSleepDeadlineCancelsAnInFlightAuthorizedSourceBeforeItCanPlay()=runBlocking {
+        val started=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val closed=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val fixture=source("只用合成授权解析","slow")
+        val song=Track("wy_synthetic_slow","合成等待源","合成作者",songmid="801")
+        DesktopSession(silent=true,scripts={listOf(fixture)},sleepMinuteMs=2_500L,
+            fallback=DesktopSourceFallback(DesktopScriptRuntime()),stage={
+                started.complete(Unit)
+                try {kotlinx.coroutines.delay(20_000L);null}
+                finally {closed.complete(Unit)}
+            }).use{player->
+            player.sleep(1).join()
+            val opening=player.playRows(listOf(song),0)
+            kotlinx.coroutines.withTimeout(7_000L){started.await()}
+            kotlinx.coroutines.withTimeout(7_000L){closed.await();opening.join()}
+            kotlinx.coroutines.withTimeout(7_000L) {
+                player.notice.first {it=="睡眠定时已到，已暂停播放"}
+            }
+            assertTrue(opening.isCancelled)
+            assertFalse(player.state.value.isPlaying)
+            assertFalse(player.state.value.isBuffering)
+            assertNull(player.progress.value.sleepTimerRemainingMs)
+        }
     }
 
     private fun source(name:String,tag:String)=DesktopScript(name,"""

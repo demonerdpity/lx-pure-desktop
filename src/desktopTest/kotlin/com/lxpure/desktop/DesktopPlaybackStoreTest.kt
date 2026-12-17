@@ -18,16 +18,20 @@ class DesktopPlaybackStoreTest {
             val store=DesktopPlaybackStore(root)
             DesktopSession(silent=true,store=store).use { session ->
                 runBlocking {
-                    repeat(35) { session.rememberSearch("synthetic-phrase-"+it).join() }
+                    repeat(55) { session.rememberSearch("synthetic-phrase-"+it).join() }
                     session.rememberSearch("合成 查询").join()
-                    session.rememberSearch("  SYNTHETIC-PHRASE-34  ").join()
+                    session.rememberSearch("  SYNTHETIC-PHRASE-54  ").join()
+                    session.rememberSearch("SYNTHETIC-PHRASE-54").join()
                     session.rememberSearch("有\u0000无").join()
-                    assertEquals(30,session.settings.value.searchHistory.size)
-                    assertEquals("SYNTHETIC-PHRASE-34",session.settings.value.searchHistory.first())
-                    assertEquals(1,session.settings.value.searchHistory.count { it.equals("synthetic-phrase-34",ignoreCase=true) })
+                    // Android Room keys keywords by exact text and retains the last 50.
+                    assertEquals(50,session.settings.value.searchHistory.size)
+                    assertEquals("SYNTHETIC-PHRASE-54",session.settings.value.searchHistory.first())
+                    assertEquals(1,session.settings.value.searchHistory.count {it=="SYNTHETIC-PHRASE-54"})
+                    assertEquals(1,session.settings.value.searchHistory.count {it=="synthetic-phrase-54"})
+                    assertFalse(session.settings.value.searchHistory.any{it.contains('\u0000')})
                     assertEquals(session.settings.value.searchHistory,store.load().searchHistory)
                     val ciphertext=Files.readAllBytes(root.resolve("playback.v1.protected")).decodeToString()
-                    assertFalse(ciphertext.contains("SYNTHETIC-PHRASE-34"))
+                    assertFalse(ciphertext.contains("SYNTHETIC-PHRASE-54"))
                     session.clearSearchHistory().join()
                     assertTrue(store.load().searchHistory.isEmpty())
                 }
@@ -98,4 +102,27 @@ class DesktopPlaybackStoreTest {
             assertFalse(Files.readAllBytes(root.resolve("playback.v1.protected")).decodeToString().contains("fixture/only.flac"))
         } finally {root.toFile().deleteRecursively()}
     }
+    @Test fun largeQueueKeepsTheExactActiveSongAndUsesAndroidHistoryLimitsAfterRestart() {
+        val root=Files.createTempDirectory("lx-phone-queue-window")
+        try {
+            val queue=List(6_001){i->Track("wy_${1_000_000+i}","合成曲 $i","合成作者",songmid="${1_000_000+i}",durationMs=9_000)}
+            val last=5_851
+            val old=DesktopPlaybackStore(root)
+            old.save(DesktopPlaybackProfile(queue=queue,queueIndex=last,resumeMs=8_400,
+                recent=queue.take(280),searchHistory=List(70){"合成搜索 $it"}))
+            val restarted=DesktopPlaybackStore(root).load()
+            assertEquals(5_000,restarted.queue.size)
+            assertEquals(queue[last].id,restarted.queue[restarted.queueIndex].id)
+            assertEquals(queue.takeLast(5_000),restarted.queue)
+            assertEquals(8_400L,restarted.resumeMs)
+            assertEquals(200,restarted.recent.size)
+            assertEquals(50,restarted.searchHistory.size)
+            DesktopSession(silent=true,store=DesktopPlaybackStore(root)).use{player->
+                assertEquals(queue[last].id,player.state.value.currentTrack?.id)
+                assertEquals(7_000L,player.progress.value.positionMs) // same near-end rule as Android
+                assertFalse(player.state.value.isPlaying)
+            }
+        } finally {root.toFile().deleteRecursively()}
+    }
+
 }

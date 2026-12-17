@@ -97,10 +97,42 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
     override suspend fun disconnect() = lock.withLock {
         persist(document.copy(serverId=null,snapshot=overlay(document),pending=emptyList(),cloudSeen=false))
     }
-    suspend fun create(name:String):String {
-        val title=name.trim().takeIf { it.length in 1..120 } ?: throw LxSyncException("请输入 1 至 120 个字的歌单名。")
-        val id="lx_desk_"+UUID.randomUUID().toString().replace("-","")
-        edit(id) { lxCreate(id,title) to null }
+    fun reservePlaylistId():String="lx_desk_"+UUID.randomUUID().toString().replace("-","")
+    fun normalizedPlaylistTitle(name:String):String = name.trim()
+        .takeIf {it.length in 1..120 && it.none(Char::isISOControl)}
+        ?:throw LxSyncException("请输入 1 至 120 个字的歌单名。")
+    // Match Android's create-with-first-track transaction instead of two unrelated UI writes.
+    // The track must be representable before anything is enqueued.
+    suspend fun create(name:String,firstTrack:Track?=null,requestedId:String?=null):String {
+        val title=normalizedPlaylistTitle(name)
+        val id=requestedId?:reservePlaylistId()
+        require(id.matches(Regex("lx_desk_[a-f0-9]{32}")))
+        val first=firstTrack?.let {toLxTrack(it) ?: throw LxSyncException("此曲目只能保存在本机。")}
+        lock.withLock {
+            val doc=document
+            var snapshot=overlay(doc)
+            val changes=buildList {
+                add(lxCreate(id,title))
+                if(first!=null)add(lxTrackAdd(id,listOf(first),prepend=false))
+            }
+            parseLxPreview(snapshot).writtenDataGuard?.let{throw LxSyncException(it)}
+            if(lxList(snapshot,id)!=null)throw LxSyncException("歌单编号重复，未修改现有资料。")
+            val pending=doc.pending.toMutableList()
+            var next=doc.next
+            for(change in changes) when(val plan=planLxDelta(snapshot,change,null)) {
+                is LxDecision.Send -> {
+                    if(doc.serverId!=null) {
+                        if(pending.size>=1024)throw LxSyncException("待同步修改太多，未创建歌单。")
+                        pending+=StoredDelta(next++,id,plan.action,null)
+                    }
+                    snapshot=applyLxDelta(snapshot,plan.action)
+                }
+                is LxDecision.Conflict -> throw LxSyncException(plan.text)
+                LxDecision.Done -> throw LxSyncException("无法创建歌单，未修改现有资料。")
+            }
+            if(doc.serverId==null)persist(doc.copy(snapshot=snapshot))
+            else persist(doc.copy(pending=pending,next=next))
+        }
         return id
     }
     suspend fun importBackup(backup:LxBackupPreview):LxBackupResult=lock.withLock {
@@ -143,7 +175,7 @@ internal class DesktopLxLedger(profile:Path):LxAutoLedger {
     }
     suspend fun rename(id:String,name:String) {
         require(id!="default" && id!="love")
-        val title=name.trim().takeIf { it.length in 1..120 } ?: throw LxSyncException("请输入 1 至 120 个字的歌单名。")
+        val title=normalizedPlaylistTitle(name)
         edit(id) { x -> lxAction("list_update",lxObjects(listOf(lxMetadata(id,title)))) to requireNotNull(lxList(x,id)).name }
     }
     suspend fun removeList(id:String) {

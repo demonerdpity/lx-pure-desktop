@@ -5,6 +5,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
@@ -12,7 +14,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -383,5 +385,184 @@ fun PlaylistLibraryRow(title:String,count:Int,coverUrl:String?,external:Boolean,
                 color=lxColors.textSecondary)
         }
         Icon(Icons.Rounded.ChevronRight,null,tint=lxColors.textTertiary)
+    }
+}
+
+
+// Ported from Android LX Pure 1.1.19 CommonComponents.kt. Core sheet/actions are unchanged;
+// stable LX playlist IDs are strings on the desktop and Android's window bars are platform shims.
+data class PlaylistSheetEntry(val id:String,val name:String,val coverUrl:String?,val sourceUrl:String?,
+    val trackCount:Int,val privateOnly:Boolean=false)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AddToPlaylistSheet(
+    track: Track,
+    playlists: List<PlaylistSheetEntry>,
+    containedPlaylistIds: Set<String>,
+    forceDarkStatusBar: Boolean = false,
+    onDismiss: () -> Unit,
+    onSelectPlaylist: (PlaylistSheetEntry) -> Unit,
+    onCreateNewPlaylist: (String) -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    var showCreateDialog by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        // Desktop/high-DPI view opens fully so the list is available to a mouse wheel immediately.
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = lxColors.surfaceElevated,
+        contentColor = lxColors.textPrimary
+    ) {
+        SyncDialogSystemBars(
+            useLightSystemBars = !lxColors.isDark && !forceDarkStatusBar
+        )
+        Column(modifier = Modifier.padding(bottom = 28.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("添加到歌单", style = MaterialTheme.typography.titleLarge)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "《${track.title}》 · ${track.artist}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = lxColors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    onClick = { showCreateDialog = true }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = lxColors.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        text = "新建",
+                        color = lxColors.accent
+                    )
+                }
+            }
+            HorizontalDivider(color = lxColors.hairline)
+            if (playlists.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "还没有歌单，点击右上角「新建」创建并加入",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = lxColors.textSecondary
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 420.dp)
+                ) {
+                    items(playlists, key = { it.id }) { playlist ->
+                        val alreadyIn = playlist.id in containedPlaylistIds
+                        val isExternal = !playlist.sourceUrl.isNullOrBlank()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSelectPlaylist(playlist)
+                                    onDismiss()
+                                }
+                                .padding(horizontal = 20.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AlbumArtwork(
+                                url = playlist.coverUrl,
+                                contentDescription = null,
+                                size = 46.dp,
+                                cornerRadius = 11.dp
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = playlist.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (isExternal || playlist.privateOnly) {
+                                        SmallPillBadge(
+                                            text = if (playlist.privateOnly) "仅本机" else "外部导入",
+                                            background = lxColors.hairline,
+                                            contentColor = lxColors.textSecondary
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "${playlist.trackCount} 首歌曲",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = lxColors.textSecondary
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            if (alreadyIn) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = lxColors.success,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "已加入",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = lxColors.success
+                                    )
+                                }
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "加入此歌单",
+                                    tint = lxColors.accent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        SimpleTextInputDialog(
+            title = "新建歌单",
+            placeholder = "输入歌单名称",
+            confirmLabel = "创建并加入",
+            onDismiss = { showCreateDialog = false },
+            onConfirm = { name ->
+                onCreateNewPlaylist(name)
+                showCreateDialog = false
+                onDismiss()
+            }
+        )
     }
 }

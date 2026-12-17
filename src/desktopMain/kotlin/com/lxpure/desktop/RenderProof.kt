@@ -94,10 +94,12 @@ internal fun renderPreview(directory: Path) {
         val a=Track("local_mock","合成曲 · 月光洒在长长的海平面上","合成乐手",
             album="宽屏排布验证",source=MusicSource.LOCAL,localUri="fixtures/silent-example.flac")
         val b=Track("wy_118209","合成曲 · 灯塔", "合成乐手",album="验证",source=MusicSource.WY,songmid="118209")
-        kotlinx.coroutines.runBlocking {
+        val sampleList=kotlinx.coroutines.runBlocking {
             val list=ledger.create("我的宽屏演示歌单")
+            ledger.create("合成超长歌单 · 沿着海岸线走到灯塔后抬头看看今晚的星空")
             ledger.addTrack(list,b)
             ledger.setFavorite(b,true)
+            list
         }
         val track=checkNotNull(toLxTrack(b))
         val backup=LxBackupPreview(List(5) { i -> LxBackupList("fixture-"+i,
@@ -145,14 +147,17 @@ internal fun renderPreview(directory: Path) {
             } finally {frame.close()}
         }
         val store=DesktopPlaybackStore(temp.resolve("playback"))
-        store.save(DesktopPlaybackProfile(local=listOf(a),recent=listOf(b,a),localLoved=setOf(a.id)))
+        val realList=desktopPlaylistViews(ledger.view.value.lists,emptyList()).single{it.id==sampleList}
+        val added=requireNotNull(planPrivatePlaylistAdd(realList,a))
+        store.save(DesktopPlaybackProfile(local=listOf(a),recent=listOf(b,a),localLoved=setOf(a.id),
+            privatePlaylistRows=listOf(added)))
         val previewSync=LxAutoSync(ledger,object: DesktopDeviceStore {
             override fun load():LxSyncDevice?=null
             override fun save(device:LxSyncDevice)=error("Synthetic render must not contact an account.")
             override fun forget()=Unit
         })
         try { DesktopSession(silent=true,store=store).use { session ->
-            listOf("library","settings","sources","search","discover","discover-200","sources-200","settings-200","downloads-200","playlist-200","favourites-200").forEachIndexed { index,pane ->
+            listOf("library","settings","sources","search","discover","discover-200","sources-200","settings-200","downloads-200","playlist-200","favourites-200","add-playlist-200","add-playlist-100").forEachIndexed { index,pane ->
                 val width=if(index%2==0)1080 else 900
                 val height=if(index%2==0)710 else 880
                 val scale=if(pane.endsWith("-200"))2f else if(index%2==0)1f else 1.5f

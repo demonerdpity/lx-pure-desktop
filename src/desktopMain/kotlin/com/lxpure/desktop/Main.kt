@@ -1,5 +1,6 @@
 package com.lxpure.desktop
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -18,10 +19,13 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.graphics.Brush
 import com.lxpure.music.ui.components.BentoCollectionCard
+import com.lxpure.music.ui.components.AddToPlaylistSheet
+import com.lxpure.music.ui.components.PlaylistSheetEntry
 import com.lxpure.music.ui.components.DesktopArtworkCache
 import com.lxpure.music.ui.components.SimpleTextInputDialog
 import com.lxpure.music.ui.discover.DiscoverScreen
@@ -65,6 +69,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Tray
@@ -718,6 +723,14 @@ fun main(args: Array<String>) {
     val state by session.state.collectAsState()
     val notice by session.notice.collectAsState()
     val pending=rememberCoroutineScope()
+    val snackbar=remember{SnackbarHostState()}
+    fun showMusicNotice(message:String?) {
+        if(message!=null)pending.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(message,duration=SnackbarDuration.Short)
+        }
+    }
+    LaunchedEffect(notice) {showMusicNotice(notice)}
     var player by remember { mutableStateOf(false) }
     var queue by remember { mutableStateOf(false) }
     var alert by remember { mutableStateOf<String?>(null) }
@@ -776,7 +789,9 @@ fun main(args: Array<String>) {
     var checkingRelease by remember {mutableStateOf(false)}
     var availableRelease by remember {mutableStateOf<DesktopReleaseLookup.Result.Available?>(null)}
     var filter by remember { mutableStateOf("") }
-    var choosePlaylist by remember { mutableStateOf<Track?>(null) }
+    var choosePlaylist by remember(proofPane) {
+        mutableStateOf<Track?>(if(proofPane?.startsWith("add-playlist")==true)localTracks.firstOrNull() else null)
+    }
     var removeSong by remember { mutableStateOf<Pair<String,Track>?>(null) }
     var trackMenu by remember { mutableStateOf<Pair<String?,Track>?>(null) }
     var collection by remember { mutableStateOf<String?>(when(proofPane) {
@@ -851,18 +866,24 @@ fun main(args: Array<String>) {
     }
     val downloadFlow=remember(downloads){downloads?.records?:MutableStateFlow(emptyList())}
     val downloadRows by downloadFlow.collectAsState()
-    val activeList = cloud.lists.firstOrNull { it.id==requestedList }
+    val userLists=remember(cloud.lists,profile.privatePlaylistRows) {
+        desktopPlaylistViews(cloud.lists,profile.privatePlaylistRows)
+    }
+    val activeList=userLists.firstOrNull{it.id==requestedList}
+    val playlistEditor=remember(session,syncHost){syncHost?.ledger?.let{DesktopPlaylistCoordinator(session,it)}}
+    fun playlistEditor()=playlistEditor?:error("本机歌单资料不可写。")
     val remoteFavorites = remember(cloud) { cloud.lists.firstOrNull { it.id=="love" }?.importableTracks().orEmpty() }
     val loved = remember(remoteFavorites) { remoteFavorites.map(Track::id).toSet() }
     val networkTracks=remember(profile.networkPlaylists){
         profile.networkPlaylists.flatMap(DesktopNetworkPlaylist::tracks).distinctBy(Track::id)
     }
-    val privateCatalogue=remember(profile.localPlaylists,profile.recent) {
-        (profile.localPlaylists.flatMap(DesktopLocalPlaylist::publicTracks)+profile.recent.filter{it.source==MusicSource.SODA})
+    val privateCatalogue=remember(profile.localPlaylists,profile.recent,profile.privatePlaylistRows) {
+        (profile.localPlaylists.flatMap(DesktopLocalPlaylist::publicTracks)+profile.recent.filter{it.source==MusicSource.SODA}+
+            profile.privatePlaylistRows.flatMap{list->list.rows.map(DesktopPrivatePlaylistRow::track)})
             .distinctBy(Track::id)
     }
     val localFavorites = remember(localTracks,networkTracks,privateCatalogue,favorites) {
-        (localTracks+networkTracks+privateCatalogue).filter { it.id in favorites }
+        (localTracks+networkTracks+privateCatalogue).filter { it.id in favorites }.distinctBy(Track::id)
     }
     val networkPlaylist=profile.networkPlaylists.firstOrNull {it.id==networkListId}
     fun privateTrack(track:Track)=track.isLocal || track.source==MusicSource.HTTPS
@@ -889,6 +910,18 @@ fun main(args: Array<String>) {
     }
     fun isMatch(track:Track) = filter.isBlank() || listOf(track.title,track.artist,track.album).any { it.contains(filter.trim(),ignoreCase=true) }
     fun syncEdit(edit:suspend()->Unit) { pending.launch { runCatching { edit() }.onFailure { alert=it.message?: "无法保存这项歌单修改。" } } }
+    fun addToNamedPlaylist(id:String,track:Track) {
+        syncEdit {showMusicNotice(playlistEditor().add(id,track))}
+    }
+    fun newPlaylistWithTrack(name:String,track:Track) {
+        syncEdit {
+            val created=playlistEditor().create(name,track)
+            showMusicNotice(created.message)
+        }
+    }
+    fun moveWithinPlaylist(id:String,track:Track,direction:Int) {
+        syncEdit {if(!playlistEditor().move(id,track.id,direction))showMusicNotice("这首歌已在边缘位置")}
+    }
     fun download(track:Track?) {
         if(track==null || track.isLocal)return
         if(track.source==MusicSource.HTTPS){alert="此网络歌单只播放，不自动下载。";return}
@@ -959,7 +992,7 @@ fun main(args: Array<String>) {
         if(searchVisible)searchSeed=""
     }
     fun openQueueSource(source:PlaybackQueueSource) {
-        val target=source.resolveDesktopOrigin(cloud.lists.map{it.id}.toSet(),
+        val target=source.resolveDesktopOrigin(userLists.map{it.id}.toSet(),
             profile.localPlaylists.map{it.id}.toSet(),profile.networkPlaylists.map{it.id}.toSet())
         if(target==null) {
             alert="未找到原歌单，当前队列曲目仍可继续播放。"
@@ -1094,7 +1127,7 @@ fun main(args: Array<String>) {
                         }
                     },onQueue={ queue=true },onSleep={ session.sleep(it) },
                     onAddToPlaylist={ state.currentTrack?.let { track ->
-                        if (privateTrack(track) || track.source==MusicSource.SODA) alert="此曲目格式不支持洛雪同步。" else choosePlaylist=track
+                        choosePlaylist=track
                     } },
                     onDownload={ download(state.currentTrack) },
                     onQuality={ if(state.currentTrack?.let(::privateTrack)==true) alert="本机或网络歌单使用原始音质。" else session.selectQuality(it) })
@@ -1171,17 +1204,17 @@ fun main(args: Array<String>) {
                         }
                     })
             } else if (activeList!=null) {
-                val tracks=remember(activeList){activeList.importableTracks()}
-                val origin=desktopPlaylistOrigin(activeList.id,activeList.name)
-                val editable=activeList.id !in setOf("love","default")
-                CollectionDetailScreen(title=activeList.name,subtitle="共 "+tracks.size+" 首",
+                val tracks=activeList.tracks
+                val origin=desktopPlaylistOrigin(activeList.id,activeList.title)
+                val editable=activeList.editable
+                CollectionDetailScreen(title=activeList.title,subtitle=activeList.subtitle,
                     tracks=tracks,currentTrackId=state.currentTrack?.id,isPlaying=state.isPlaying,bottomPadding=12.dp,
                     showDeletePlaylistAction=editable,enableTrackSearch=true,searchScopeKey=activeList.id,
                     onBack={selectDestination(DesktopDestination.Library)},
                     onPlayAll={session.playRows(tracks,0,origin);player=true},
                     onPlayTrackAt={index->session.playRows(tracks,index,origin);player=true},
                     onTrackMore={trackMenu=activeList.id to it},
-                    onEditPlaylist=if(editable)({naming=activeList.id;titleInput=activeList.name}) else null,
+                    onEditPlaylist=if(editable)({naming=activeList.id;titleInput=activeList.title}) else null,
                     onDeletePlaylist=if(editable)({deleteAsk=activeList.id}) else null)
             } else if (collection=="离线下载") {
                 val origin=collectionOrigin("离线下载")
@@ -1238,7 +1271,7 @@ fun main(args: Array<String>) {
                         OutlinedTextField(filter,{filter=it},modifier=Modifier.fillMaxWidth(),singleLine=true,
                             leadingIcon={Icon(Icons.Rounded.Search,null)}, label={Text("筛选歌单和本地音乐")})
                         val songs=localTracks.filter(::isMatch)
-                        val lists=cloud.lists.filter { filter.isBlank() || it.name.contains(filter.trim(),ignoreCase=true) }
+                        val lists=userLists.filter { filter.isBlank() || it.title.contains(filter.trim(),ignoreCase=true) }
                         val webLists=profile.networkPlaylists.filter {filter.isBlank() || it.title.contains(filter.trim(),ignoreCase=true)}
                         val privateLists=profile.localPlaylists.filter { filter.isBlank() || it.title.contains(filter.trim(),ignoreCase=true) }
                         LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(16.dp),
@@ -1279,7 +1312,7 @@ fun main(args: Array<String>) {
                                 TextButton({shareVisible=true}) {Text("导入外部歌单")}
                             }
                             itemsIndexed(lists,key={ i,l -> l.id+"-"+i }) { _,item ->
-                                PlaylistLibraryRow(item.name,item.tracks.size,item.importableTracks().firstOrNull()?.coverUrl,false) {
+                                PlaylistLibraryRow(item.title,item.tracks.size,item.tracks.firstOrNull()?.coverUrl,false) {
                                     requestedList=item.id;filter=""
                                 }
                             }
@@ -1390,30 +1423,29 @@ fun main(args: Array<String>) {
                     if(privateTrack(track) || track.source==MusicSource.SODA)session.toggleLocalFavorite(track.id)
                     else if(syncHost!=null)syncEdit { syncHost.ledger.setFavorite(track,track.id !in loved) }
                 },
-                onAddToPlaylist={if(privateTrack(track) || track.source==MusicSource.SODA)alert="此曲目格式不支持洛雪同步。" else choosePlaylist=track},
+                onAddToPlaylist={choosePlaylist=track},
                 onDownload={download(track)},
                 onRemoveFromPlaylist=if(list!=null) { {removeSong=list to track} } else null,
-                onMoveWithinPlaylist=if(list!=null && filter.isBlank() && syncHost!=null) {
-                    { direction -> syncEdit { syncHost.ledger.shiftTrack(list,track.id,direction) } }
+                onMoveWithinPlaylist=if(list!=null && filter.isBlank()) {
+                    { direction -> moveWithinPlaylist(list,track,direction) }
                 } else null)
             }
-            choosePlaylist?.let { track ->
-                AlertDialog(onDismissRequest={choosePlaylist=null},title={Text("加入歌单")},
-                    text={LazyColumn(Modifier.heightIn(max=360.dp)) {
-                        itemsIndexed(cloud.lists,key={ i,l -> l.id+"-"+i }) { _,list ->
-                            ListItem(headlineContent={Text(list.name)},modifier=Modifier.clickable {
-                                choosePlaylist=null
-                                if(syncHost!=null) syncEdit { syncHost.ledger.addTrack(list.id,track) }
-                            })
-                        }
-                    }},confirmButton={TextButton({choosePlaylist=null}){Text("取消")}})
+            choosePlaylist?.let {track->
+                val targets=userLists.filter{it.id!="love"}
+                AddToPlaylistSheet(track,targets.map{
+                    PlaylistSheetEntry(it.id,it.title,it.tracks.firstOrNull()?.coverUrl,null,it.tracks.size,it.detached)
+                },targets.filter{list->list.tracks.any{it.id==track.id}}.mapTo(hashSetOf(),DesktopPlaylistView::id),
+                    forceDarkStatusBar=expanded,onDismiss={choosePlaylist=null},
+                    onSelectPlaylist={addToNamedPlaylist(it.id,track)},onCreateNewPlaylist={newPlaylistWithTrack(it,track)})
             }
-            removeSong?.let { (id,track) -> AlertDialog(
-                onDismissRequest={removeSong=null},title={Text("从歌单移除？")},
-                text={Text("「${track.title}」会从此歌单和已同步设备移除，不会删除音频文件。")},
+            removeSong?.let { (id,track) ->
+                val localOnly=userLists.firstOrNull{it.id==id}?.isPrivate(track.id)==true
+                AlertDialog(onDismissRequest={removeSong=null},title={Text("从歌单移除？")},
+                text={Text(if(localOnly)"只从本机歌单移除「${track.title}」，不会删除音频文件。"
+                    else "「${track.title}」会从此歌单和已同步设备移除，不会删除音频文件。")},
                 confirmButton={TextButton({
                     removeSong=null
-                    if(syncHost!=null) syncEdit { syncHost.ledger.removeTrack(id,track.id) }
+                    syncEdit {playlistEditor().remove(id,track.id)}
                 }){Text("移除")}},dismissButton={TextButton({removeSong=null}){Text("取消")}})
             }
             naming?.let { id -> AlertDialog(
@@ -1435,7 +1467,8 @@ fun main(args: Array<String>) {
                     val edited=titleInput
                     naming=null
                     if(syncHost!=null && edited.isNotBlank()) syncEdit {
-                        if(id=="new") requestedList=syncHost.ledger.create(edited) else syncHost.ledger.rename(id,edited)
+                        if(id=="new")requestedList=playlistEditor().create(edited).id
+                        else playlistEditor().rename(id,edited)
                     }
                 }){Text("保存")}},dismissButton={TextButton({naming=null}){Text("取消")}})
             }
@@ -1447,10 +1480,14 @@ fun main(args: Array<String>) {
             )
             deleteAsk?.let { id -> AlertDialog(
                 onDismissRequest={deleteAsk=null},title={Text("删除歌单？")},
-                text={Text("删除会同步给其他设备。不会删除你电脑上的音频文件。")},
+                text={Text(if(userLists.firstOrNull{it.id==id}?.detached==true)"只移除本机歌单，不会删除音频文件。"
+                    else "删除会同步给其他设备。不会删除你电脑上的音频文件。")},
                 confirmButton={TextButton({
                     deleteAsk=null
-                    if(syncHost!=null) syncEdit { syncHost.ledger.removeList(id);requestedList=null }
+                    syncEdit {
+                        playlistEditor().delete(id)
+                        requestedList=null
+                    }
                 }){Text("删除")}},dismissButton={TextButton({deleteAsk=null}){Text("取消")}})
             }
             backupPreview?.let { proposal -> AlertDialog(
@@ -1519,17 +1556,56 @@ fun main(args: Array<String>) {
             )
             if(queue) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
                 onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()},onOpenQueueSource=::openQueueSource)
-            (alert?:notice)?.let { warning -> if (alert!=null) AlertDialog(
-                onDismissRequest={alert=null},text={Text(warning)},confirmButton={TextButton({alert=null}){Text("知道了")}}
-            ) else Surface(Modifier.align(Alignment.BottomCenter).padding(8.dp),tonalElevation=3.dp) {
-                Text(warning,Modifier.padding(8.dp),color=lx.danger)
-            } }
+            alert?.let {warning->AlertDialog(
+                onDismissRequest={alert=null},text={Text(warning)},confirmButton={TextButton({alert=null}){Text("知道了")}})}
+            SnackbarHost(snackbar,Modifier.align(Alignment.BottomCenter).widthIn(max=560.dp).padding(12.dp)) {
+                DesktopGlassSnackbar(it)
+            }
           }
           if(!expanded && state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
               onExpand={player=true},onTogglePlayPause={session.toggle()},onNext={session.move(true)},
               onPrevious={session.move(false)},onOpenQueue={queue=true})
           }
           }
+        }
+    }
+}
+
+// Android v1.1.19's music feedback, constrained to the desktop content width.
+@Composable
+private fun DesktopGlassSnackbar(data: SnackbarData) {
+    val lxColors = LocalLxColors.current
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (lxColors.isDark) Color(0xF01C202E) else Color(0xF21E293B),
+        border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.12f)),
+        shadowElevation = 10.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = data.visuals.message,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = Color(0xFFF8FAFC),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            data.visuals.actionLabel?.let { action ->
+                TextButton(onClick = { data.performAction() }) {
+                    Text(
+                        text = action,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = Color(0xFF38BDF8)
+                    )
+                }
+            }
         }
     }
 }

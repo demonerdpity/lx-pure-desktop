@@ -62,6 +62,7 @@ internal class DesktopSession(
     private val networkCheckMs:Long=2_000L,
     private val networkWindowMs:Long=120_000L,
     private val routeFixture:(()->Boolean)?=null,
+    private val sleepMinuteMs:Long=60_000L,
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
     private val silentEngine=silent
@@ -107,17 +108,37 @@ internal class DesktopSession(
     private val initial = stored.value
     private val initialSong = initial.queue.getOrNull(initial.queueIndex)
     private val startupApplied=java.util.concurrent.atomic.AtomicBoolean()
-    private var pendingResume = initialSong?.id?.let { it to initial.resumeMs }
+    private val resumeStartMs=restoredAndroidResumePosition(initial.resumeMs,initialSong?.durationMs?:0L)
+    private var pendingResume = initialSong?.id?.let { it to resumeStartMs }
     private val _state = MutableStateFlow(PlayerState(queue=initial.queue,currentIndex=initial.queueIndex,
         durationMs=initialSong?.durationMs ?: 0,repeatMode=initial.repeatMode,queueSource=initial.queueSource))
     val state = _state.asStateFlow()
     private val _progress = MutableStateFlow(PlaybackProgress(
-        positionMs=initial.resumeMs,durationMs=initialSong?.durationMs ?: 0))
+        positionMs=resumeStartMs,durationMs=initialSong?.durationMs ?: 0))
     val progress = _progress.asStateFlow()
     internal fun playingFromRanges():Boolean=activeRanges?.failed==false && _state.value.isPlaying
     private val _notice = MutableStateFlow<String?>(if(readProfile.isFailure)"未能安全读取本机音乐库，原有资料未改动。" else null)
     val notice = _notice.asStateFlow()
-    private var sleepyUntilNanos: Long? = null
+    private data class SleepDeadline(val durationMs:Long,val startedNanos:Long=System.nanoTime()) {
+        fun remainingMs():Long=(durationMs-(System.nanoTime()-startedNanos)/1_000_000L).coerceAtLeast(0)
+    }
+    private val sleepDeadline=AtomicReference<SleepDeadline?>()
+    private var sleepTimerJob:Job?=null
+    private fun audioProgress(positionMs:Long=0,durationMs:Long=0)=PlaybackProgress(
+        positionMs=positionMs,durationMs=durationMs,sleepTimerRemainingMs=sleepDeadline.get()?.remainingMs())
+    private fun expireSleepTimerLocked():Boolean {
+        val timer=sleepDeadline.get() ?: return false
+        if(timer.remainingMs()>0 || !sleepDeadline.compareAndSet(timer,null))return false
+        waitingForInternet.getAndSet(null)?.cancel()
+        manualTransition.getAndSet(null)?.cancel()
+        invalidateGaplessLocked()
+        if(_state.value.isBuffering)releaseAudio() else engine.pause()
+        _progress.update {it.copy(sleepTimerRemainingMs=null)}
+        _state.update {it.copy(isPlaying=false,isBuffering=false,sleepTimerRemainingMs=null)}
+        _notice.value="睡眠定时已到，已暂停播放"
+        persistLocked()
+        return true
+    }
     private var stagedPath: Path? = null
     private val failedStreamIds=mutableSetOf<String>()
     private var transientStreamRetries=0
@@ -151,7 +172,7 @@ internal class DesktopSession(
 
     private fun gaplessStillEligible(plan:DesktopGaplessPlan):Boolean =
         plan.stillNext(_state.value,navigator) && gaplessAttempt==plan && !engine.ended() &&
-            _progress.value.sleepTimerRemainingMs?.let {it<=_progress.value.durationMs-_progress.value.positionMs}!=true
+            sleepDeadline.get()?.remainingMs()?.let {it<=_progress.value.durationMs-_progress.value.positionMs}!=true
 
     fun invalidatePreloadedSources()=scope.launch { guard.withLock {invalidateGaplessLocked()} }
 
@@ -161,7 +182,7 @@ internal class DesktopSession(
         if(engine.activeLane()<0 || stagedPath!=null || activeRanges?.failed==true || gaplessReady!=null ||
             gaplessJob?.isActive==true || (activeRanges==null && s.currentTrack?.isLocal!=true &&
             s.activeProviderName!="离线下载"))return
-        if(progress.sleepTimerRemainingMs?.let {it<=progress.durationMs-progress.positionMs}==true)return
+        if(sleepDeadline.get()?.remainingMs()?.let {it<=progress.durationMs-progress.positionMs}==true)return
         val plan=DesktopGaplessPlan.plan(s,progress,navigator)?:return
         if(plan==gaplessAttempt)return
         val target=s.queue[plan.nextIndex]
@@ -353,7 +374,7 @@ internal class DesktopSession(
         quality=_quality.value,repeatMode=_state.value.repeatMode,queueSource=_state.value.queueSource)
     private fun rememberCurrent() {
         _state.value.currentTrack?.let { song -> stored.update { it.copy(recent=(listOf(song)+it.recent)
-            .distinctBy(Track::id).take(140)) } }
+            .distinctBy(Track::id).take(DESKTOP_RECENT_PLAYBACK_SIZE)) } }
     }
     private fun persistLocked() {
         try { writableStore?.save(snapshot()) }
@@ -366,7 +387,7 @@ internal class DesktopSession(
     fun rememberSearch(raw:String) = scope.launch {
         val text=safeSearchTerm(raw) ?: return@launch
         guard.withLock {
-            stored.update { it.copy(searchHistory=(listOf(text)+it.searchHistory).distinctBy(String::lowercase).take(30)) }
+            stored.update { it.copy(searchHistory=(listOf(text)+it.searchHistory).distinct().take(DESKTOP_SEARCH_HISTORY_SIZE)) }
             persistLocked()
         }
     }
@@ -439,37 +460,55 @@ internal class DesktopSession(
             }
         }
     }
+    private fun PlayerState.withNavCapabilities()=copy(
+        canSkipPrevious=navigator.canSkipPrevious(queue.size,currentIndex,repeatMode),
+        canSkipNext=navigator.canSkipNext(queue.size,currentIndex,repeatMode))
     fun enqueue(song:Track,next:Boolean) = scope.launch { guard.withLock {
-        invalidateGaplessLocked()
         val old=_state.value
         val order=old.queue.toMutableList()
-        val destination=if(next && old.currentIndex>=0) (old.currentIndex+1).coerceAtMost(order.size) else order.size
-        if(order.size>=1000) { _notice.value="播放队列已达上限。";return@withLock }
-        order.add(destination,song)
-        if(old.currentIndex<0) {
-            _state.update { it.copy(queue=order,currentIndex=0) }
-            navigator.onQueueReplaced(order.size,0,old.repeatMode)
+        if(order.isEmpty()) {
+            navigator.onQueueReplaced(1,0,old.repeatMode)
+            _state.update {it.copy(queue=listOf(song),currentIndex=0,queueSource=null).withNavCapabilities()}
             openIndexLocked(0,true)
-        } else {
-            navigator.onQueueReplaced(order.size,old.currentIndex,old.repeatMode)
-            _state.update { it.copy(queue=order,
-                canSkipPrevious=navigator.canSkipPrevious(order.size,old.currentIndex,old.repeatMode),
-                canSkipNext=navigator.canSkipNext(order.size,old.currentIndex,old.repeatMode)) }
+            persistLocked()
+            return@withLock
         }
+        var current=old.currentIndex
+        val existing=order.indexOfFirst {it.id==song.id}
+        if(existing>=0 && (!next || existing==current)) {
+            _notice.value=if(next)"《${song.title}》正在播放" else "《${song.title}》已在播放队列中"
+            return@withLock
+        }
+        if(next) {
+            invalidateGaplessLocked()
+            if(existing>=0) {
+                order.removeAt(existing)
+                if(existing<current)current--
+            }
+            val inserted=(current+1).coerceIn(0,order.size)
+            order.add(inserted,song)
+            navigator.onTrackInsertedAsPlayNext(existing.takeIf{it>=0},inserted,current,order.size,old.repeatMode)
+        } else {
+            val wasAtTail=current==order.lastIndex
+            order.add(song)
+            navigator.onTrackAppendedToQueue(order.lastIndex,current,order.size,old.repeatMode)
+            if(wasAtTail || old.repeatMode==RepeatMode.SHUFFLE)invalidateGaplessLocked()
+        }
+        _state.update {it.copy(queue=order,currentIndex=current).withNavCapabilities()}
         persistLocked()
+        _notice.value=if(next)"已加入下一首播放：《${song.title}》" else "已加入播放队列：《${song.title}》"
     } }
 
     init {
         navigator.onQueueReplaced(initial.queue.size,initial.queueIndex,_state.value.repeatMode)
-        _state.update { it.copy(
-            canSkipPrevious=navigator.canSkipPrevious(it.queue.size,it.currentIndex,it.repeatMode),
-            canSkipNext=navigator.canSkipNext(it.queue.size,it.currentIndex,it.repeatMode)) }
+        _state.update {it.withNavCapabilities()}
         scope.launch {
             while (isActive) {
                 // No polling while paused or before the user starts audio.
                 _state.first { it.isPlaying }
                 delay(250)
                 val advance=guard.withLock {
+                    if(expireSleepTimerLocked())return@withLock false
                     if(_state.value.isPlaying && (routeFixture?.invoke()==true || engine.needsOutputPause())) {
                         invalidateGaplessLocked()
                         engine.pause()
@@ -489,22 +528,10 @@ internal class DesktopSession(
                     }
                     val old = _state.value
                     if (!old.isPlaying) return@withLock false
-                    _progress.update {
-                        it.copy(positionMs=engine.position(),
-                            sleepTimerRemainingMs=sleepyUntilNanos?.let { end -> ((end-System.nanoTime())/1_000_000).coerceAtLeast(0) })
-                    }
-                    if (_progress.value.sleepTimerRemainingMs == 0L) {
-                        invalidateGaplessLocked()
-                        engine.pause()
-                        sleepyUntilNanos=null
-                        _progress.update { it.copy(sleepTimerRemainingMs=null) }
-                        _state.update { it.copy(isPlaying=false) }
-                        false
-                    } else {
-                        val end=activeRanges?.failed==true || engine.ended()
-                        if(!end)considerGaplessLocked()
-                        end
-                    }
+                    _progress.update {it.copy(positionMs=engine.position())}
+                    val end=activeRanges?.failed==true || engine.ended()
+                    if(!end)considerGaplessLocked()
+                    end
                 }
                 if(advance)advanceWithoutUserRequest()
             }
@@ -525,6 +552,60 @@ internal class DesktopSession(
     }
 
     /** A local import has no dependency on (and no path into) the sync ledger. */
+    private fun currentPrivatePlaylist(view:DesktopPlaylistView):DesktopPlaylistView =
+        view.copy(privateRows=stored.value.privatePlaylistRows.firstOrNull{it.id==view.id})
+    private fun writePrivatePlaylistLocked(id:String,rows:DesktopPrivatePlaylist?) {
+        val current=stored.value
+        val next=current.privatePlaylistRows.toMutableList()
+        val existing=next.indexOfFirst{it.id==id}
+        if(existing>=0)next.removeAt(existing)
+        if(rows!=null)next.add(if(existing>=0)existing else next.size,rows)
+        check(next.size<=com.lxpure.music.domain.model.LibraryLimits.MAX_TOTAL_PLAYLISTS) {"本机歌单数量已达上限。"}
+        check(next.sumOf {it.rows.size}<=5_000) {"仅本机的歌单条目已达本机容量上限。"}
+        // Persist first. A decryption or write failure cannot leave the UI believing an edit was saved.
+        val updated=current.copy(privatePlaylistRows=next)
+        val safe=writableStore ?: error("本机加密资料不可写，未修改歌单。")
+        safe.save(updated)
+        stored.value=updated
+    }
+    suspend fun addPrivatePlaylistTrack(view:DesktopPlaylistView,track:Track):PrivatePlaylistChange=guard.withLock {
+        val list=currentPrivatePlaylist(view)
+        val updated=planPrivatePlaylistAdd(list,track) ?: return@withLock PrivatePlaylistChange.DUPLICATE
+        writePrivatePlaylistLocked(list.id,updated)
+        PrivatePlaylistChange.ADDED
+    }
+    suspend fun removePrivatePlaylistTrack(view:DesktopPlaylistView,trackId:String):PrivatePlaylistChange=guard.withLock {
+        val list=currentPrivatePlaylist(view)
+        if(!list.isPrivate(trackId))return@withLock PrivatePlaylistChange.BOUNDARY
+        val ids=list.privateRows?.rows.orEmpty().mapTo(hashSetOf()){it.track.id}-trackId
+        writePrivatePlaylistLocked(list.id,privateListFromOrder(list,list.tracks.filterNot{it.id==trackId},ids))
+        PrivatePlaylistChange.REMOVED
+    }
+    suspend fun movePrivatePlaylistTrack(view:DesktopPlaylistView,trackId:String,direction:Int):PrivatePlaylistChange=guard.withLock {
+        require(direction==1 || direction==-1)
+        val list=currentPrivatePlaylist(view)
+        val order=list.tracks.toMutableList()
+        val from=order.indexOfFirst{it.id==trackId}
+        val to=from+direction
+        if(from<0 || to !in order.indices)return@withLock PrivatePlaylistChange.BOUNDARY
+        val privateIds=list.privateRows?.rows.orEmpty().mapTo(hashSetOf()){it.track.id}
+        // Swapping adjacent local and shared rows changes no server order. Never touch the LX ledger.
+        require(order[from].id in privateIds || order[to].id in privateIds)
+        val moved=order.removeAt(from);order.add(to,moved)
+        writePrivatePlaylistLocked(list.id,privateListFromOrder(list,order,privateIds))
+        PrivatePlaylistChange.MOVED
+    }
+    suspend fun updatePrivatePlaylistTitle(view:DesktopPlaylistView,title:String)=guard.withLock {
+        val list=currentPrivatePlaylist(view)
+        list.privateRows?.let { rows ->
+            val renamed=rows.copy(title=title).valid()?:error("无效的歌单名称。")
+            writePrivatePlaylistLocked(list.id,renamed)
+        }
+    }
+    suspend fun deletePrivatePlaylist(id:String)=guard.withLock {
+        if(stored.value.privatePlaylistRows.any{it.id==id})writePrivatePlaylistLocked(id,null)
+    }
+
     suspend fun saveLocalPlaylist(proposal:LocalPlaylistProposal):Boolean=withContext(Dispatchers.IO) {
         guard.withLock {
             val target=writableStore ?: error("本机音乐库无法安全保存。")
@@ -648,7 +729,7 @@ internal class DesktopSession(
             engine.volume(stored.value.gain)
             if(play)engine.play()
             playable=true
-            _progress.value=PlaybackProgress(positionMs=start,durationMs=duration)
+            _progress.value=audioProgress(positionMs=start,durationMs=duration)
             _state.update { now ->
                 val rows=now.queue.toMutableList()
                 rows[index]=song.copy(durationMs=duration)
@@ -866,13 +947,7 @@ internal class DesktopSession(
                 guard.withLock {
                     if(waitingForInternet.get()!=owner)return@withLock
                     val current=_state.value
-                    val sleepExpired=sleepyUntilNanos?.let {System.nanoTime()>=it}==true
-                    if(sleepExpired) {
-                        sleepyUntilNanos=null
-                        _progress.update{it.copy(sleepTimerRemainingMs=null)}
-                        _notice.value="睡眠定时已到，已取消自动续播。"
-                        return@withLock
-                    }
+                    if(expireSleepTimerLocked())return@withLock
                     if(!sameOutput || expired || connection==null ||
                         current.currentTrack?.id!=song.id || current.currentIndex!=index ||
                         current.isPlaying || current.isBuffering || scripts().none{it.id==preferred}) {
@@ -932,7 +1007,7 @@ internal class DesktopSession(
         pendingResume=null
         releaseAudio()
         _notice.value=null
-        _progress.value=PlaybackProgress()
+        _progress.value=audioProgress()
         _state.update { it.copy(currentIndex=index,isPlaying=false,isBuffering=true,durationMs=0,
             lyrics=LrcParser.parse(null,null),activeProviderName=null,activeQualityBadge=null,activeStreamSourceId=null) }
         if(song.source==MusicSource.HTTPS) {
@@ -958,7 +1033,7 @@ internal class DesktopSession(
             val start=resume.coerceIn(0,(duration-1).coerceAtLeast(0))
             if(start>0) engine.seek(start)
             engine.volume(stored.value.gain)
-            _progress.value = PlaybackProgress(positionMs=start,durationMs=duration)
+            _progress.value = audioProgress(positionMs=start,durationMs=duration)
             val lyrics=localSidecarLyrics(path)
             if (play) engine.play()
             playable=true
@@ -987,7 +1062,7 @@ internal class DesktopSession(
             engine.volume(stored.value.gain)
             if(play) engine.play()
             playable=true
-            _progress.value=PlaybackProgress(positionMs=start,durationMs=duration)
+            _progress.value=audioProgress(positionMs=start,durationMs=duration)
             _state.update { now ->
                 val rows=now.queue.toMutableList()
                 rows[index]=song.copy(durationMs=duration)
@@ -1081,7 +1156,7 @@ internal class DesktopSession(
             playable=true
             activeResolved=resolved.candidate.track
             activeOutputFingerprint=if(play)connectivity.outputFingerprint() else null
-            _progress.value=PlaybackProgress(positionMs=resume.coerceAtMost(resolved.duration-1),durationMs=resolved.duration)
+            _progress.value=audioProgress(positionMs=resume.coerceAtMost(resolved.duration-1),durationMs=resolved.duration)
             _state.update { now ->
                 val rows=now.queue.toMutableList()
                 rows[index]=song.copy(durationMs=resolved.duration)
@@ -1226,10 +1301,38 @@ internal class DesktopSession(
         _state.update { it.copy(repeatMode=next) }
         persistLocked()
     } }
-    fun sleep(minutes: Int?) = scope.launch { guard.withLock {
+    fun sleep(minutes:Int?)=scope.launch {guard.withLock {
+        sleepTimerJob?.cancel()
         invalidateGaplessLocked()
-        sleepyUntilNanos=minutes?.let { System.nanoTime()+it.coerceIn(1,720)*60_000_000_000L }
-        _progress.update { it.copy(sleepTimerRemainingMs=minutes?.times(60_000L)) }
+        val selected=minutes?.takeIf{it>0}?.coerceAtMost(720)
+        val schedule=selected?.let{SleepDeadline(it*sleepMinuteMs)}
+        sleepDeadline.set(schedule)
+        _progress.update {it.copy(sleepTimerRemainingMs=schedule?.durationMs)}
+        _state.update {it.copy(sleepTimerRemainingMs=schedule?.durationMs)}
+        if(schedule==null) {
+            _notice.value="已关闭睡眠定时"
+            return@withLock
+        }
+        _notice.value="将在 $selected 分钟后暂停播放"
+        // Like Android, the monotonic countdown is independent of playback. No timer at all when disabled.
+        sleepTimerJob=scope.launch {
+            while(isActive && sleepDeadline.get()===schedule) {
+                val remaining=schedule.remainingMs()
+                if(remaining==0L) {
+                    // A source resolution can hold the playback lock. Stop its wait on expiry rather than
+                    // letting the completed request start playing after the sleep timer.
+                    if(sleepDeadline.get()===schedule && _state.value.isBuffering)transition.get()?.cancel()
+                    guard.withLock {if(sleepDeadline.get()===schedule)expireSleepTimerLocked()}
+                    break
+                }
+                // Updating the countdown must not wait for a decoder or script to release
+                // the playback lock. StateFlow retries the update if the user replaced it.
+                _progress.update {
+                    if(sleepDeadline.get()===schedule)it.copy(sleepTimerRemainingMs=remaining) else it
+                }
+                delay(minOf(1_000L,remaining))
+            }
+        }
     } }
     fun volume(value: Float) = scope.launch { guard.withLock {
         if(value.isFinite()) {
@@ -1243,18 +1346,27 @@ internal class DesktopSession(
         if (index !in s.queue.indices) return@withLock
         val rows=s.queue.toMutableList(); rows.removeAt(index)
         if (rows.isEmpty()) {
-            releaseAudio(); _state.value=PlayerState(repeatMode=s.repeatMode); _progress.value=PlaybackProgress()
+            waitingForInternet.getAndSet(null)?.cancel()
+            navigator.reset()
+            releaseAudio()
+            _state.value=PlayerState(repeatMode=s.repeatMode,sleepTimerRemainingMs=sleepDeadline.get()?.remainingMs())
+            _progress.value=audioProgress()
         } else {
             val newIndex=(if(index<s.currentIndex) s.currentIndex-1 else s.currentIndex).coerceIn(rows.indices)
-            _state.update { it.copy(queue=rows,currentIndex=newIndex) }
-            navigator.onQueueReplaced(rows.size,newIndex,s.repeatMode)
-            if(index==s.currentIndex) openIndexLocked(newIndex,s.isPlaying)
+            navigator.onTrackRemovedFromQueue(index,newIndex,rows.size,s.repeatMode)
+            _state.update {it.copy(queue=rows,currentIndex=newIndex).withNavCapabilities()}
+            if(index==s.currentIndex) {
+                waitingForInternet.getAndSet(null)?.cancel()
+                manualTransition.getAndSet(null)?.cancel()
+                openIndexLocked(newIndex,true)
+            }
         }
         persistLocked()
     } }
     fun clear() = choose { guard.withLock {
-        releaseAudio(); navigator.reset(); _state.value=PlayerState(repeatMode=_state.value.repeatMode)
-        _progress.value=PlaybackProgress()
+        releaseAudio(); navigator.reset()
+        _state.value=PlayerState(repeatMode=_state.value.repeatMode,sleepTimerRemainingMs=sleepDeadline.get()?.remainingMs())
+        _progress.value=audioProgress()
         persistLocked()
     } }
     override fun close() {

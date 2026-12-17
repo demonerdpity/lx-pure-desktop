@@ -14,6 +14,33 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.nio.file.Path
 
+internal const val DESKTOP_PERSISTED_QUEUE_SIZE=5_000
+internal const val DESKTOP_RECENT_PLAYBACK_SIZE=200
+internal const val DESKTOP_SEARCH_HISTORY_SIZE=50
+
+// Port Android v1.1.19 PlaybackSessionStore.sliceQueueForPersistence: preserve the active
+// track and exact relative order, rather than taking a prefix and shifting the saved cursor.
+internal fun sliceDesktopQueueForPersistence(queue:List<Track>,currentIndex:Int):Pair<List<Track>,Int> {
+    if(queue.isEmpty())return emptyList<Track>() to -1
+    val safeIdx=currentIndex.coerceIn(0,queue.lastIndex)
+    if(queue.size<=DESKTOP_PERSISTED_QUEUE_SIZE)return queue to safeIdx
+    val half=DESKTOP_PERSISTED_QUEUE_SIZE/2
+    var start=(safeIdx-half).coerceAtLeast(0)
+    var end=start+DESKTOP_PERSISTED_QUEUE_SIZE
+    if(end>queue.size) {
+        end=queue.size
+        start=(end-DESKTOP_PERSISTED_QUEUE_SIZE).coerceAtLeast(0)
+    }
+    return queue.subList(start,end) to (safeIdx-start)
+}
+
+internal fun restoredAndroidResumePosition(savedMs:Long,durationMs:Long):Long {
+    val position=savedMs.coerceAtLeast(0L)
+    return if(durationMs>5_000L && position>=durationMs-1_500L)(durationMs-2_000L).coerceAtLeast(0L)
+    else if(durationMs>0L && position>durationMs)durationMs
+    else position
+}
+
 @Serializable
 internal data class DesktopPlaybackProfile(
     val local: List<Track> = emptyList(),
@@ -35,19 +62,22 @@ internal data class DesktopPlaybackProfile(
     val animatedCover: Boolean = true,
     val gain: Float = 1f,
     val queueSource: PlaybackQueueSource? = null,
-    val meteredDataSaver: Boolean = true
+    val meteredDataSaver: Boolean = true,
+    val privatePlaylistRows: List<DesktopPrivatePlaylist> = emptyList()
 ) {
     fun supported(): DesktopPlaybackProfile {
-        val safe = queue.take(1000)
+        val (safe,safeIndex)=sliceDesktopQueueForPersistence(queue,queueIndex)
         return copy(local = local.asSequence().filter(Track::isLocal).distinctBy(Track::id).take(2500).toList(),
-            recent = recent.distinctBy(Track::id).take(140),
-            searchHistory=searchHistory.mapNotNull(::safeSearchTerm).distinctBy(String::lowercase).take(30),
+            recent = recent.distinctBy(Track::id).take(DESKTOP_RECENT_PLAYBACK_SIZE),
+            searchHistory=searchHistory.mapNotNull(::safeSearchTerm).distinct().take(DESKTOP_SEARCH_HISTORY_SIZE),
             localLoved=localLoved.take(2500).toSet(),
             localPlaylists=localPlaylists.mapNotNull(DesktopLocalPlaylist::valid)
                 .distinctBy(DesktopLocalPlaylist::id).take(MAX_LOCAL_PLAYLISTS),
+            privatePlaylistRows=privatePlaylistRows.mapNotNull(DesktopPrivatePlaylist::valid)
+                .distinctBy(DesktopPrivatePlaylist::id).take(com.lxpure.music.domain.model.LibraryLimits.MAX_TOTAL_PLAYLISTS),
             networkPlaylists=networkPlaylists.mapNotNull(DesktopNetworkPlaylist::valid).distinctBy(DesktopNetworkPlaylist::id)
                 .take(MAX_NETWORK_PLAYLISTS),
-            queue=safe,queueIndex=queueIndex.coerceIn(-1,safe.lastIndex),resumeMs=resumeMs.coerceAtLeast(0),
+            queue=safe,queueIndex=safeIndex,resumeMs=if(queueIndex in queue.indices)resumeMs.coerceAtLeast(0) else 0L,
             queueSource=queueSource?.normalizedDesktopOrigin()?.takeIf {safe.isNotEmpty()},
             gain=if(gain.isFinite())gain.coerceIn(0f,1f) else 1f)
     }

@@ -57,6 +57,18 @@ jobs:
           [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $fixtures).Path 'ci-ogg-flac.ogg'),[Convert]::FromBase64String((Get-Content native/tests/synthetic-ogg-flac-fixture.b64 -Raw)))
           python native/tests/generate_gapless_bench.py build/native/gapless-bench-48k.wav
           if($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Render the actual Windows app playlist sheet at 100 and 200 percent
+        shell: pwsh
+        env:
+          SKIKO_RENDER_API: SOFTWARE
+        run: |
+          gradle --no-daemon --console=plain run '--args=--render-preview build/windows-internal-044-frames'
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach($scale in 100,200) {
+              $frame=Get-Item -LiteralPath "build/windows-internal-044-frames/lx-app-proof-add-playlist-$scale.png"
+              if($frame.Length -lt 15000) {throw 'Unexpected empty playlist sheet frame.'}
+              Write-Output ("Actual app playlist sheet: {0}% {1} B SHA-256 {2}" -f $scale,$frame.Length,(Get-FileHash $frame.FullName -Algorithm SHA256).Hash.ToLower())
+          }
       - name: Verify in-place upgrade from exact 0.4.2, installed playback and safe uninstall
         shell: pwsh
         env:
