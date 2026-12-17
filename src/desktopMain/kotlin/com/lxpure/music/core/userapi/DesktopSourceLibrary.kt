@@ -169,8 +169,15 @@ internal class DesktopSourceLibrary(profile: Path) {
             } && !value.all { it.isDigit() || it=='.' } &&
                 value.substringAfterLast('.').any { it in 'a'..'z' }
         fun suggestHosts(items:List<PendingSource>):List<String> = items.asSequence()
-            .flatMap { Regex("""https://([a-zA-Z0-9.-]+)""").findAll(it.raw).take(24)
-                .map { match->match.groupValues[1].lowercase(Locale.ROOT) } }
+            .flatMap { item ->
+                val explicit=Regex("""https://([a-zA-Z0-9.-]+)""").findAll(item.raw).take(24)
+                    .map { match->match.groupValues[1] }
+                // Suggest only quoted literal values in a shallow domains object, never
+                // execute the file or grant anything automatically.
+                val domainMap=Regex("""\bdomains\s*:\s*\{([^{}]{1,1600})\}""").find(item.raw)?.groupValues?.get(1)
+                val literal=Regex("""(?m)^\s*[A-Za-z][A-Za-z0-9_]{0,24}\s*:\s*['"]([A-Za-z0-9.-]{4,253})['"]\s*(?:,|$)""")
+                    .findAll(domainMap.orEmpty()).take(20).map { it.groupValues[1] }
+                (explicit+literal).map { it.lowercase(Locale.ROOT) } }
             .filter(::admissibleHost).distinct().take(16).toList()
         fun parseHosts(raw:String):Set<String> = raw.lowercase(Locale.ROOT).split(Regex("[\\s,，]+"))
             .filter(String::isNotBlank).toSet().also {

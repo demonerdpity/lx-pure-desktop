@@ -1151,11 +1151,14 @@ internal class DesktopSession(
             }
             val crossPlatform=stored.value.automaticCrossPlatform
             val linked=if(crossPlatform) (song.alternates+alternateLookup(song)).distinctBy(Track::id) else emptyList()
+            val sourceFailures=linkedSetOf<com.lxpure.music.core.userapi.DesktopSourceFailure>()
             val resolved=fallback.firstPlayable(song.copy(alternates=linked),selection.quality,active,
+                onFailure={sourceFailures.add(it)},
                 allowAlternates=crossPlatform,preferredSourceId=prefer,
                 discoverAlternates={codes->dynamicLookup(song,codes)}) { candidate ->
                 acceptBoundedSource(candidate,play,resume,if(active.size>1)sourceCandidateTimeoutMs else 30_000L)
-            } ?: error("所有已授权音源都没能播放这首歌；可检查域名权限、脚本或音质。")
+            } ?: error(com.lxpure.music.core.userapi.DesktopSourceFailure.entries.firstOrNull{it in sourceFailures}?.hint
+                ?:com.lxpure.music.core.userapi.DesktopSourceFailure.UNSUPPORTED.hint)
             playable=true
             activeResolved=resolved.candidate.track
             activeOutputFingerprint=if(play)connectivity.outputFingerprint() else null

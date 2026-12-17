@@ -23,6 +23,24 @@ class DesktopScriptRuntimeTest {
         lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:'music', actions:['musicUrl'], qualitys:[$qualities]}}});
     """.trimIndent(), hosts)
 
+    @Test fun networkDenialAndUnapprovedHostAreNotReportedAsNoSong() = runBlocking {
+        val outcomes=linkedSetOf<DesktopSourceFailure>()
+        val bridge=ScriptRequest { _,_,options ->
+            assertTrue(boundedDesktopScriptTimeout(options) in 1..10_000)
+            throw java.net.SocketTimeoutException()
+        }
+        val bad=js("未授权", "return 'https://unapproved.synthetic.example/a';")
+        val slow=js("慢请求","""
+            return new Promise(function(ok,fail){lx.request('$url',{timeout:8000},function(err){fail(err);});});
+        """.trimIndent())
+        val fallback=DesktopSourceFallback(DesktopScriptRuntime(bridge))
+        assertNull(fallback.firstPlayable(track,AudioQuality.FLAC,listOf(bad,slow),
+            onFailure={outcomes.add(it)}) { it })
+        assertTrue(DesktopSourceFailure.AUTHORIZATION in outcomes)
+        assertTrue(DesktopSourceFailure.TIMEOUT in outcomes)
+        assertFalse(DesktopSourceFailure.UNSUPPORTED in outcomes)
+    }
+
     @Test fun firstScriptErrorFallsBackThroughOriginalPreload() = runBlocking {
         val one = js("一号","throw Error('unavailable');")
         val two = js("二号","return '$url';")

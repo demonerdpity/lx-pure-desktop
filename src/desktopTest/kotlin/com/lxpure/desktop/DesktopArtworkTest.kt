@@ -30,6 +30,26 @@ class DesktopArtworkTest {
         assertNull(DesktopArtworkCache.decodeThumbnail(ByteArray(2_000_001),144))
         assertNull(DesktopArtworkCache.decodeThumbnail("not-an-encoded-cloud-art-image".toByteArray(),144))
     }
+    @Test fun acceptsRealWebpWithBoundedPixelSize() {
+        val raw=java.util.Base64.getDecoder().decode("UklGRhoBAABXRUJQVlA4TA4BAAAv/8AdABcgEEhYU1h2NbFgAjKv/D16xIKJ/zuAlFKa/3hZBZBr243bAAuUgH5QAhZAE+lrrtMmvz4OlWkT0f8J6L/UKiKTXB7mHHlaU/SZDDFZjBmyXBNsLSbIZu28fl348sh2gk93hM5lO9lsL9h0T8hcgMlliOBShHAJtJgck0yGCSbFyEkEXDyOSh5DxTkUJTwCr1M4Lk9huDiF4uQuyYV1j/yK/BmxK+J/jF+RPyN9Rd0kvaBvkuHiFI7LUzSujqGwpjFUnMNRydOoIlJQH8QwweSYZGpMUSmkqQwRXI5IrlZAk9lesPlesrVuNb3tBF/v1ABbi564ViNsJXqmLvTUZzXGH2UPVhHpv8c=")
+        val decoded=assertNotNull(DesktopArtworkCache.decodeThumbnail(raw,144))
+        assertEquals(144,decoded.width)
+        assertTrue(decoded.height in 60..80)
+    }
+
+    @Test fun coverRedirectOnlyAcceptsSameHostOrKnownCdnWithoutPrivateQuery() {
+        val known=setOf("img.synthetic.example","cdn.synthetic.example")
+        val first=URI("https://img.synthetic.example/album.jpg")
+        assertEquals("https://img.synthetic.example/redirected.webp",
+            DesktopSourceHttp.approvedArtworkRedirect(first,"/redirected.webp",known,known).toString())
+        val other="https://cdn.synthetic.example/album.webp"
+        assertEquals(other,DesktopSourceHttp.approvedArtworkRedirect(first,other,known,known).toString())
+        assertNull(DesktopSourceHttp.approvedArtworkRedirect(first,other+"?private=1",known,known))
+        assertNull(DesktopSourceHttp.approvedArtworkRedirect(first,"http://img.synthetic.example/album.jpg",known,known))
+        assertNull(DesktopSourceHttp.approvedArtworkRedirect(first,"https://127.0.0.1/album.jpg",known,known))
+        assertNull(DesktopSourceHttp.approvedArtworkRedirect(first,"https://unknown.synthetic.example/album.jpg",known,known))
+    }
+
     @Test fun onlyPublicArtworkIsCachedAndNoStoreOrCookieResponsesAreNeverStored() {
         val folder=Files.createTempDirectory("lx-artwork-disk-proof")
         val fixture=BufferedImage(4,4,BufferedImage.TYPE_INT_RGB)

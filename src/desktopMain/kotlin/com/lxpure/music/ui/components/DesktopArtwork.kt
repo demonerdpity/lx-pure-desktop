@@ -10,6 +10,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
+import org.jetbrains.skia.Surface
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.file.Path
@@ -68,6 +69,23 @@ internal class DesktopArtworkCache(private val domains:Set<String>,
     companion object {
         internal fun decodeThumbnail(raw:ByteArray,maxPx:Int):ImageBitmap? {
             if(raw.size !in 12..2_000_000 || maxPx !in 48..1024) return null
+            if(raw.copyOfRange(0,4).decodeToString()=="RIFF" && raw.copyOfRange(8,12).decodeToString()=="WEBP") {
+                return runCatching {
+                    Image.makeFromEncoded(raw).use { source ->
+                        val w=source.width
+                        val h=source.height
+                        if(w !in 1..4096 || h !in 1..4096 || w.toLong()*h>4_000_000L)return null
+                        val scale=(maxPx.toFloat()/maxOf(w,h)).coerceAtMost(1f)
+                        val boundsW=(w*scale).toInt().coerceAtLeast(1)
+                        val boundsH=(h*scale).toInt().coerceAtLeast(1)
+                        Surface.makeRasterN32Premul(boundsW,boundsH).use { target->
+                            target.canvas.scale(boundsW.toFloat()/w,boundsH.toFloat()/h)
+                            target.canvas.drawImage(source,0f,0f)
+                            target.makeImageSnapshot().use { it.toComposeImageBitmap() }
+                        }
+                    }
+                }.getOrNull()
+            }
             val small=MemoryCacheImageInputStream(ByteArrayInputStream(raw)).use{ input->
                 val readers=ImageIO.getImageReaders(input)
                 if(!readers.hasNext()) return null

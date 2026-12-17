@@ -22,6 +22,7 @@ internal class DesktopSourceHealth(
         val supported=runtime.use(source){supported()}
         require(supported.isNotEmpty()){ "音源未声明可用音乐平台。" }
         var tested=false
+        val failures=linkedSetOf<DesktopSourceFailure>()
         val match=withTimeoutOrNull(15_000L) {
             for(platform in listOf(MusicSource.KW,MusicSource.KG,MusicSource.TX,MusicSource.WY)) {
                 if(platform.code !in supported)continue
@@ -30,15 +31,21 @@ internal class DesktopSourceHealth(
                 }?:continue
                 tested=true
                 val start=System.nanoTime()
-                val address=try{runtime.use(source){musicUrl(track,AudioQuality.Q128K)}}
-                    catch(cancel:CancellationException){throw cancel}catch(_:Exception){null}
-                if(address!=null && accepts(ScriptCandidate(source,track,AudioQuality.Q128K,address))) {
-                    return@withTimeoutOrNull ((System.nanoTime()-start)/1_000_000).coerceAtLeast(1L)
+                val address=try{runtime.use(source,{failures.add(it)}){musicUrl(track,AudioQuality.Q128K,6_000L)}}
+                    catch(cancel:CancellationException){throw cancel}
+                    catch(_:Exception){failures.add(DesktopSourceFailure.SCRIPT);null}
+                if(address!=null) {
+                    if(accepts(ScriptCandidate(source,track,AudioQuality.Q128K,address)))
+                        return@withTimeoutOrNull ((System.nanoTime()-start)/1_000_000).coerceAtLeast(1L)
+                    failures.add(DesktopSourceFailure.MEDIA)
                 }
             }
             null
         }
         if(match!=null)SourceHealth(supported,match)
-        else SourceHealth(supported,warning=if(tested)"测速未通过：测试曲目未返回可用音频。" else "测速未完成：没有可用于检测的公开曲目。")
+        else SourceHealth(supported,warning=if(tested)
+            "测速未通过："+(DesktopSourceFailure.entries.firstOrNull{it in failures}?.hint
+                ?:DesktopSourceFailure.UNSUPPORTED.hint)
+            else "测速未完成：没有找到可用于检测的公开曲目。")
     }
 }

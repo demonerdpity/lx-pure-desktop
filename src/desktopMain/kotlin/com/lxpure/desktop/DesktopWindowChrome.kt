@@ -2,10 +2,10 @@ package com.lxpure.desktop
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.window.WindowDraggableArea
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropSquare
@@ -22,6 +22,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
@@ -42,7 +44,7 @@ import java.awt.MouseInfo
 import java.awt.Point
 import java.awt.Rectangle
 
-internal const val DESKTOP_PREVIEW_VERSION = "0.4.4"
+internal const val DESKTOP_PREVIEW_VERSION = "0.4.5"
 
 /**
  * A borderless AWT frame on Windows ignores Frame.MAXIMIZED_BOTH. Fit the current
@@ -67,6 +69,16 @@ internal class DesktopWindowPlacement {
             fittedFrame=frame
             maximized=true
         }
+    }
+
+    fun beginDrag(frame:Frame,pointer:Point):Point {
+        if(!maximized) return Point(pointer.x-frame.x,pointer.y-frame.y)
+        val fraction=((pointer.x-frame.x).toDouble()/frame.width.coerceAtLeast(1)).coerceIn(0.0,1.0)
+        val top=(pointer.y-frame.y).coerceIn(4,42)
+        toggle(frame)
+        val anchor=Point((fraction*frame.width).toInt(),top)
+        frame.setLocation(pointer.x-anchor.x,pointer.y-anchor.y)
+        return anchor
     }
 
     fun reapplyOnRemount(frame:Frame) {
@@ -116,7 +128,7 @@ internal fun isDesktopWindowMinimized(frame:Frame):Boolean {
     SideEffect {if(frame.isShowing)placement.reapplyOnRemount(frame)}
     DesktopTitleStrip(placement.maximized,menuVisible,onMenu,{minimizeDesktopWindow(frame,state,true)},
         {placement.toggle(frame)},onClose) { modifier,content ->
-        if(placement.maximized)Box(modifier){content()} else WindowDraggableArea(modifier) {content()}
+        Box(modifier.titleDrag(frame,placement)) {content()}
     }
 }
 
@@ -128,7 +140,7 @@ internal fun isDesktopWindowMinimized(frame:Frame):Boolean {
     Row(Modifier.fillMaxWidth().height(46.dp).background(colors.background).padding(start=14.dp,end=6.dp),
         verticalAlignment=Alignment.CenterVertically) {
         dragArea(Modifier.weight(1f).fillMaxHeight()) {
-            Row(Modifier.fillMaxSize().pointerInput(maximized) { detectTapGestures(onDoubleTap={maximize()}) },
+            Row(Modifier.fillMaxSize(),
                 verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(24.dp).clip(RoundedCornerShape(8.dp)).background(colors.accent.copy(alpha=.16f)),
                     contentAlignment=Alignment.Center) {
@@ -155,6 +167,49 @@ internal fun isDesktopWindowMinimized(frame:Frame):Boolean {
                 DropdownMenuItem(text={Text(if(maximized)"还原窗口" else "最大化")},onClick={onMenu(false);maximize()})
                 DropdownMenuItem(text={Text("最小化")},onClick={onMenu(false);minimize()})
                 DropdownMenuItem(text={Text("关闭窗口")},onClick={onMenu(false);onClose()})
+            }
+        }
+    }
+}
+
+/** One gesture owns the caption: no nested tap detector can consume the drag.
+ * Store the screen coordinates because the Compose local origin moves during a drag. */
+private fun Modifier.titleDrag(frame:Frame,placement:DesktopWindowPlacement):Modifier=pointerInput(frame,placement) {
+    var lastClick=0L
+    var lastPoint:Point?=null
+    awaitEachGesture {
+        val down=awaitFirstDown(requireUnconsumed=true)
+        if(down.type==PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed)return@awaitEachGesture
+        val origin=MouseInfo.getPointerInfo()?.location?:return@awaitEachGesture
+        val pressBounds=frame.bounds
+        var anchor:Point?=null
+        var moved=false
+        while(true) {
+            val event=awaitPointerEvent()
+            val change=event.changes.firstOrNull { it.id==down.id }?:break
+            if(change.isConsumed)break
+            if(!change.pressed) {
+                if(!moved) {
+                    val last=lastPoint
+                    if(last!=null && change.uptimeMillis-lastClick in 40L..viewConfiguration.doubleTapTimeoutMillis &&
+                        last.distance(origin)<=viewConfiguration.touchSlop*2) {
+                        placement.toggle(frame);lastPoint=null;lastClick=0
+                    } else {lastPoint=origin;lastClick=change.uptimeMillis}
+                }
+                change.consume()
+                break
+            }
+            val now=MouseInfo.getPointerInfo()?.location?:continue
+            if(!moved && now.distance(origin)>4) {
+                moved=true
+                lastPoint=null
+                anchor=if(placement.maximized) placement.beginDrag(frame,now)
+                    else Point(origin.x-pressBounds.x,origin.y-pressBounds.y)
+            }
+            if(moved) {
+                val offset=anchor?:continue
+                frame.setLocation(now.x-offset.x,now.y-offset.y)
+                change.consume()
             }
         }
     }
@@ -196,12 +251,12 @@ internal fun resizedDesktopBounds(start:Rectangle,minimum:Dimension,edge:Desktop
                     }
                 })
         }
-        val edge=5.dp
+        val edge=4.dp
         grip(DesktopResizeEdge.Left,Modifier.align(Alignment.CenterStart).fillMaxHeight().width(edge))
         grip(DesktopResizeEdge.Right,Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(edge))
         grip(DesktopResizeEdge.Top,Modifier.align(Alignment.TopCenter).fillMaxWidth().height(edge))
         grip(DesktopResizeEdge.Bottom,Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(edge))
-        grip(DesktopResizeEdge.TopLeft,Modifier.align(Alignment.TopStart).size(11.dp))
+        grip(DesktopResizeEdge.TopLeft,Modifier.align(Alignment.TopStart).size(8.dp))
         grip(DesktopResizeEdge.TopRight,Modifier.align(Alignment.TopEnd).size(11.dp))
         grip(DesktopResizeEdge.BottomLeft,Modifier.align(Alignment.BottomStart).size(11.dp))
         grip(DesktopResizeEdge.BottomRight,Modifier.align(Alignment.BottomEnd).size(11.dp))

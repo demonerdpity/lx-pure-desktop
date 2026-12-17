@@ -1,0 +1,160 @@
+name: 'Windows 0.4.5 internal codec, playback, upgrade and resource verification'
+on:
+  push:
+    branches: ["ci/ci/windows-source-cover-chrome-045"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/ci/windows-source-cover-chrome-045'
+    runs-on: windows-2025
+    timeout-minutes: 29
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Build the checksum-pinned native codecs and verify synthetic playback
+        shell: pwsh
+        run: ./tools/build-native-windows.ps1
+      - name: All Windows tests with official isolated synchronization and synthetic audio
+        shell: pwsh
+        run: ./tools/verify-windows-sync.ps1
+      - name: Produce an internal x64 Setup without publishing or uploading
+        shell: pwsh
+        run: |
+          $source='C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          if(Test-Path -LiteralPath $source) {$env:PATH="$source;$env:PATH"}
+          gradle --no-daemon --console=plain createDistributable
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./tools/windows-preview-jpackage/package-options.ps1
+          $build=@(Get-ChildItem -LiteralPath build/compose/binaries/main/exe -Filter LXPureDeskKotlin-0.4.5.exe -File)
+          if($build.Count -ne 1 -or $build[0].Length -gt 200000000) {throw 'Internal installer missing or over 200 MB.'}
+          $exe=$build[0]
+          $bits=[System.IO.File]::OpenRead($exe.FullName)
+          try {
+              $reader=[System.IO.BinaryReader]::new($bits)
+              if($reader.ReadUInt16() -ne 0x5A4D) {throw 'Missing PE header.'}
+              $bits.Position=0x3c
+              $start=$reader.ReadUInt32()
+              if($start -lt 0x40 -or $start -gt 1048576) {throw 'Invalid PE pointer.'}
+              $bits.Position=$start
+              if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {throw 'Not a Windows x64 executable.'}
+          } finally {$bits.Dispose()}
+          if((Get-AuthenticodeSignature -LiteralPath $exe.FullName).Status.ToString() -ne 'NotSigned') {throw 'Unexpected installer signature.'}
+          Write-Output ("Internal setup only: {0} B, SHA-256 {1}; no upload or release." -f $exe.Length,(Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower())
+          $fixtures='build/native/installed-codecs'
+          New-Item -ItemType Directory -Force $fixtures | Out-Null
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $fixtures).Path 'ci-vorbis.ogg'),[Convert]::FromBase64String((Get-Content native/tests/synthetic-vorbis-fixture.b64 -Raw)))
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $fixtures).Path 'ci-opus.opus'),[Convert]::FromBase64String((Get-Content native/tests/synthetic-opus-fixture.b64 -Raw)))
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $fixtures).Path 'ci-ogg-flac.ogg'),[Convert]::FromBase64String((Get-Content native/tests/synthetic-ogg-flac-fixture.b64 -Raw)))
+          python native/tests/generate_gapless_bench.py build/native/gapless-bench-48k.wav
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Render the actual Windows app playlist sheet at 100 and 200 percent
+        shell: pwsh
+        env:
+          SKIKO_RENDER_API: SOFTWARE
+        run: |
+          gradle --no-daemon --console=plain run '--args=--render-preview build/windows-internal-045-frames'
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach($scale in 100,200) {
+              $frame=Get-Item -LiteralPath "build/windows-internal-045-frames/lx-app-proof-add-playlist-$scale.png"
+              if($frame.Length -lt 15000) {throw 'Unexpected empty playlist sheet frame.'}
+              Write-Output ("Actual app playlist sheet: {0}% {1} B SHA-256 {2}" -f $scale,$frame.Length,(Get-FileHash $frame.FullName -Algorithm SHA256).Hash.ToLower())
+          }
+      - name: Fetch byte-exact earlier 0.4.4 Setup from its official non-ZIP artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50062079985
+          artifact-ids: 17120338779
+          skip-decompress: true
+          digest-mismatch: error
+          path: build/verified-old-044
+      - name: Verify installed upgrade, original HTTPS link imports, window movement, authorized playback, source test and cover loading
+        shell: pwsh
+        run: |
+          $old=@(Get-ChildItem -LiteralPath build/verified-old-044 -Recurse -File -Filter 'LXPureDeskKotlin-0.4.4-win-x64-Setup.exe')
+          $new=@(Get-ChildItem -LiteralPath build/compose/binaries/main/exe -File -Filter 'LXPureDeskKotlin-0.4.5.exe')
+          if($old.Count -ne 1 -or $new.Count -ne 1) {throw 'Missing verified prior Setup or new candidate.'}
+          & ./tools/verify-windows-internal-045-upgrade.ps1 -Previous $old[0].FullName -Next $new[0].FullName
+      - name: Seal the unsigned user preview after all existing Windows gates pass
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $proof=Get-Content -LiteralPath build/windows-internal-045-upgrade-proof.json -Raw | ConvertFrom-Json
+          if($proof.candidate -ne '0.4.5' -or $proof.upgradeFrom -ne '0.4.4' -or -not $proof.retainedExactProfile -or -not $proof.decryptedOldProfile -or -not $proof.startMenuIntact -or -not $proof.uninstallKeepsIndependentProfile -or -not $proof.chromelessWindowVerified -or -not $proof.installedVorbisAndOpusVerified -or -not $proof.realHttpsCataloguePlayback -or -not $proof.sameOriginTimedLyrics -or -not $proof.simulatedCatalogueAndRealAudioFailover -or $proof.mobilePublicCatalogueVerified -ne $false) {
+              throw 'The required installed preview proof is missing or inconsistent.'
+          }
+          $options=Get-Content -LiteralPath build/windows-installer-options-proof.json -Raw | ConvertFrom-Json
+          if($options.setupSha256 -ne $proof.setupSha256 -or -not $options.pathHonored -or -not $options.defaultNoDesktopShortcut -or -not $options.chosenDesktopShortcut -or -not $options.keepsUnrelatedFile) { throw 'Installer choices were not verified.' }
+          $origin='build/compose/binaries/main/exe/LXPureDeskKotlin-0.4.5.exe'
+          $candidate=Get-Item -LiteralPath $origin
+          if($candidate.Length -lt 1000000 -or $candidate.Length -gt 200000000 -or (Get-AuthenticodeSignature -LiteralPath $origin).Status.ToString() -ne 'NotSigned') {
+              throw 'Expected the unsigned Windows x64 preview within the size cap.'
+          }
+          if((Get-FileHash -LiteralPath $origin -Algorithm SHA256).Hash.ToLower() -ne $proof.setupSha256) {
+              throw 'The installer changed after installed verification.'
+          }
+          [void](New-Item -ItemType Directory -Path build/next-preview-delivery)
+          $download='build/next-preview-delivery/LXPureDeskKotlin-0.4.5-win-x64-Setup.exe'
+          Copy-Item -LiteralPath $origin -Destination $download
+          if((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLower() -ne $proof.setupSha256) {
+              throw 'The uploaded preview would differ from the tested installer.'
+          }
+          Write-Output ("Verified user preview, not a Release: {0}, {1} B, SHA-256 {2}; third-party public catalogues are not fully verified." -f $download,$candidate.Length,$proof.setupSha256)
+      - name: Upload the verified Setup.exe without ZIP
+        id: upload_setup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: build/next-preview-delivery/LXPureDeskKotlin-0.4.5-win-x64-Setup.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify the original EXE downloads without decompressing
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ steps.upload_setup.outputs.artifact-id }}
+          path: build/verify-raw-windows-preview
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Prove the downloaded file is the Windows executable tested above
+        shell: pwsh
+        env:
+          LX_ARTIFACT_DIGEST: ${{ steps.upload_setup.outputs.artifact-digest }}
+          LX_ARTIFACT_URL: ${{ steps.upload_setup.outputs.artifact-url }}
+        run: |
+          $proof=Get-Content -LiteralPath build/windows-internal-045-upgrade-proof.json -Raw | ConvertFrom-Json
+          $source=Get-Item -LiteralPath build/next-preview-delivery/LXPureDeskKotlin-0.4.5-win-x64-Setup.exe
+          $files=@(Get-ChildItem -LiteralPath build/verify-raw-windows-preview -Recurse -File)
+          if($files.Count -ne 1 -or $files[0].Name -ne $source.Name -or $files[0].Length -ne $source.Length) {
+              throw 'Artifact did not download as the original single EXE.'
+          }
+          $digest=(Get-FileHash -LiteralPath $files[0].FullName -Algorithm SHA256).Hash.ToLower()
+          if($digest -ne $proof.setupSha256 -or $digest -ne ($env:LX_ARTIFACT_DIGEST -replace '^sha256:','').ToLower()) {
+              throw 'Round-trip SHA-256 mismatch.'
+          }
+          $stream=[IO.File]::OpenRead($files[0].FullName)
+          try {
+              $reader=[IO.BinaryReader]::new($stream)
+              if($reader.ReadUInt16() -ne 0x5A4D) {throw 'Downloaded content is not an executable.'}
+              $stream.Position=0x3c
+              $hdr=$reader.ReadUInt32()
+              if($hdr -lt 0x40 -or $hdr -gt 1048576) {throw 'Invalid executable header.'}
+              $stream.Position=$hdr
+              if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {throw 'Downloaded file is not Windows x64 PE.'}
+          } finally { $stream.Dispose() }
+          if($env:LX_ARTIFACT_URL -notmatch ('^https://github\.com/demonerdpity/lx-pure-desktop/actions/runs/'+$env:GITHUB_RUN_ID+'/artifacts/\d+$')) {
+              throw 'Returned link is not a normal authenticated artifact permalink.'
+          }
+          Write-Output ("VERIFIED RAW SETUP: {0}, {1} bytes, SHA-256 {2}, PE x64 no ZIP; authenticated GitHub Actions (not a Release): {3}" -f $files[0].Name,$files[0].Length,$digest,$env:LX_ARTIFACT_URL)

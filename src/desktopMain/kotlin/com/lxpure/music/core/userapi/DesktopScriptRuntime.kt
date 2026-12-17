@@ -13,6 +13,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import java.net.URI
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.URLDecoder
 import java.nio.file.Files
 import java.nio.file.Path
@@ -45,6 +47,18 @@ internal data class DesktopScript(
     val id=storedId?:contentId
 }
 internal fun interface ScriptRequest { fun request(source: DesktopScript, url: String, options: JsonObject): JsonObject }
+
+internal enum class DesktopSourceFailure(val hint:String) {
+    AUTHORIZATION("脚本请求或返回的播放地址未获授权。请到自定义音源管理核对该脚本的 HTTPS 域名权限。"),
+    TIMEOUT("音源请求超时，未能确认这首歌是否可用。"),
+    NETWORK("音源网络请求失败，未能确认这首歌是否可用。"),
+    SCRIPT("音源脚本返回错误，未能确认这首歌是否可用。"),
+    MEDIA("音源返回了地址，但音频没有成功读取或解码。"),
+    UNSUPPORTED("已启用的音源没有为这首歌的平台和音质提供可用地址。")
+}
+
+internal fun boundedDesktopScriptTimeout(options:JsonObject):Long =
+    (options["timeout"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()?.coerceIn(1_000L,10_000L) ?: 6_500L
 
 private fun JsonElement?.obj() = this as? JsonObject
 private fun JsonElement?.atom() = (this as? JsonPrimitive)?.contentOrNull
@@ -95,7 +109,8 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
     }
 
     private data class RuntimeEvent(val action: String, val body: JsonElement)
-    internal fun <T> use(source: DesktopScript, action: SourceSession.() -> T): T {
+    internal fun <T> use(source: DesktopScript, diagnose:(DesktopSourceFailure)->Unit={},
+        action: SourceSession.() -> T): T {
         val code = LxScriptParser.normalizeScript(source.code)
         require('\u0000' !in code && code.toByteArray().size <= LxScriptParser.MAX_SINGLE_SCRIPT_BYTES)
         val tags = LxScriptParser.parse(code, source.name)
@@ -104,11 +119,12 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
         val key = UUID.randomUUID().toString().replace("-", "")
         val runtime = api.lxq_open(preload, metadata.toString(), code, key, utility)
             ?: error("音源脚本未能初始化")
-        return try { SourceSession(runtime, source).action() } finally { api.lxq_close(runtime) }
+        return try { SourceSession(runtime, source, diagnose).action() } finally { api.lxq_close(runtime) }
     }
 
     // A runtime is opened, used, and closed on one IO worker. No calls are made concurrently.
-    internal inner class SourceSession(private val pointer: Pointer, private val source: DesktopScript) {
+    internal inner class SourceSession(private val pointer: Pointer, private val source: DesktopScript,
+        private val diagnose:(DesktopSourceFailure)->Unit) {
         private val timers = mutableMapOf<Long, Long>()
         private var httpRemaining = 3
         private fun call(action: String, value: JsonElement) {
@@ -141,13 +157,28 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                             val requestKey = body["requestKey"].atom()?.takeIf { it.length <= 128 } ?: continue
                             val url = body["url"].atom().orEmpty()
                             val options = body["options"].obj() ?: JsonObject(emptyMap())
-                            val reply = if (httpRemaining-- > 0 && permittedSourceUri(url, source.hosts) != null &&
-                                deadline - System.nanoTime() > 250_000_000L) {
-                                runCatching { bridge?.request(source, url, options) }.getOrNull()
-                            } else null
+                            val timeLeft=(deadline-System.nanoTime())/1_000_000L
+                            val failure=when {
+                                permittedSourceUri(url,source.hosts)==null -> DesktopSourceFailure.AUTHORIZATION
+                                timeLeft<250 -> DesktopSourceFailure.TIMEOUT
+                                httpRemaining-- <= 0 || bridge==null -> DesktopSourceFailure.SCRIPT
+                                else -> null
+                            }
+                            var requestError=failure
+                            val reply=if(failure!=null) null else try {
+                                val bounded=JsonObject(options+("timeout" to JsonPrimitive(minOf(boundedDesktopScriptTimeout(options),timeLeft))))
+                                bridge?.request(source,url,bounded).also { response->
+                                    if(response?.get("statusCode").atom()?.toIntOrNull() in setOf(401,403,407,429))
+                                        diagnose(DesktopSourceFailure.NETWORK)
+                                }
+                            } catch(cancel:CancellationException) {throw cancel}
+                            catch(_:InterruptedIOException) {requestError=DesktopSourceFailure.TIMEOUT;null}
+                            catch(_:IOException) {requestError=DesktopSourceFailure.NETWORK;null}
+                            catch(_:Exception) {requestError=DesktopSourceFailure.SCRIPT;null}
+                            requestError?.let(diagnose)
                             call("response", buildJsonObject {
                                 put("requestKey", requestKey)
-                                put("error", if (reply == null) JsonPrimitive("音源地址未授权或请求失败") else JsonNull)
+                                put("error", if (reply == null) JsonPrimitive(requestError?.hint ?: "音源请求失败") else JsonNull)
                                 put("response", reply ?: JsonNull)
                             })
                         }
@@ -178,7 +209,8 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                 platform to support["qualitys"].items().mapNotNull { it.atom() }
             }.toMap()
         }
-        fun musicUrl(track: Track, quality: AudioQuality): URI? {
+        fun musicUrl(track: Track, quality: AudioQuality, budgetMs:Long=10_500L): URI? {
+            val deadline=System.nanoTime()+budgetMs*1_000_000L
             val key = UUID.randomUUID().toString()
             call("request", buildJsonObject {
                 put("requestKey", key)
@@ -191,10 +223,13 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                     })
                 })
             })
-            val reply = waitFor("response", System.nanoTime() + 3_500_000_000L, key) ?: return null
-            if (reply["status"].atom() != "true") return null
-            val url = reply["result"].obj()?.get("data").obj()?.get("url").atom() ?: return null
-            return permittedSourceUri(url, source.hosts)
+            val reply=waitFor("response",deadline,key) ?: return null.also {
+                diagnose(if(System.nanoTime()>=deadline) DesktopSourceFailure.TIMEOUT else DesktopSourceFailure.SCRIPT)
+            }
+            if(reply["status"].atom()!="true") return null.also { diagnose(DesktopSourceFailure.SCRIPT) }
+            val url=reply["result"].obj()?.get("data").obj()?.get("url").atom()
+                ?:return null.also{diagnose(DesktopSourceFailure.UNSUPPORTED)}
+            return permittedSourceUri(url,source.hosts).also { if(it==null) diagnose(DesktopSourceFailure.AUTHORIZATION) }
         }
     }
 }
@@ -209,6 +244,7 @@ internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) 
         track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
         preferredSourceId:String? = null, discoverAlternates: suspend (Set<String>)->List<Track> = {emptyList()},
         skipCandidate:(DesktopScript,Track)->Boolean={_,_->false},
+        onFailure:(DesktopSourceFailure)->Unit={},
         accept: suspend (ScriptCandidate) -> T?
     ): T? = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
@@ -224,24 +260,25 @@ internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) 
         suspend fun resolve(rows:List<Track>):T? {
             for (candidate in rows) for (band in bands) for (quality in AudioQuality.fallbackChain(preferred)) for (source in band) {
                 coroutineContext.ensureActive()
-                if (remaining()<=0) return null
+                if (remaining()<=0) { onFailure(DesktopSourceFailure.TIMEOUT);return null }
                 if (source.id in failed) continue
                 val result = try {
-                    runtime.use(source) {
+                    runtime.use(source,onFailure) {
                         val declared = supported()
-                        if (declared.isEmpty()) failed.add(source.id)
+                        if (declared.isEmpty()) { failed.add(source.id);onFailure(DesktopSourceFailure.SCRIPT) }
                         platforms.addAll(declared.keys)
                         val available = declared[candidate.source.code] ?: return@use null
                         if (quality.lxType !in available && !(available.isEmpty() && quality == AudioQuality.Q128K)) return@use null
                         if(skipCandidate(source,candidate))return@use null
-                        musicUrl(candidate, quality)
+                        musicUrl(candidate,quality,remaining().coerceIn(100L,10_500L))
                     }
                 } catch (stop: CancellationException) {
                     throw stop
                 } catch (_: Exception) {
-                    failed.add(source.id); null
+                    failed.add(source.id); onFailure(DesktopSourceFailure.SCRIPT);null
                 } ?: continue
                 accept(ScriptCandidate(source, candidate, quality, result))?.let { return it }
+                onFailure(DesktopSourceFailure.MEDIA)
             }
             return null
         }

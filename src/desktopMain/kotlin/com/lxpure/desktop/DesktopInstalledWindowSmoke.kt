@@ -15,6 +15,10 @@ import com.sun.jna.Platform
 import java.awt.Dimension
 import java.awt.Frame
 import java.awt.Rectangle
+import java.awt.Robot
+import java.awt.event.InputEvent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
@@ -56,11 +60,32 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
                     phase("awaiting visible frame")
                     withTimeout(8000){while(!frame.isShowing || frame.width<=0)delay(30)}
                     check(frame.isUndecorated && frame.isResizable) {"Windows still shows the legacy frame."}
-                    phase("resizing actual Windows frame")
+                    frame.toFront()
+                    delay(300)
+                    val monitor=desktopMonitorWorkArea(frame)
+                    val robot=Robot().apply { autoDelay=35 }
+                    suspend fun drag(fromX:Int,fromY:Int,dx:Int,dy:Int) {
+                        withContext(Dispatchers.IO) {
+                            robot.mouseMove(fromX,fromY)
+                            robot.mousePress(InputEvent.BUTTON1_DOWN_MASK)
+                            try {
+                                for(i in 1..10) robot.mouseMove(fromX+dx*i/10,fromY+dy*i/10)
+                            } finally {robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK)}
+                            robot.waitForIdle()
+                        }
+                    }
+                    phase("moving actual Windows title by mouse without resizing")
                     val before=Rectangle(frame.bounds)
-                    val resized=resizedDesktopBounds(before,frame.minimumSize,DesktopResizeEdge.BottomRight,67,39)
-                    frame.bounds=resized
-                    withTimeout(5000){while(frame.width!=resized.width || frame.height!=resized.height)delay(30)}
+                    drag(before.x+before.width/3,before.y+25,if(before.x+before.width+65<monitor.maxX)65 else -65,38)
+                    withTimeout(4500){while(frame.location==before.location)delay(30)}
+                    check(frame.size==before.size) {"Dragging the title resized the window."}
+                    phase("resizing actual Windows corner by mouse without moving top-left")
+                    val beforeResize=Rectangle(frame.bounds)
+                    val shrinkX=if(beforeResize.maxX+48>monitor.maxX) -44 else 44
+                    val shrinkY=if(beforeResize.maxY+34>monitor.maxY) -32 else 32
+                    drag(beforeResize.x+beforeResize.width-3,beforeResize.y+beforeResize.height-3,shrinkX,shrinkY)
+                    withTimeout(4500){while(frame.size==beforeResize.size)delay(30)}
+                    check(frame.location==beforeResize.location) {"Resizing the bottom-right corner moved the title."}
                     phase("maximizing into the actual Windows work area")
                     val normal=Rectangle(frame.bounds)
                     val workArea=desktopMonitorWorkArea(frame)
@@ -77,7 +102,7 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
                     minimizeDesktopWindow(frame,state,false)
                     withTimeout(6500){while(isDesktopWindowMinimized(frame)||!frame.isShowing)delay(40)}
                     stage.set("exiting after successful window checks")
-                    Files.writeString(output,"PASS installed $DESKTOP_PREVIEW_VERSION undecorated window, resize, maximize/restore and minimize/restore")
+                    Files.writeString(output,"PASS installed $DESKTOP_PREVIEW_VERSION undecorated window, real mouse caption drag and corner resize, maximize/restore and minimize/restore")
                 } catch(error:Exception) {
                     Files.writeString(output,"FAIL installed window during "+stage.get()+": "+(error.message?:error::class.simpleName))
                 } finally {exitApplication()}

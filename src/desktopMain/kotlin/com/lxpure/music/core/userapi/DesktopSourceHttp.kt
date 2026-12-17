@@ -29,12 +29,12 @@ import java.util.concurrent.TimeUnit
 
 /** Only HTTPS, no implicit proxy/redirect/cookies, and every address returned by DNS must be public. */
 internal object DesktopSourceHttp : ScriptRequest {
-    private val scriptHttp = client(1_800)
+    private val scriptHttp = client(10_000,5_000,10_000)
     private val mediaHttp = client(25_000)
     private val seekableHttp = client(3_200)
     private val documentHttp = client(7_500)
     private val playlistHttp = client(10_000,4_000,6_000)
-    private val importHttp = client(16_000,5_000,9_000)
+    private val importHttp = client(21_000,8_000,15_000)
     // OS proxy selection is limited to interactive source downloads and exact public GitHub file
     // routes. Arbitrary download destinations and untrusted script traffic retain pinned public DNS.
     private fun importClient(target:URI):OkHttpClient {
@@ -115,7 +115,11 @@ internal object DesktopSourceHttp : ScriptRequest {
                 text.toRequestBody(type.toMediaType())
             }
         }
-        scriptHttp.newCall(request.method(method, if(method=="POST") body else null).build()).execute().use { res ->
+        val transfer=scriptHttp.newCall(request.method(method, if(method=="POST") body else null).build())
+        val requested=(options["timeout"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+            ?.coerceIn(100L,10_000L) ?: boundedDesktopScriptTimeout(options)
+        transfer.timeout().timeout(requested,TimeUnit.MILLISECONDS)
+        transfer.execute().use { res ->
             val bf = ByteArrayOutputStream()
             res.body?.byteStream()?.use { bytes ->
                 val buffer=ByteArray(8192)
@@ -147,7 +151,8 @@ internal object DesktopSourceHttp : ScriptRequest {
         val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(25)
         return receiveDesktopScriptLink(address) { target ->
             val request=Request.Builder().url(target.toString().toHttpUrl())
-                .header("User-Agent","LXPureDesk/0.4.0")
+                .header("User-Agent","LXPure/1.1")
+                .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
                 .header("Accept","text/plain, application/javascript, application/json, application/octet-stream;q=0.8")
                 .get().build()
             try {
@@ -197,11 +202,45 @@ internal object DesktopSourceHttp : ScriptRequest {
             url.rawUserInfo==null && url.rawFragment==null
 
     fun readApprovedImage(address:String,approved:Set<String>,official:Set<String> = emptySet(),
-        publicTransport:OkHttpClient?=null):ByteArray? =
-        permittedSourceUri(address,approved)?.let { url ->
-            val client=publicTransport?.takeIf{eligiblePublicArtwork(url,official)}?:documentHttp
-            runCatching { readDocument(url,2_000_000,imageMimes,client) }.getOrNull()
-        }
+        publicTransport:OkHttpClient?=null):ByteArray? {
+        return runCatching {
+            var url=permittedSourceUri(address,approved)?:return null
+            val seen=mutableSetOf<URI>()
+            val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10)
+            repeat(4) {
+                check(seen.add(url))
+                val client=publicTransport?.takeIf { eligiblePublicArtwork(url,official) }?:documentHttp
+                val req=Request.Builder().url(url.toASCIIString().toHttpUrl()).get().build()
+                val call=client.newCall(req)
+                call.timeout().deadlineNanoTime(deadline)
+                val next=call.execute().use { reply->
+                    if(reply.code in setOf(301,302,303,307,308)) {
+                        approvedArtworkRedirect(url,reply.header("Location"),approved,official)
+                            ?:error("不安全的封面跳转")
+                    } else {
+                        require(reply.code==200)
+                        val image=reply.body?:error("空封面")
+                        require(image.contentLength()<=2_000_000L &&
+                            image.contentType()?.let{it.type+"/"+it.subtype} in imageMimes)
+                        return image.byteStream().use { it.readNBytes(2_000_001).also { body->
+                            require(body.size in 1..2_000_000)
+                        } }
+                    }
+                }
+                url=next
+            }
+            error("封面跳转超限")
+        }.getOrNull()
+    }
+
+    internal fun approvedArtworkRedirect(from:URI,location:String?,approved:Set<String>,official:Set<String>):URI? {
+        val raw=location?.takeIf{it.length in 1..2048 && it.none(Char::isISOControl)}?:return null
+        val resolved=runCatching {from.resolve(URI(raw))}.getOrNull()?:return null
+        val safe=permittedSourceUri(resolved.toASCIIString(),approved)?:return null
+        return safe.takeIf { from.host.equals(it.host,true) ||
+            (from.host.lowercase(Locale.ROOT) in official && it.host.lowercase(Locale.ROOT) in official &&
+                from.rawQuery==null && it.rawQuery==null) }
+    }
 
     private fun readDocument(address:URI,max:Int,allowedMime:Set<String>?,transport:OkHttpClient=documentHttp):ByteArray {
         val request=Request.Builder().url(address.toString().toHttpUrl()).get().build()
@@ -252,7 +291,7 @@ internal object DesktopSourceHttp : ScriptRequest {
                     val prefix=body.byteStream().readNBytes(512)
                     if(prefix.size<12)return@use false
                     val magic=prefix.copyOfRange(0,4).decodeToString()
-                    magic=="fLaC" || magic=="RIFF" && prefix.copyOfRange(8,12).decodeToString()=="WAVE" ||
+                    magic=="fLaC" || magic=="OggS" || magic=="RIFF" && prefix.copyOfRange(8,12).decodeToString()=="WAVE" ||
                         magic.startsWith("ID3") ||
                         prefix.copyOfRange(4,8).decodeToString()=="ftyp" ||
                         (prefix[0].toInt() and 255)==255 && (prefix[1].toInt() and 224)==224

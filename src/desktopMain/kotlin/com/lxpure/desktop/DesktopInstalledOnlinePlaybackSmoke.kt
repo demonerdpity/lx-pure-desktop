@@ -51,7 +51,15 @@ internal fun verifyInstalledOnlinePlayback(fixture:String,stamp:Path) {
               if(req.action!=="musicUrl" || req.source!=="tx" || req.info.musicInfo.songmid!=="fixture001") {
                 throw new Error("Wrong synthetic catalogue ID");
               }
-              return Promise.resolve('$fixture$path');
+              return new Promise(function(resolve,reject) {
+                lx.request('${fixture}synth.lrc',{method:'get',timeout:8000},function(err, reply, body) {
+                  if(err || reply.statusCode!==200 || !String(body).includes('LX synthetic HTTPS lyric')) {
+                    reject(new Error('No authorized metadata response'));
+                  } else {
+                    resolve('$fixture$path');
+                  }
+                });
+              });
             });
             lx.send(lx.EVENT_NAMES.inited,{sources:{tx:{type:"music",actions:["musicUrl"],qualitys:["flac"]}}});
         """.trimIndent(),setOf(host))
@@ -107,6 +115,11 @@ internal fun verifyInstalledOnlinePlayback(fixture:String,stamp:Path) {
                 check(scriptProposal.entries.single().name=="CI synthetic source metadata")
                 check(sourceLibrary.import(scriptProposal.entries,emptySet(),false,scriptProposal.address)==1)
                 check(!sourceLibrary.sources.value.single().enabled && sourceLibrary.active().isEmpty())
+
+                phase("loading the real HTTPS album artwork as a sized WebP through the app's cover cache")
+                val cover=com.lxpure.music.ui.components.DesktopArtworkCache(setOf(host),setOf(host))
+                val artwork=requireNotNull(cover.image(fixture+"synth-cover.webp",true))
+                check(artwork.width==144 && artwork.height in 60..80 && cover.estimatedCacheBytes()>0)
 
                 phase("mobile source test using an explicitly approved synthetic audio endpoint")
                 val tested=scripts.last()
