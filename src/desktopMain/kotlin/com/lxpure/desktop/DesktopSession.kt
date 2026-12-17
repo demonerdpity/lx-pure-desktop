@@ -947,7 +947,10 @@ internal class DesktopSession(
         }
         try {
             val path=directLocalAudioPath(Path.of(song.localUri ?: error("本地文件地址已失效。")))
-            val duration = engine.open(path)
+            val decodedLength=engine.open(path)
+            // STREAMINFO may deliberately leave the length unknown for Ogg FLAC.
+            // The bounded local scan verified its same-stream final granule.
+            val duration=decodedLength.takeIf{it>0L} ?: song.durationMs
             val summary = when {
                 path.name.endsWith(".flac",true) -> "FLAC · "+(engine.rate()/1000)+" kHz"
                 else -> path.name.substringAfterLast(".").uppercase()

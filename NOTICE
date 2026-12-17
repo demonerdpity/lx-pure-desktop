@@ -15,3 +15,9 @@ https://github.com/lyswhut/lx-music-mobile
 The desktop sandbox uses the MIT-licensed QuickJS-NG runtime, pinned in native/vendor/QUICKJS-SOURCE.txt.
 
 The original Android GlassCard, track rows, track action sheet, collection cards and same-song matcher are extracted under the same LX Pure upstream Apache-2.0 license and copyright notice above.
+
+
+Local Ogg audio uses Xiph.Org's unmodified reference libogg 1.3.6, libvorbis 1.3.7,
+libopus 1.6.1, and the file-only libopusfile 0.12 decoder (BSD-style licenses;
+bundled binary notices in licenses/). The opusurl HTTP component is not included.
+Official source release hashes: https://xiph.org/downloads/ and https://opus-codec.org/downloads/.

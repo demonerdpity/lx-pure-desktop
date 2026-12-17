@@ -17,6 +17,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlin.math.abs
 
+internal data class MobileCatalogueSearchResult(val tracks:List<Track>,val unavailable:List<MusicSource>)
+
 /** Mobile MusicAggregator behaviour, limited to providers with verified ordinary anonymous routes. */
 internal class MobilePublicCatalogue(private val transport:MobilePublicTransport=MobilePublicTransport()) {
     val qq=MobilePublicQqProvider(transport)
@@ -107,16 +109,19 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
             else -> emptyList()
         }
 
+    suspend fun searchAggregated(query:String,limitPerPlatform:Int=15):List<Track> =
+        searchWithAvailability(query,limitPerPlatform).tracks
+
     /**
-     * Queries WY, TX, KW, KG concurrently and deduplicates identical tracks while preserving
-     * alternate platform tracks on the primary item for instant silent fallback.
+     * Mirror mobile rank interleaving and matching without inventing results for an upstream failure.
+     * A platform error is transient UI state, never stored in profiles, in history, or in synchronized lists.
      */
-    suspend fun searchAggregated(query: String, limitPerPlatform: Int = 15): List<Track> = coroutineScope {
-        val platforms = supportedSearchSources
-        if(platforms.size==1)return@coroutineScope searchSinglePlatform(platforms.single(),query,1,limitPerPlatform)
-        val batches = platforms.map { platform ->
-            async { suspendRunCatching { searchSinglePlatform(platform, query, 1, limitPerPlatform) }.getOrDefault(emptyList()) }
+    suspend fun searchWithAvailability(query:String,limitPerPlatform:Int=15):MobileCatalogueSearchResult = coroutineScope {
+        val outcomes=supportedSearchSources.map { platform ->
+            async { platform to suspendRunCatching { searchSinglePlatform(platform,query,1,limitPerPlatform) } }
         }.awaitAll()
+        val batches=outcomes.map{it.second.getOrDefault(emptyList())}
+        val unavailable=outcomes.filter{it.second.isFailure}.map{it.first}
 
         // Interleave by rank so top matches from all platforms surface fairly
         val interleaved = mutableListOf<Track>()
@@ -149,7 +154,7 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
             }
         }
 
-        groups.map { group -> selectPrimaryAndAlternates(group) }
+        MobileCatalogueSearchResult(groups.map { group -> selectPrimaryAndAlternates(group) },unavailable)
     }
 
     /**

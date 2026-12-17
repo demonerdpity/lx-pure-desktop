@@ -119,6 +119,39 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 fun main(args: Array<String>) {
+    if(args.firstOrNull()=="--ci-verify-installed-ogg") {
+        require(args.size==3 && Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
+            System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
+        val directory=Path.of(args[1])
+        val proof=Path.of(args[2])
+        try {
+            check(DesktopAudioRuntime.supportsVorbis && DesktopAudioRuntime.supportsOpus)
+            runBlocking {
+                withTimeout(22_000L) {
+                    DesktopSession(silent=true).use {session->
+                        check(session.scanLocalFolder(directory)==3)
+                        val fixtures=listOf("ci-vorbis.ogg" to "合成Ogg标题", "ci-opus.opus" to "合成Opus标题",
+                            "ci-ogg-flac.ogg" to "合成OggFLAC标题")
+                        for((file,title) in fixtures) {
+                            val current=directory.resolve(file)
+                            check(session.localSongs.value.any {it.title==title && it.durationMs in 3100L..3300L})
+                            session.open(listOf(current))
+                            check(session.state.value.isPlaying && session.state.value.currentTrack?.title==title)
+                            session.seek(1600L).join()
+                            withTimeout(5000L){while(session.progress.value.positionMs<1690L)delay(35)}
+                            session.toggle().join()
+                            check(!session.state.value.isPlaying)
+                        }
+                    }
+                }
+            }
+            Files.writeString(proof,"PASS installed $DESKTOP_PREVIEW_VERSION genuine local Ogg Vorbis, Opus and FLAC, metadata scan, play, seek and pause")
+        } catch(error:Exception) {
+            Files.writeString(proof,"FAIL installed synthetic Ogg playback ${error.javaClass.simpleName}")
+            throw error
+        }
+        return
+    }
     if(args.firstOrNull()=="--ci-windows-system-media") {
         require(args.size==1)
         verifyWindowsSystemMedia()

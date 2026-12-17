@@ -14,6 +14,8 @@ import kotlin.io.path.absolutePathString
 
 internal interface NativeAudioApi: Library {
     fun lx_audio_abi(): Int
+    fun lx_audio_supports_vorbis():Int
+    fun lx_audio_supports_opus():Int
     fun lx_audio_new(silent: Int): Pointer?
     fun lx_audio_free(audio: Pointer)
     fun lx_audio_open(audio: Pointer, path: String): Int
@@ -40,8 +42,8 @@ internal interface NativeAudioApi: Library {
     fun lx_audio_volume(audio: Pointer, v: Float)
 }
 
-internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
-    private val api by lazy {
+internal object DesktopAudioRuntime {
+    val library:NativeAudioApi by lazy {
         val library = System.mapLibraryName("lxaudio")
         val fromPackage = System.getProperty("compose.application.resources.dir")
             ?.let { Path.of(it).resolve(library) }
@@ -51,6 +53,12 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
         Native.load(file.absolutePathString(),NativeAudioApi::class.java,
             mapOf(Library.OPTION_STRING_ENCODING to "UTF-8")).also { require(it.lx_audio_abi()==1) }
     }
+    val supportsVorbis:Boolean by lazy {runCatching{library.lx_audio_supports_vorbis()==1}.getOrDefault(false)}
+    val supportsOpus:Boolean by lazy {runCatching{library.lx_audio_supports_opus()==1}.getOrDefault(false)}
+}
+
+internal class NativeSoundEngine(private val silent:Boolean):AutoCloseable {
+    private val api get()=DesktopAudioRuntime.library
     private var pointer: Pointer?=null
     private var retainedReader:NativeReadAt?=null
     private val retainedLanes=mutableMapOf<Int,NativeReadAt>()

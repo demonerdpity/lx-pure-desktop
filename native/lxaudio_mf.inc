@@ -258,5 +258,4 @@ unsupported:
     return MA_FORMAT_NOT_SUPPORTED;
 }
 static ma_decoding_backend_vtable lx_mf_backend={lx_mf_init,NULL,NULL,NULL,lx_mf_uninit};
-static ma_decoding_backend_vtable *lx_mf_backends[]={&lx_mf_backend};
 #endif

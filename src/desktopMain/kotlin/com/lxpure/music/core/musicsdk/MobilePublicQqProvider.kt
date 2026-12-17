@@ -40,7 +40,7 @@ internal class MobilePublicQqProvider(private val transport:MobilePublicTranspor
         val url="https://c.y.qq.com/soso/fcgi-bin/client_search_cp".toHttpUrl().newBuilder()
             .addQueryParameter("w",term).addQueryParameter("format","json")
             .addQueryParameter("p",page.toString()).addQueryParameter("n",limit.toString()).build().toString()
-        val text=transport.read(url)?:error("QQ 音乐未返回公开搜索结果。")
+        val text=transport.read(url,stopOnRefusal=true)?:error("QQ 音乐未返回公开搜索结果。")
         val root=json.parseToJsonElement(text).asJsonObjectOrNull()?:error("QQ 音乐没有返回可读取的数据。")
         require(root["code"].asIntOrNull()==0){"QQ 音乐没有开放这项内容。"}
         val data=root["data"].asJsonObjectOrNull()?.get("song").asJsonObjectOrNull()

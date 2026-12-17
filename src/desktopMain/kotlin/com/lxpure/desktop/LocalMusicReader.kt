@@ -6,8 +6,6 @@ import com.lxpure.music.domain.model.Track
 import com.sun.jna.Platform
 import java.io.BufferedInputStream
 import java.io.DataInputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -23,8 +21,19 @@ import kotlin.io.path.nameWithoutExtension
 /** Reads only selected music paths. No automatic whole-device scan, symlink traversal or network. */
 internal object LocalMusicReader {
     private val basicExtensions=setOf("wav","mp3","flac")
-    val supportedDescription=if(Platform.isWindows())"WAV、FLAC、MP3、M4A（AAC）" else "WAV、FLAC、MP3"
-    private val extensions=if(Platform.isWindows()) basicExtensions+"m4a" else basicExtensions
+    private val ogg=setOf("ogg","oga","opus")
+    private val extensions by lazy {
+        basicExtensions+(if(Platform.isWindows())setOf("m4a") else emptySet())+
+            (if(DesktopAudioRuntime.supportsOpus)ogg else ogg-"opus")
+    }
+    val supportedDescription:String get() = "WAV、FLAC、MP3"+
+        (if(Platform.isWindows()) "、M4A（AAC）" else "")+
+        when {
+            DesktopAudioRuntime.supportsVorbis && DesktopAudioRuntime.supportsOpus -> "、OGG（FLAC/Vorbis/Opus）"
+            DesktopAudioRuntime.supportsVorbis -> "、OGG（FLAC/Vorbis）"
+            DesktopAudioRuntime.supportsOpus -> "、OGG（FLAC/Opus）"
+            else -> "、OGG（FLAC）"
+        }
     private const val MAX_FILES=2500
     private const val MAX_ENTRIES=22_000
     private const val MAX_GAP=6
@@ -53,6 +62,12 @@ internal object LocalMusicReader {
     fun track(file:Path):Track? {
         if(file.extension.lowercase() !in extensions || !Files.isRegularFile(file,NOFOLLOW_LINKS))return null
         val absolute=file.toAbsolutePath().normalize()
+        if(file.extension.lowercase() in ogg)when(LocalMusicDuration.oggCodec(absolute)) {
+            LocalMusicDuration.OggCodec.VORBIS -> if(!DesktopAudioRuntime.supportsVorbis || file.extension.equals("opus",true))return null
+            LocalMusicDuration.OggCodec.OPUS -> if(!DesktopAudioRuntime.supportsOpus)return null
+            LocalMusicDuration.OggCodec.FLAC -> if(file.extension.equals("opus",true))return null
+            null -> return null
+        }
         val id=MessageDigest.getInstance("SHA-256").digest(absolute.toString().toByteArray(StandardCharsets.UTF_8))
             .take(10).joinToString("") { "%02x".format(it.toInt() and 255) }
         val tags=if(file.extension.equals("flac",true))runCatching{readFlacTags(absolute)}.getOrDefault(emptyMap())
@@ -76,33 +91,11 @@ internal object LocalMusicReader {
             val size=(stream.readUnsignedByte() shl 16)+(stream.readUnsignedByte() shl 8)+stream.readUnsignedByte()
             cumulative+=size+4
             if(cumulative>MAX_METADATA_BYTES) return emptyMap()
-            if(type==4) return parseVorbisComment(stream.readNBytes(size))
+            if(type==4) return LocalMusicTags.readVorbisComments(stream.readNBytes(size))
             stream.skipNBytes(size.toLong())
             if(header and 0x80!=0) return emptyMap()
         }
         emptyMap()
     }
 
-    private fun parseVorbisComment(bytes:ByteArray):Map<String,List<String>> {
-        val buf=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        if(buf.remaining()<8)return emptyMap()
-        val vendor=buf.int
-        if(vendor !in 0..(buf.remaining()-4))return emptyMap()
-        buf.position(buf.position()+vendor)
-        val count=buf.int.coerceIn(0,128)
-        val tags=linkedMapOf<String,MutableList<String>>()
-        repeat(count) {
-            if(buf.remaining()<4)return tags
-            val n=buf.int
-            if(n !in 1..buf.remaining())return tags
-            if(n>8192) {buf.position(buf.position()+n);return@repeat}
-            val raw=ByteArray(n).also{buf.get(it)}.decodeToString()
-            val key=raw.substringBefore('=',"").uppercase()
-            if(key in listOf("ARTIST","ALBUM","TITLE")) {
-                val value=raw.substringAfter('=',"").filterNot(Char::isISOControl).trim().take(240)
-                if(value.isNotBlank())tags.getOrPut(key){mutableListOf()}.let{if(it.size<8)it.add(value)}
-            }
-        }
-        return tags
-    }
 }

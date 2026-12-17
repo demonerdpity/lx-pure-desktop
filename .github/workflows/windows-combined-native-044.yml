@@ -1,0 +1,72 @@
+name: 'Windows 0.4.4 internal codec, playback, upgrade and resource verification'
+on:
+  push:
+    branches: ["ci/windows-combined-native-044"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-combined-native-044'
+    runs-on: windows-2025
+    timeout-minutes: 29
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Build the checksum-pinned native codecs and verify synthetic playback
+        shell: pwsh
+        run: ./tools/build-native-windows.ps1
+      - name: All Windows tests with official isolated synchronization and synthetic audio
+        shell: pwsh
+        run: ./tools/verify-windows-sync.ps1
+      - name: Produce an internal x64 Setup without publishing or uploading
+        shell: pwsh
+        run: |
+          $source='C:Program Files (x86)WiX Toolset v3.14in'
+          if(Test-Path -LiteralPath $source) {$env:PATH="$source;$env:PATH"}
+          gradle --no-daemon --console=plain createDistributable packageExe
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+          $build=@(Get-ChildItem -LiteralPath build/compose/binaries/main/exe -Filter LXPureDeskKotlin-0.4.4.exe -File)
+          if($build.Count -ne 1 -or $build[0].Length -gt 200000000) {throw 'Internal installer missing or over 200 MB.'}
+          $exe=$build[0]
+          $bits=[System.IO.File]::OpenRead($exe.FullName)
+          try {
+              $reader=[System.IO.BinaryReader]::new($bits)
+              if($reader.ReadUInt16() -ne 0x5A4D) {throw 'Missing PE header.'}
+              $bits.Position=0x3c
+              $start=$reader.ReadUInt32()
+              if($start -lt 0x40 -or $start -gt 1048576) {throw 'Invalid PE pointer.'}
+              $bits.Position=$start
+              if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {throw 'Not a Windows x64 executable.'}
+          } finally {$bits.Dispose()}
+          if((Get-AuthenticodeSignature -LiteralPath $exe.FullName).Status.ToString() -ne 'NotSigned') {throw 'Unexpected installer signature.'}
+          Write-Output ("Internal setup only: {0} B, SHA-256 {1}; no upload or release." -f $exe.Length,(Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower())
+          $fixtures='build/native/installed-codecs'
+          New-Item -ItemType Directory -Force $fixtures | Out-Null
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $fixtures).Path 'ci-vorbis.ogg'),[Convert]::FromBase64String((Get-Content native/tests/synthetic-vorbis-fixture.b64 -Raw)))
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $fixtures).Path 'ci-opus.opus'),[Convert]::FromBase64String((Get-Content native/tests/synthetic-opus-fixture.b64 -Raw)))
+          [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $fixtures).Path 'ci-ogg-flac.ogg'),[Convert]::FromBase64String((Get-Content native/tests/synthetic-ogg-flac-fixture.b64 -Raw)))
+          python native/tests/generate_gapless_bench.py build/native/gapless-bench-48k.wav
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify in-place upgrade from exact 0.4.2, installed playback and safe uninstall
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $fixture=Join-Path $env:RUNNER_TEMP 'verified-042-before-upgrade'
+          gh run download 49995595466 -R "$env:GITHUB_REPOSITORY" -n lx-pure-desk-0.4.2-windows-x64-preview -D $fixture
+          if($LASTEXITCODE) { throw 'Cannot obtain the original, exact 0.4.2 installer.' }
+          Remove-Item Env:GH_TOKEN
+          $old=@(Get-ChildItem -LiteralPath $fixture -Recurse -File -Filter 'LXPureDeskKotlin-0.4.2-win-x64-Setup.exe')
+          $new=@(Get-ChildItem -LiteralPath build/compose/binaries/main/exe -File -Filter 'LXPureDeskKotlin-0.4.4.exe')
+          if($old.Count -ne 1 -or $new.Count -ne 1) { throw 'Expected one installed preview fixture and one internal Setup.' }
+          & ./tools/verify-windows-internal-044-upgrade.ps1 -Previous $old[0].FullName -Next $new[0].FullName

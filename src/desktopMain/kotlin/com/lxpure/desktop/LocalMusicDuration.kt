@@ -38,10 +38,71 @@ internal object LocalMusicDuration {
                 "flac" -> flac(file)
                 "m4a" -> m4a(file)
                 "mp3" -> mp3(file)
+                "ogg","oga","opus" -> ogg(file)
                 else -> 0L
             }
         }
     }.getOrDefault(0L)
+
+    enum class OggCodec { VORBIS, OPUS, FLAC }
+    private data class OggHeader(val codec:OggCodec,val serial:Int,val rate:Long,val preSkip:Long=0L)
+    private fun oggHeader(file:SeekableByteChannel):OggHeader? {
+        val page=file.block(0,27)?:return null
+        if(page.text(0,4)!="OggS" || page[4].toInt()!=0 || page[5].toInt() and 2==0)return null
+        val slots=page[26].toInt() and 255
+        if(slots !in 1..64)return null
+        val length=(file.block(27,1)?.first()?.toInt()?:return null) and 255
+        if(length !in 19..64)return null
+        val id=file.block(27L+slots,length)?:return null
+        val serial=ByteBuffer.wrap(page,14,4).order(LITTLE_ENDIAN).int
+        if(length==51 && id[0].toInt()==0x7f && id.text(1,5)=="FLAC" &&
+            id[5].toInt()==1 && id[6].toInt()==0 && id.text(9,13)=="fLaC" &&
+            (ByteBuffer.wrap(id,13,4).int and 0x7fffffff)==34) {
+            val rate=ByteBuffer.wrap(id,27,8).long ushr 44
+            return if(rate in 1L..655_350L)OggHeader(OggCodec.FLAC,serial,rate) else null
+        }
+        if(id.text(0,8)=="OpusHead") {
+            if(id[8].toInt() !in 1..15 || id[9].toInt() !in 1..8 || id[18].toInt() !in 0..1)return null
+            val skip=ByteBuffer.wrap(id,10,2).order(LITTLE_ENDIAN).short.toInt() and 65535
+            return OggHeader(OggCodec.OPUS,serial,48_000L,skip.toLong())
+        }
+        if(length!=30 || id[0].toInt()!=1 || id.text(1,7)!="vorbis" ||
+            id[11].toInt() !in 1..8 || id[29].toInt() and 1!=1)return null
+        val version=ByteBuffer.wrap(id,7,4).order(LITTLE_ENDIAN).int
+        val rate=ByteBuffer.wrap(id,12,4).order(LITTLE_ENDIAN).u32()
+        if(version!=0 || rate !in 8000L..192000L)return null
+        return OggHeader(OggCodec.VORBIS,serial,rate)
+    }
+    fun oggCodec(path:Path):OggCodec?=runCatching {
+        Files.newByteChannel(path,READ,NOFOLLOW_LINKS).use{oggHeader(it)?.codec}
+    }.getOrNull()
+
+    private fun ogg(file:SeekableByteChannel):Long {
+        val start=oggHeader(file)?:return 0L
+        // The final Ogg page can be at most 65307 bytes. Consider its published
+        // granule position only for a verified complete page of this stream.
+        val end=file.size()
+        val bytes=minOf(end,65_536L).toInt()
+        if(bytes<27)return 0L
+        val tail=ByteBuffer.allocate(bytes)
+        file.position(end-bytes)
+        while(tail.hasRemaining())if(file.read(tail)<=0)return 0L
+        val raw=tail.array()
+        for(pos in bytes-27 downTo 0) {
+            if(raw[pos]!=79.toByte() || raw[pos+1]!=103.toByte() || raw[pos+2]!=103.toByte() ||
+                raw[pos+3]!=83.toByte() || raw[pos+4].toInt()!=0 || raw[pos+5].toInt() and 4==0)continue
+            if(ByteBuffer.wrap(raw,pos+14,4).order(LITTLE_ENDIAN).int!=start.serial)continue
+            val segments=raw[pos+26].toInt() and 255
+            val payload=pos+27+segments
+            if(payload>bytes)continue
+            var size=0
+            for(i in 0 until segments) size+=raw[pos+27+i].toInt() and 255
+            if(payload+size!=bytes)continue
+            val granule=ByteBuffer.wrap(raw,pos+6,8).order(LITTLE_ENDIAN).long
+            return if(granule>start.preSkip)millis(granule-start.preSkip,start.rate) else 0L
+        }
+        return 0L
+    }
 
     private fun wav(file:SeekableByteChannel):Long {
         val riff=file.block(0,12)?:return 0L

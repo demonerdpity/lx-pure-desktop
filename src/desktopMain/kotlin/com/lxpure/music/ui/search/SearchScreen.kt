@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.musicsdk.MobilePublicCatalogue
+import com.lxpure.music.core.musicsdk.MobileCatalogueSearchResult
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.components.TrackListItem
@@ -114,6 +115,7 @@ internal fun SearchScreen(
     var isSearching by remember { mutableStateOf(false) }
     var hasSearched by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
+    var searchWarning by remember { mutableStateOf<String?>(null) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
     var searchGen by remember { mutableLongStateOf(0L) }
     var lastConsumedRequestId by remember { mutableLongStateOf(0L) }
@@ -131,15 +133,21 @@ internal fun SearchScreen(
         isSearching = true
         hasSearched = true
         searchError = null
+        searchWarning = null
         searchJob = scope.launch {
             try {
                 val found = if (targetScope.source == null) {
-                    aggregator.searchAggregated(trimmed)
+                    aggregator.searchWithAvailability(trimmed)
                 } else {
-                    aggregator.searchSinglePlatform(targetScope.source, trimmed, 1, 30)
+                    MobileCatalogueSearchResult(aggregator.searchSinglePlatform(targetScope.source,trimmed,1,30),emptyList())
                 }
                 if (searchGen == gen) {
-                    results = found
+                    results = found.tracks
+                    if(found.unavailable.isNotEmpty()) {
+                        val titles=found.unavailable.joinToString("、"){it.shortLabel}
+                        if(found.tracks.isEmpty())searchError="搜索暂未完成：${titles}未返回结果。"
+                        else searchWarning="${titles}暂未返回结果，以下为其余平台的歌曲。"
+                    }
                     isSearching = false
                 }
             } catch (ce: CancellationException) {
@@ -147,7 +155,8 @@ internal fun SearchScreen(
             } catch (_: Throwable) {
                 if (searchGen == gen) {
                     results = emptyList()
-                    searchError = "搜索失败，请检查网络连接后重试"
+                    searchError = targetScope.source?.shortLabel?.let { "${it}暂未返回结果，请稍后重试。" }
+                        ?: "搜索失败，请检查网络连接后重试"
                     isSearching = false
                 }
             }
@@ -251,6 +260,7 @@ internal fun SearchScreen(
                                     hasSearched = false
                                     isSearching = false
                                     searchError = null
+                                    searchWarning = null
                                 }
                         )
                     }
@@ -389,6 +399,10 @@ internal fun SearchScreen(
                     modifier = Modifier.imePadding(),
                     contentPadding = PaddingValues(bottom = bottomPadding)
                 ) {
+                    searchWarning?.let {warning->item(key="provider_availability") {
+                        Text(warning,modifier=Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=8.dp),
+                            style=MaterialTheme.typography.bodySmall,color=lxColors.textSecondary)
+                    } }
                     itemsIndexed(results, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
                         TrackListItem(
                             track = track,

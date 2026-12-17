@@ -15,6 +15,21 @@
 
 #include "lxaudio_range.inc"
 #include "lxaudio_mf.inc"
+#include "lxaudio_vorbis.inc"
+#include "lxaudio_opus.inc"
+#if defined(_WIN32) || defined(LX_ENABLE_VORBIS) || defined(LX_ENABLE_OPUS)
+static ma_decoding_backend_vtable* lx_codec_backends[]={
+#ifdef _WIN32
+    &lx_mf_backend,
+#endif
+#ifdef LX_ENABLE_VORBIS
+    &lx_vorbis_backend,
+#endif
+#ifdef LX_ENABLE_OPUS
+    &lx_opus_backend,
+#endif
+};
+#endif
 #include "lx_gapless.inc"
 #include "lx_output_guard.inc"
 
@@ -55,6 +70,20 @@ static void lx_audio_guard_output(void* user,float* buffer,ma_uint64 frames) {
 }
 #endif
 LX_EXPORT int lx_audio_abi(void) { return 1; }
+LX_EXPORT int lx_audio_supports_vorbis(void) {
+#ifdef LX_ENABLE_VORBIS
+    return 1;
+#else
+    return 0;
+#endif
+}
+LX_EXPORT int lx_audio_supports_opus(void) {
+#ifdef LX_ENABLE_OPUS
+    return 1;
+#else
+    return 0;
+#endif
+}
 LX_EXPORT int lx_audio_output_rerouted(lx_audio* p) {return p && lx_output_guard_is_muted(&p->output_guard);}
 LX_EXPORT lx_audio* lx_audio_new(int silent) {
     lx_audio *p = (lx_audio*)calloc(1, sizeof(*p));
@@ -81,10 +110,12 @@ LX_EXPORT lx_audio* lx_audio_new(int silent) {
     resources.decodedSampleRate = 0;
     resources.decodedChannels = 0;
     resources.jobThreadCount = 1;
+#if defined(_WIN32) || defined(LX_ENABLE_VORBIS) || defined(LX_ENABLE_OPUS)
+    resources.ppCustomDecodingBackendVTables=lx_codec_backends;
+    resources.customDecodingBackendCount=(ma_uint32)(sizeof(lx_codec_backends)/sizeof(lx_codec_backends[0]));
+#endif
 #ifdef _WIN32
-    resources.ppCustomDecodingBackendVTables = lx_mf_backends;
-    resources.customDecodingBackendCount = 1;
-    resources.pCustomDecodingBackendUserData = &p->mf_file;
+    resources.pCustomDecodingBackendUserData=&p->mf_file;
 #endif
     if (lx_range_vfs_init(&p->vfs)!=MA_SUCCESS) {
         if (p->use_context)ma_context_uninit(&p->context);

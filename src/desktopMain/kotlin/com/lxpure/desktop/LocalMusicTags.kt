@@ -57,6 +57,7 @@ internal object LocalMusicTags {
                     "mp3" -> readMp3(file)
                     "wav" -> readWav(file)
                     "m4a" -> readM4a(file)
+                    "ogg","oga","opus" -> readOggComments(file)
                     else -> emptyMap()
                 }
             }
@@ -246,5 +247,78 @@ internal object LocalMusicTags {
         }
         readBoxes(0,file.size(),0)
         return tags to cover
+    }
+    /** Vorbis comment packets are split by the Ogg lacing table, not by file line breaks. */
+    private fun readOggComments(file:SeekableByteChannel):Map<String,List<String>> {
+        val packet=java.io.ByteArrayOutputStream()
+        var cursor=0L
+        var expectedSerial:Long?=null
+        var wanted=0
+        var opus=false
+        var flac=false
+        var continued=false
+        repeat(16) {
+            val header=file.get(cursor,27)?:return emptyMap()
+            if(label(header.copyOfRange(0,4))!="OggS" || header[4].toInt()!=0 ||
+                (header[5].toInt() and 1!=0)!=continued)return emptyMap()
+            val serial=u32(header.copyOfRange(14,18),ByteOrder.LITTLE_ENDIAN)
+            if(expectedSerial==null)expectedSerial=serial else if(expectedSerial!=serial)return emptyMap()
+            val count=header[26].toInt() and 255
+            val table=file.get(cursor+27,count)?:return emptyMap()
+            cursor+=27+count
+            for(value in table) {
+                val stride=value.toInt() and 255
+                if(packet.size()+stride>MAX_TAGS)return emptyMap()
+                if(stride>0)packet.write(file.get(cursor,stride)?:return emptyMap())
+                cursor+=stride
+                continued=stride==255
+                if(!continued) {
+                    val bytes=packet.toByteArray()
+                    if(wanted==0) {
+                        opus=bytes.size>=19 && label(bytes.copyOfRange(0,8))=="OpusHead"
+                        flac=bytes.size==51 && bytes[0].toInt()==0x7f &&
+                            label(bytes.copyOfRange(1,5))=="FLAC" && label(bytes.copyOfRange(9,13))=="fLaC"
+                        val vorbis=bytes.size>=30 && bytes[0].toInt()==1 && label(bytes.copyOfRange(1,7))=="vorbis"
+                        if(!opus && !vorbis && !flac)return emptyMap()
+                    } else if(flac) {
+                        if(bytes.size<4 || bytes[0].toInt() and 0x7f!=4)return emptyMap()
+                        val size=ByteBuffer.wrap(bytes,0,4).int and 0x00ffffff
+                        return if(size==bytes.size-4)readVorbisComments(bytes.copyOfRange(4,bytes.size)) else emptyMap()
+                    } else if(opus) {
+                        return if(bytes.size>=8 && label(bytes.copyOfRange(0,8))=="OpusTags")
+                            readVorbisComments(bytes.copyOfRange(8,bytes.size)) else emptyMap()
+                    } else {
+                        return if(bytes.size>=7 && bytes[0].toInt()==3 && label(bytes.copyOfRange(1,7))=="vorbis")
+                            readVorbisComments(bytes.copyOfRange(7,bytes.size)) else emptyMap()
+                    }
+                    wanted++
+                    packet.reset()
+                }
+            }
+        }
+        return emptyMap()
+    }
+
+    fun readVorbisComments(bytes:ByteArray):Map<String,List<String>> {
+        val buf=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        if(buf.remaining()<8)return emptyMap()
+        val vendor=buf.int
+        if(vendor !in 0..(buf.remaining()-4))return emptyMap()
+        buf.position(buf.position()+vendor)
+        val count=buf.int.coerceIn(0,128)
+        val tags=linkedMapOf<String,MutableList<String>>()
+        repeat(count) {
+            if(buf.remaining()<4)return tags
+            val n=buf.int
+            if(n !in 1..buf.remaining())return tags
+            if(n>8192) {buf.position(buf.position()+n);return@repeat}
+            val raw=ByteArray(n).also{buf.get(it)}.decodeToString()
+            val key=raw.substringBefore('=',"").uppercase()
+            if(key in listOf("ARTIST","ALBUM","TITLE")) {
+                val value=raw.substringAfter('=',"").filterNot(Char::isISOControl).trim().take(240)
+                if(value.isNotBlank())tags.getOrPut(key){mutableListOf()}.let{if(it.size<8)it.add(value)}
+            }
+        }
+        return tags
     }
 }
