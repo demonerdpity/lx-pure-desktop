@@ -6,6 +6,33 @@ permissions:
   contents: read
   actions: read
 jobs:
+  windows-client-network-cost:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-0.4.3-mobile'
+    runs-on: windows-11-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: x64
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Verify the actual Kotlin application can use the Windows 11 client interface
+        shell: pwsh
+        env:
+          LX_CI_SYNTHETIC: '1'
+          LX_EXPECT_NETWORK_COST: client
+        run: |
+          $os=Get-CimInstance -ClassName Win32_OperatingSystem
+          if($os.ProductType -ne 1) { throw 'Expected Windows client for the network-cost test.' }
+          gradle --no-daemon --console=plain run "--args=--ci-windows-network-cost-smoke"
+          if($LASTEXITCODE) { exit $LASTEXITCODE }
   windows-preview:
     if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-0.4.3-mobile'
     runs-on: windows-2025
@@ -37,6 +64,7 @@ jobs:
           gradle --no-daemon --console=plain run "--args=--hotkey-smoke"
           if($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:LX_CI_SYNTHETIC='1'
+          $env:LX_EXPECT_NETWORK_COST='server'
           gradle --no-daemon --console=plain run "--args=--ci-windows-network-cost-smoke"
           if($LASTEXITCODE) { exit $LASTEXITCODE }
           gradle --no-daemon --console=plain run "--args=--render-preview build/windows-preview-frames"

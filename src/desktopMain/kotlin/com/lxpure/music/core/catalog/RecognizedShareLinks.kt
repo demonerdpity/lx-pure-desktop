@@ -57,7 +57,7 @@ internal fun recognizePlaylistShare(raw:String):RecognizedPlaylistShare? {
             "www.kuwo.cn","kuwo.cn","m.kuwo.cn" -> {
                 val path=url.pathSegments.filter(String::isNotEmpty)
                 val publicPaths=setOf(listOf("playlist"),listOf("playlist_detail"),
-                    listOf("newh5app","playlist_detail"))
+                    listOf("newh5app","playlist_detail"),listOf("h5app","playlist"))
                 val knownPage=path in publicPaths
                 val pathId=path.takeIf{it.dropLast(1) in publicPaths}?.last()?.asPlaylistId()
                 val queryKeys=listOf("id","pid")

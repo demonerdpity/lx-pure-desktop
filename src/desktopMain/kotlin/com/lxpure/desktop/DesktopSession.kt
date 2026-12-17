@@ -13,6 +13,7 @@ import com.lxpure.music.domain.model.PlaybackQueueSource
 import com.lxpure.music.domain.model.QueueSourceType
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.core.userapi.DesktopAudioRanges
+import com.lxpure.music.core.userapi.AudioRangeFailure
 import com.lxpure.music.core.userapi.DesktopScript
 import com.lxpure.music.core.userapi.DesktopScriptRuntime
 import com.lxpure.music.core.userapi.DesktopSourceFallback
@@ -75,7 +76,13 @@ internal class DesktopSession(
     private fun advanceWithoutUserRequest() {
         val job=scope.launch(start=CoroutineStart.LAZY) { guard.withLock {
             if(_state.value.isPlaying && activeRanges?.failed==true) recoverRangeLocked()
-            else if(_state.value.isPlaying && engine.ended()) moveLocked(true,auto=true)
+            else if(_state.value.isPlaying && engine.ended()) {
+                val current=_state.value
+                val source=activeResolved
+                if(source!=null && DesktopPlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                        source.durationMs,current.durationMs,engine.position(),false))recoverRangeLocked()
+                else moveLocked(true,auto=true)
+            }
         } }
         if(!transition.compareAndSet(null,job)) {
             job.cancel()
@@ -106,6 +113,7 @@ internal class DesktopSession(
     private var sleepyUntilNanos: Long? = null
     private var stagedPath: Path? = null
     private val failedStreamIds=mutableSetOf<String>()
+    private var transientStreamRetries=0
     @Volatile private var activeRanges:DesktopAudioRanges? = null
     private var playable = false
     private var activeResolved:Track?=null
@@ -499,6 +507,10 @@ internal class DesktopSession(
         }
     }
 
+    private fun completeDecodedSource(candidate:ScriptCandidate,duration:Long):Boolean =
+        duration>0L && !DesktopPlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+            candidate.track.durationMs,duration,isLocalOrOfflineTrack=false)
+
     private suspend fun prepareManualAudio(candidate:ScriptCandidate,timeoutMs:Long):PreparedManualAudio? {
         val prepared=PreparedManualAudio(candidate)
         var keep=false
@@ -508,7 +520,7 @@ internal class DesktopSession(
                 prepared.range?.let { reader ->
                     try {
                         prepared.duration=openRange(reader,prepared.destination)
-                        check(prepared.duration>0L && !reader.failed)
+                        check(completeDecodedSource(candidate,prepared.duration) && !reader.failed)
                         return@withTimeoutOrNull true
                     } catch(c:CancellationException){throw c}
                     catch(_:Exception){
@@ -518,7 +530,7 @@ internal class DesktopSession(
                 prepared.file=try {stage(candidate)} catch(c:CancellationException){throw c}catch(_:Exception){null}
                 val file=prepared.file?:return@withTimeoutOrNull false
                 prepared.duration=runCatching{prepared.destination.open(file)}.getOrDefault(0L)
-                prepared.duration>0
+                completeDecodedSource(candidate,prepared.duration)
             }==true
             if(!ok)return null
             keep=true
@@ -586,6 +598,7 @@ internal class DesktopSession(
                     activeResolved=verified.candidate.track
                     verified.transferred=true
                     failedStreamIds.clear()
+                    transientStreamRetries=0
                     oldRanges?.close();old.close()
                     oldPath?.takeIf {it!=stagedPath}?.let{runCatching{deleteStaged(it)}}
                     val rows=latest.queue.toMutableList()
@@ -615,15 +628,35 @@ internal class DesktopSession(
         val now=_state.value
         val song=now.currentTrack ?: return
         val failed=now.activeStreamSourceId ?: return
-        failedStreamIds.add(failed)
-        pendingResume=song.id to _progress.value.positionMs
-        openIndexLocked(now.currentIndex,true,forceSource=true,recovering=true)
+        val previous=activeRanges?.failure
+        val retryDelay=if(song.source!=MusicSource.HTTPS && previous==AudioRangeFailure.TRANSIENT)
+            DesktopPlaybackRecoveryPolicy.knownTransientRetryDelay(transientStreamRetries) else null
+        val position=maxOf(_progress.value.positionMs,engine.position())
+        pendingResume=song.id to position
+        if(retryDelay!=null) {
+            transientStreamRetries++
+            engine.pause()
+            _state.update{ it.copy(isPlaying=false,isBuffering=true) }
+            delay(retryDelay)
+            openIndexLocked(now.currentIndex,true,prefer=failed,forceSource=true,recovering=true)
+        } else {
+            // Explicit access refusal, invalid response or exhausted network retry. Never ask
+            // the same refused source again as part of this recovery.
+            failedStreamIds.add(failed)
+            if(song.source==MusicSource.HTTPS && previous==AudioRangeFailure.REFUSED) {
+                releaseAudio()
+                _state.update{it.copy(isPlaying=false,isBuffering=false)}
+                _notice.value="网络歌单服务拒绝继续读取；没有自动重试。"
+                return
+            }
+            openIndexLocked(now.currentIndex,true,forceSource=true,recovering=true)
+        }
     }
     private suspend fun openIndexLocked(index: Int, play: Boolean, prefer:String?=null, exclude:String?=null,
         forceSource:Boolean=false,recovering:Boolean=false,qualityOverride:AudioQuality?=null) {
         val s = _state.value
         val song = s.queue.getOrNull(index) ?: return
-        if(!recovering)failedStreamIds.clear()
+        if(!recovering) {failedStreamIds.clear();transientStreamRetries=0}
         val resume=pendingResume?.takeIf { it.first==song.id }?.second ?: 0L
         pendingResume=null
         releaseAudio()
@@ -724,7 +757,7 @@ internal class DesktopSession(
                     activeRanges=stream
                     try {
                         val duration=openRange(stream)
-                        check(duration>0L && !stream.failed)
+                        check(completeDecodedSource(candidate,duration) && !stream.failed)
                         if(resume>0L)engine.seek(resume.coerceAtMost(duration-1))
                         engine.volume(stored.value.gain)
                         if(play)engine.play()
@@ -739,7 +772,7 @@ internal class DesktopSession(
                 file=ready
                 try {
                     val duration=engine.open(ready)
-                    check(duration>0L)
+                    check(completeDecodedSource(candidate,duration))
                     if(resume>0L)engine.seek(resume.coerceAtMost(duration-1))
                     engine.volume(stored.value.gain)
                     if(play)engine.play()

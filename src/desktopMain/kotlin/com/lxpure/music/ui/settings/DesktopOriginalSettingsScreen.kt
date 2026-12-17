@@ -65,6 +65,7 @@ internal fun DesktopOriginalSettingsScreen(
     onSelectQuality: (AudioQuality) -> Unit,
     onToggleAutoFallback: (Boolean) -> Unit,
     onToggleMeteredDataSaver: ((Boolean) -> Unit)? = null,
+    meteredNote:String?=null,
     onToggleDisableAutoPlayOnLaunch: (Boolean) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     onToggleFluidAmbient: (Boolean) -> Unit,
@@ -188,6 +189,12 @@ internal fun DesktopOriginalSettingsScreen(
                             checked = settings.wifiOnlyHighQuality,
                             onCheckedChange = onToggleMeteredDataSaver
                         )
+                        HorizontalDivider(color = lxColors.hairline)
+                    } else if(meteredNote!=null) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=14.dp)) {
+                            Text("计量网络智能省流",style=MaterialTheme.typography.titleMedium,color=lxColors.textPrimary)
+                            Text(meteredNote,style=MaterialTheme.typography.bodyMedium,color=lxColors.textSecondary)
+                        }
                         HorizontalDivider(color = lxColors.hairline)
                     }
 

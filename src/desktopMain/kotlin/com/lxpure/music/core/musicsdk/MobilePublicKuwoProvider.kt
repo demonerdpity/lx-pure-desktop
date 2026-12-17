@@ -111,6 +111,8 @@ internal class MobilePublicKuwoProvider(private val transport:MobilePublicTransp
                 "pn" to "$page","rn" to "$pageSize","encode" to "utf8","keyset" to "pl2012","newver" to "1")
                 ?:error("酷我没有返回完整的公开歌单，未导入任何内容。")
             require(!root["result"].asStringOrNull().equals("fail",ignoreCase=true)){"酷我歌单不存在或未公开。"}
+            if(page==0 && root["validtotal"].asIntOrNull()==0 && (root["total"].asIntOrNull()?:0)>0)
+                error("酷我只返回了歌单简介，未公开曲目；没有导入空歌单。")
             if(meta==null) {
                 meta=root
                 total=root["total"].asIntOrNull()

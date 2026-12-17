@@ -119,6 +119,75 @@ class DesktopProgressivePlaybackTest {
         } finally {room.toFile().deleteRecursively()}
     }
 
+    @Test fun aTransientStreamRecoversTheSameSourceButAnExplicitRefusalDoesNotRetryIt()=runBlocking {
+        val root=Files.createTempDirectory("lx-transient-range")
+        val fixture=waveFixture(20)
+        val first=source("合成当前源","live")
+        val secondary=source("合成已授权备用","fallback")
+        val nextStatus=AtomicInteger()
+        val actualFaults=CopyOnWriteArrayList<Int>()
+        val probes=AtomicInteger()
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        server.createContext("/synthetic") {call->
+            try {
+                val parts=Regex("bytes=(\\d+)-(\\d+)").matchEntire(call.requestHeaders.getFirst("Range").orEmpty())
+                if(parts==null) {call.sendResponseHeaders(400,-1);return@createContext}
+                val begin=parts.groupValues[1].toInt()
+                val end=minOf(parts.groupValues[2].toInt(),fixture.lastIndex)
+                val fault=if(begin>0)nextStatus.getAndSet(0) else 0
+                if(fault>0) {
+                    actualFaults+=fault
+                    call.sendResponseHeaders(fault,-1);return@createContext
+                }
+                if(begin !in fixture.indices || end<begin) {call.sendResponseHeaders(416,-1);return@createContext}
+                call.responseHeaders.add("Content-Type","audio/wav")
+                call.responseHeaders.add("ETag","\"synthetic-v1\"")
+                call.responseHeaders.add("Content-Range","bytes $begin-$end/${fixture.size}")
+                call.sendResponseHeaders(206,(end-begin+1).toLong())
+                call.responseBody.use{it.write(fixture,begin,end-begin+1)}
+            } finally {call.close()}
+        }
+        server.start()
+        val client=OkHttpClient()
+        try {
+            val target="http://127.0.0.1:${server.address.port}/synthetic".toHttpUrl()
+            val track=Track("wy_transient_synthetic","合成网络恢复","合成歌手",songmid="654")
+            val staged=AtomicInteger()
+            DesktopSession(silent=true,scripts={listOf(first,secondary)},fallback=DesktopSourceFallback(DesktopScriptRuntime()),
+                range={candidate->if(candidate.source.id!=first.id)null else {
+                    probes.incrementAndGet();DesktopAudioRanges.probe(client,target)
+                }},
+                stage={candidate->
+                    assertEquals(secondary.id,candidate.source.id)
+                    staged.incrementAndGet()
+                    Files.write(Files.createTempFile(root,"backup-",".wav"),fixture)
+                },deleteStaged={Files.deleteIfExists(it)}).use {session ->
+                session.playRows(listOf(track),0).join()
+                assertTrue(session.state.value.isPlaying)
+                assertEquals(first.id,session.state.value.activeStreamSourceId)
+                nextStatus.set(503)
+                session.seek(10_000).join()
+                withTimeout(8_000) {
+                    while(probes.get()<2 || !session.state.value.isPlaying ||
+                        session.state.value.activeStreamSourceId!=first.id)delay(25)
+                }
+                assertEquals(0,staged.get())
+                assertEquals(listOf(503),actualFaults.toList())
+                nextStatus.set(403)
+                session.seek(17_000).join()
+                withTimeout(8_000) {
+                    while(session.state.value.activeStreamSourceId!=secondary.id || !session.state.value.isPlaying)delay(25)
+                }
+                assertEquals(2,probes.get(), "An explicit refusal cannot redial the current source.")
+                assertEquals(listOf(503,403),actualFaults.toList())
+                assertEquals(track.id,session.state.value.currentTrack?.id)
+                assertEquals(1,staged.get())
+            }
+        } finally {
+            server.stop(0);client.connectionPool.evictAll();root.toFile().deleteRecursively()
+        }
+    }
+
     private fun source(name:String,tag:String) = DesktopScript(name,"""
         /** @name $name */
         lx.on(lx.EVENT_NAMES.request, function() { return 'https://audio.synthetic.example/$tag.wav'; });

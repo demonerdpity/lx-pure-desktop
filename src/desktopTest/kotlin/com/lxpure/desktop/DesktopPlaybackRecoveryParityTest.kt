@@ -1,0 +1,84 @@
+package com.lxpure.desktop
+
+import com.lxpure.music.core.userapi.DesktopScript
+import com.lxpure.music.core.userapi.DesktopScriptRuntime
+import com.lxpure.music.core.userapi.DesktopSourceFallback
+import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.DownloadStatus
+import com.lxpure.music.domain.model.MusicSource
+import com.lxpure.music.domain.model.Track
+import kotlinx.coroutines.runBlocking
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.test.*
+
+class DesktopPlaybackRecoveryParityTest {
+    @Test fun usesThePhoneThresholdsAndNeverRejectsProvidedLocalAudio() {
+        val p=DesktopPlaybackRecoveryPolicy
+        assertTrue(p.isSuspectedPreviewOrTruncatedDuration(180_000,30_000,false))
+        assertFalse(p.isSuspectedPreviewOrTruncatedDuration(180_000,30_000,true))
+        assertFalse(p.isSuspectedPreviewOrTruncatedDuration(70_000,30_000,false))
+        assertFalse(p.isSuspectedPreviewOrTruncatedDuration(180_000,74_000+2_000,false))
+        assertFalse(p.isSuspectedPreviewOrTruncatedDuration(180_000,0,false))
+        assertTrue(p.isPrematureTruncatedEof(180_000,170_000,65_000,false))
+        assertFalse(p.isPrematureTruncatedEof(180_000,170_000,169_000,false))
+        assertFalse(p.isPrematureTruncatedEof(180_000,170_000,65_000,true))
+        assertFalse(p.isPrematureTruncatedEof(40_000,45_000,20_000,false))
+    }
+
+    @Test fun realPlaybackAndOfflineDownloadRejectTrialClipAndUseOnlyAuthorizedFullAudio()=runBlocking {
+        val root=Files.createTempDirectory("lx-preview-reject-proof")
+        try {
+            val song=Track("wy_synthetic_preview","合成全曲","合成乐手",source=MusicSource.WY,songmid="611",durationMs=110_000)
+            val preview=source("只返回试听素材","short")
+            val complete=source("授权完整合成音频","full")
+            val attempted=mutableListOf<String>()
+            fun staged(id:String,folder:Path):Path {
+                attempted+=id
+                return Files.write(Files.createTempFile(folder,"synthetic-",".audio"),
+                    wave(if(id==preview.id) 6 else 110))
+            }
+            val resolver=DesktopSourceFallback(DesktopScriptRuntime())
+            DesktopSession(silent=true,scripts={listOf(preview,complete)},fallback=resolver,
+                stage={staged(it.source.id,root)},deleteStaged={Files.deleteIfExists(it)}).use {player ->
+                player.playRows(listOf(song),0).join()
+                assertTrue(player.state.value.isPlaying,player.notice.value)
+                assertEquals(complete.id,player.state.value.activeStreamSourceId)
+                assertEquals(song.id,player.state.value.currentTrack?.id)
+                assertTrue(player.state.value.durationMs in 109_900..110_100)
+                player.trySource(preview.id).join()
+                assertEquals(complete.id,player.state.value.activeStreamSourceId)
+                assertTrue(player.state.value.isPlaying)
+            }
+            assertEquals(listOf(preview.id,complete.id,preview.id),attempted)
+            attempted.clear()
+            DesktopDownloads(root.resolve("downloads"),scripts={listOf(preview,complete)},resolver=resolver,
+                fetch={candidate,folder->staged(candidate.source.id,folder)}).use { download ->
+                download.enqueue(song,AudioQuality.FLAC).join()
+                assertEquals(listOf(preview.id,complete.id),attempted)
+                assertEquals(DownloadStatus.COMPLETED,download.records.value.single().status)
+                NativeSoundEngine(silent=true).use {device ->
+                    val completeFile=assertNotNull(download.available(song))
+                    assertTrue(device.open(completeFile) in 109_900..110_100)
+                }
+            }
+        } finally {root.toFile().deleteRecursively()}
+    }
+
+    private fun source(name:String,tag:String)=DesktopScript(name,"""
+        /** @name $name */
+        lx.on(lx.EVENT_NAMES.request,function(){return 'https://audio.synthetic.example/$tag.wav';});
+        lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:"music",actions:["musicUrl"],qualitys:["flac"]}}});
+    """.trimIndent(),setOf("audio.synthetic.example"))
+
+    private fun wave(seconds:Int):ByteArray {
+        val hz=8000;val bytes=seconds*hz*2
+        return ByteBuffer.allocate(44+bytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray());putInt(36+bytes);put("WAVEfmt ".toByteArray());putInt(16)
+            putShort(1);putShort(1);putInt(hz);putInt(hz*2);putShort(2);putShort(16)
+            put("data".toByteArray());putInt(bytes)
+        }.array()
+    }
+}

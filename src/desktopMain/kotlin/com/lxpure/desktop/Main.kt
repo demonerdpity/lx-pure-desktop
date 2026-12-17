@@ -141,9 +141,22 @@ fun main(args: Array<String>) {
     if(args.firstOrNull()=="--ci-windows-network-cost-smoke") {
         require(args.size==1 && Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
             System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
-        val native=checkNotNull(DesktopNetworkCost.queryWindowsCost()) {"Windows did not return a connection cost."}
-        println("PASS queried the official Windows connection cost API without changing network settings; metered="+
-            DesktopNetworkCost.metered(native))
+        val proof=DesktopNetworkCost.probeWindowsCost()
+        val detail="stage="+proof.stage+" HRESULT=0x"+proof.hresult.toUInt().toString(16).padStart(8,'0')
+        when(System.getenv("LX_EXPECT_NETWORK_COST")) {
+            "client" -> {
+                val flags=checkNotNull(proof.flags) {"Windows client connection-cost query failed: "+detail}
+                println("PASS application Windows client connection-cost API: "+detail+" metered="+DesktopNetworkCost.metered(flags))
+            }
+            "server" -> {
+                check(proof.flags!=null || proof.interfaceUnavailable) {"Unexpected Windows Server connection-cost result: "+detail}
+                if(proof.interfaceUnavailable) {
+                    check(!DesktopNetworkCost.currentIsMetered())
+                    println("PASS documented Windows Server missing interface fallback; no quality downgrade: "+detail)
+                } else println("PASS application Windows Server native cost query returned a classification: "+detail)
+            }
+            else ->error("Expected explicit Windows test profile.")
+        }
         return
     }
     if(args.firstOrNull()=="--ci-preview-window-smoke") {
@@ -672,6 +685,14 @@ fun main(args: Array<String>) {
     var stagingBytes by remember {mutableStateOf(0L)}
     var artworkBytes by remember {mutableStateOf(0)}
     fun sizeLabel(bytes:Long)=com.lxpure.music.core.musicsdk.FormatUtils.formatSize(bytes)
+    var costProbe by remember {mutableStateOf<DesktopNetworkCost.Probe?>(null)}
+    var costReady by remember {mutableStateOf(false)}
+    LaunchedEffect(settings) {
+        if(settings && Platform.isWindows()) {
+            costProbe=withContext(Dispatchers.IO){runCatching{DesktopNetworkCost.probeWindowsCost()}.getOrNull()}
+            costReady=true
+        }
+    }
     var checkingRelease by remember {mutableStateOf(false)}
     var availableRelease by remember {mutableStateOf<DesktopReleaseLookup.Result.Available?>(null)}
     var filter by remember { mutableStateOf("") }
@@ -1019,7 +1040,12 @@ fun main(args: Array<String>) {
                     onOpenSourceManager={if(sources!=null)selectDestination(DesktopDestination.Sources)
                         else alert="本机音源管理暂不可用。"},
                     onSelectQuality={session.setPreferredQuality(it)},onToggleAutoFallback={session.setAutomaticCrossPlatform(it)},
-                    onToggleMeteredDataSaver=if(Platform.isWindows()) ({flag:Boolean->session.setMeteredDataSaver(flag)}) else null,
+                    onToggleMeteredDataSaver=if(costProbe?.flags!=null) ({flag:Boolean->session.setMeteredDataSaver(flag)}) else null,
+                    meteredNote=if(Platform.isWindows() && costProbe?.flags==null) when {
+                        !costReady -> "正在读取 Windows 的网络计量状态。"
+                        costProbe?.interfaceUnavailable==true -> "当前 Windows 未提供计量接口，默认按偏好音质播放。"
+                        else -> "暂时无法判断当前网络是否计量，仍按偏好音质播放。"
+                    } else null,
                     onToggleDisableAutoPlayOnLaunch={session.setNoAutoStart(it)},onSelectTheme={session.setTheme(it)},
                     onToggleFluidAmbient={session.setAnimation(it)},onToggleTranslation={session.setTranslation(it)},
                     onScanLocalMusic={if(!scanning)scanFolder()},onClearCache={if(!storageBusy)clearTemporaryStorage()},

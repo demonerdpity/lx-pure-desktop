@@ -81,7 +81,9 @@ internal class DesktopDownloads(
                         val length=runCatching {
                             NativeSoundEngine(silent=true).use { decoder -> decoder.open(path) }
                         }.getOrDefault(0)
-                        if(length<=0) { Files.deleteIfExists(path);null } else path to candidate.quality
+                        val preview=DesktopPlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                            candidate.track.durationMs,length,isLocalOrOfflineTrack=false)
+                        if(length<=0 || preview) { Files.deleteIfExists(path);null } else path to candidate.quality
                     } ?: error("没有可保存且可播放的授权音源。")
                     staged=resolved.first
                     val size=Files.size(resolved.first)

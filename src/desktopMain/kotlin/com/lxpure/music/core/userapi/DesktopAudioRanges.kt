@@ -9,6 +9,11 @@ import okhttp3.HttpUrl
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.io.EOFException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -17,21 +22,31 @@ internal fun interface NativeReadAt : Callback {
     fun invoke(user:Pointer?,offset:Long,output:Pointer,wanted:Int):Int
 }
 
+internal enum class AudioRangeFailure { TRANSIENT, REFUSED, INVALID }
+private class AudioRangeFault(val failure:AudioRangeFailure):IOException()
+
 /** Sized, immutable encoded-media byte source, holding at most four 64 KiB chunks. */
 internal class DesktopAudioRanges private constructor(
     private val factory:Call.Factory, private val endpoint:HttpUrl, private val stamp:String,
     val length:Long, val format:Int, first:ByteArray
 ):AutoCloseable {
     private val stopped=AtomicBoolean()
-    private val incident=AtomicBoolean()
+    private val incident=AtomicReference<AudioRangeFailure?>()
     private val active=AtomicReference<Call?>()
     private val pages=LinkedHashMap<Long,ByteArray>(6,.75f,true).also{it[0L]=first}
-    val failed get()=incident.get()
+    val failure:AudioRangeFailure? get()=incident.get()
+    val failed get()=failure!=null
     val transferred=java.util.concurrent.atomic.AtomicLong(first.size.toLong())
     val callback=NativeReadAt { _, offset,out,count ->
         try { readAt(offset,out,count) }
-        catch (_:Exception) {
-            if(!stopped.get())incident.set(true)
+        catch (error:Exception) {
+            val type=when(error) {
+                is AudioRangeFault->error.failure
+                is SocketTimeoutException,is ConnectException,is NoRouteToHostException,is EOFException,is SocketException->
+                    AudioRangeFailure.TRANSIENT
+                else->AudioRangeFailure.INVALID
+            }
+            if(!stopped.get())incident.compareAndSet(null,type)
             -1
         }
     }
@@ -62,6 +77,10 @@ internal class DesktopAudioRanges private constructor(
         try {
             if(stopped.get())call.cancel()
             return call.execute().use {
+                when(it.code) {
+                    401,403,410,429,451 -> throw AudioRangeFault(AudioRangeFailure.REFUSED)
+                    408,500,502,503,504 -> throw AudioRangeFault(AudioRangeFailure.TRANSIENT)
+                }
                 if(stamp.startsWith('"')) require(it.header("ETag")==stamp)
                 else require(it.header("Last-Modified")==stamp)
                 val bytes=readResponse(it,begin,until,knownSize=length)?.data ?: error("分段响应已变化。")

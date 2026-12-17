@@ -41,6 +41,7 @@ class MobileKuwoAndroidParityTest {
         val share=recognizePlaylistShare("我分享的歌单 https://www.kuwo.cn/playlist_detail/2345")!!
         assertEquals(MusicSource.KW,share.site)
         assertEquals(recommendation.id,share.remoteId)
+        assertEquals(share,recognizePlaylistShare("https://m.kuwo.cn/h5app/playlist/2345"))
         val detail=provider.getPlaylistDetail(share.site,share.remoteId!!)
         val chart=provider.getLeaderboardDetail(provider.getLeaderboards(MusicSource.KW).first())
         assertEquals(listOf("kw_1047","kw_1048"),detail.tracks.map{it.id})
