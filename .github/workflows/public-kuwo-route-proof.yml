@@ -1,51 +1,39 @@
-name: "First-party public Kuwo and Kugou metadata proof"
+name: "First-party Kuwo public playlist field proof"
 on:
   push:
     branches: ["ci/mobile-kuwo-route-proof"]
 permissions: {}
 jobs:
-  endpoints:
+  playlist:
     if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/mobile-kuwo-route-proof'
     runs-on: windows-2025
     timeout-minutes: 4
     steps:
-      - name: Make one ordinary anonymous request per public route; never print remote data
+      - name: Inspect public playlist schema and row counts only
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          function Fetch($Name,$Url) {
-            try {
-              $reply=Invoke-WebRequest -Uri $Url -UserAgent 'LXPureDesk/0.4.2' -Headers @{Accept='application/json'} -MaximumRedirection 0 -TimeoutSec 9 -SkipHttpErrorCheck
-              Write-Host "$Name HTTP $($reply.StatusCode)"
-              if($reply.StatusCode -eq 200 -and $reply.Content.Length -lt 1500000) {
-                return $reply.Content | ConvertFrom-Json
-              }
-            } catch { Write-Host "$Name $( $_.Exception.GetType().Name )" }
-            return $null
+          $plain=@{
+            UserAgent='LXPureDesk/0.4.2'
+            Headers=@{Accept='application/json'}
+            SkipHttpErrorCheck=$true
+            MaximumRedirection=0
+            TimeoutSec=10
           }
-          $hot=Fetch 'Kuwo Android public recommendations' 'https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?pn=1&rn=12&order=hot'
-          if($hot) {
-            $rows=@($hot.data.data)
-            Write-Host "Kuwo recommendation result $($hot.code), rows $($rows.Count)"
-            if($rows.Count -gt 0 -and $rows[0].id -match '^[1-9][0-9]{0,18}$') {
-              $id=$rows[0].id
-              $list=Fetch 'Kuwo Android public playlist' "https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=$id&pn=0&rn=100&encode=utf8&keyset=pl2012&newver=1"
-              if($list) {
-                $songRows=@($list.musiclist)
-                $numericIds=0
-                foreach($row in $songRows) { if($row.id -match '^[1-9][0-9]{0,18}$') { $numericIds++ } }
-                Write-Host "Kuwo public playlist $id returned $($songRows.Count) rows of $($list.total); numeric IDs $numericIds"
+          $path='https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=3676640706&pn=0&rn=100&encode=utf8&keyset=pl2012&newver=1'
+          $result=Invoke-WebRequest -Uri $path @plain
+          Write-Host "Public playlist HTTP $($result.StatusCode)"
+          if($result.StatusCode -ne 200) { exit 0 }
+          $json=$result.Content | ConvertFrom-Json -AsHashtable
+          Write-Host "Public reply fields $($json.Keys -join ', ')"
+          Write-Host "Result field $($json.result); expected row count $($json.total)"
+          foreach($name in @('musiclist','musicList','tracks','songs','abslist','data','list','musicids','musicIds','songlist','songList')) {
+            if($json.Contains($name)) {
+              $field=$json[$name]
+              Write-Host "Field $name type $($field.GetType().Name) count $(@($field).Count)"
+              if($field -is [System.Collections.IDictionary]) { Write-Host "Nested fields $($field.Keys -join ', ')" }
+              elseif($field -is [System.Collections.IList] -and $field.Count -gt 0 -and $field[0] -is [System.Collections.IDictionary]) {
+                Write-Host "Track fields $($field[0].Keys -join ', ')"
               }
             }
           }
-          $chart=Fetch 'Kuwo Android public chart' 'https://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json&pn=0&rn=100&type=bang&data=content&id=93&pcmp4=1&isbang=1'
-          if($chart) {
-            $songRows=@($chart.musiclist)
-            $numericIds=0
-            foreach($row in $songRows) { if($row.id -match '^[1-9][0-9]{0,18}$') { $numericIds++ } }
-            Write-Host "Kuwo public chart returned $($songRows.Count) rows; numeric IDs $numericIds"
-          }
-          $lrc=Fetch 'Kuwo Android official lyrics' 'https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=672520743&httpsStatus=1'
-          if($lrc) { Write-Host "Kuwo lyrics response $($lrc.code), rows $(@($lrc.data.lrclist).Count)" }
-          $kg=Fetch 'Kugou Android legacy neutral search' 'https://songsearch.kugou.com/song_search_v2?keyword=%E6%99%B4%E5%A4%A9&page=1&pagesize=5'
-          if($kg) { Write-Host "Kugou search response $($kg.error_code), rows $(@($kg.data.lists | Where-Object { $null -ne $_ }).Count)" }
