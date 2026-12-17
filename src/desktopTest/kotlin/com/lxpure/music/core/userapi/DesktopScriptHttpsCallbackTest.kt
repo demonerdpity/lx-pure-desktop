@@ -121,10 +121,20 @@ class DesktopScriptHttpsCallbackTest {
             """.trimIndent(),setOf(first,other))
             val track=Track("tx_fixture","Synthetic title","Synthetic artist",source=MusicSource.TX,
                 songmid="tx-fixture",qualities=listOf(QualityInfo("flac",hash="synthetic-quality-hash")))
-            val bridge=ScriptRequest { source,url,options -> DesktopSourceHttp.requestWithTransport(source,url,options,client) }
+            val bridgeErrors=mutableListOf<String>()
+            val diagnoses=linkedSetOf<DesktopSourceFailure>()
+            val bridge=ScriptRequest { source,url,options ->
+                try { DesktopSourceHttp.requestWithTransport(source,url,options,client) }
+                catch(error:Exception) {
+                    bridgeErrors.add("${error::class.simpleName}: ${error.message}; cause=${error.cause?.message}")
+                    throw error
+                }
+            }
             try {
-                val played=DesktopSourceFallback(DesktopScriptRuntime(bridge)).firstPlayable(track,AudioQuality.FLAC,listOf(script)){it}
-                assertEquals("https://$first/play.flac",played?.uri.toString())
+                val played=DesktopSourceFallback(DesktopScriptRuntime(bridge)).firstPlayable(track,AudioQuality.FLAC,listOf(script),
+                    onFailure={diagnoses.add(it)}){it}
+                assertNotNull(played,"HTTPS steps=${records.map{it.first}}; error=$bridgeErrors; diagnosis=$diagnoses")
+                assertEquals("https://$first/play.flac",played.uri.toString())
                 assertEquals(listOf("/issue" to null,"/foreign" to null,"/metadata" to token),records.toList())
                 assertTrue(observedAgents.all{it.startsWith("LX-Pure-Desktop/")})
                 assertEquals(3,observedAgents.size)

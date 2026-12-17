@@ -12,8 +12,20 @@ internal fun desktopSourceResponseBody(bytes:ByteArray,mime:MediaType?,binary:Bo
     val text=String(bytes,charset).removePrefix("\uFEFF")
     val trimmed=text.trimStart()
     if(mime?.subtype.orEmpty().contains("json",true) || trimmed.startsWith('{') || trimmed.startsWith('['))
-        return runCatching{Json.parseToJsonElement(text)}.getOrElse{JsonPrimitive(text)}
+        return runCatching{Json.parseToJsonElement(text).takeIf{strictDesktopJson(it,0)}}
+            .getOrNull() ?: JsonPrimitive(text)
     return JsonPrimitive(text)
+}
+
+private val jsonNumber=Regex("""-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
+private fun strictDesktopJson(node:JsonElement,depth:Int):Boolean {
+    if(depth>64)return false
+    return when(node) {
+        is JsonObject -> node.values.all { strictDesktopJson(it,depth+1) }
+        is JsonArray -> node.all { strictDesktopJson(it,depth+1) }
+        is JsonNull -> true
+        is JsonPrimitive -> node.isString || node.content in setOf("true","false") || jsonNumber.matches(node.content)
+    }
 }
 
 /** Temporary to one authorized script session. Never mint/store tokens, adopt system
