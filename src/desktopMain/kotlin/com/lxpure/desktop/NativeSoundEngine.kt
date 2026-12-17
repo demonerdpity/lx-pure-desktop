@@ -5,6 +5,7 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.Platform
 import com.sun.jna.WString
+import com.sun.jna.ptr.LongByReference
 import com.lxpure.music.core.userapi.DesktopAudioRanges
 import com.lxpure.music.core.userapi.NativeReadAt
 import java.nio.file.Files
@@ -18,6 +19,10 @@ internal interface NativeAudioApi: Library {
     fun lx_audio_open(audio: Pointer, path: String): Int
     fun lx_audio_open_w(audio: Pointer, path: WString): Int
     fun lx_audio_open_range(audio:Pointer,format:Int,length:Long,read:NativeReadAt,user:Pointer?):Int
+    fun lx_audio_queue_path(audio:Pointer,path:String,duration:LongByReference):Int
+    fun lx_audio_queue_path_w(audio:Pointer,path:WString,duration:LongByReference):Int
+    fun lx_audio_active_lane(audio:Pointer):Int
+    fun lx_audio_cancel_queue(audio:Pointer):Int
     fun lx_audio_unload(audio: Pointer)
     fun lx_audio_play(audio: Pointer): Int
     fun lx_audio_pause(audio: Pointer): Int
@@ -61,6 +66,17 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
         check(api.lx_audio_open_range(item,transport.format,transport.length,transport.callback,null)==0) { "无法打开分段音频。" }
         return api.lx_audio_length(item)
     }
+    internal data class QueuedLane(val lane:Int,val duration:Long)
+    @Synchronized fun queueLocal(path:Path):QueuedLane? {
+        if(!Files.isRegularFile(path))return null
+        val item=pointer?:return null
+        val duration=LongByReference()
+        val lane=if(Platform.isWindows())api.lx_audio_queue_path_w(item,WString(path.absolutePathString()),duration)
+            else api.lx_audio_queue_path(item,path.absolutePathString(),duration)
+        return if(lane in 0..1 && duration.value>0)QueuedLane(lane,duration.value) else null
+    }
+    @Synchronized fun activeLane():Int = pointer?.let(api::lx_audio_active_lane)?:-1
+    @Synchronized fun cancelQueue():Boolean = pointer?.let{api.lx_audio_cancel_queue(it)!=0}?:false
     @Synchronized fun unload() {
         pointer?.let(api::lx_audio_unload)
         retainedReader=null

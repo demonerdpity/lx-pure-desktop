@@ -118,6 +118,11 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 fun main(args: Array<String>) {
+    if(args.firstOrNull()=="--ci-windows-system-media") {
+        require(args.size==1)
+        verifyWindowsSystemMedia()
+        return
+    }
     if(args.firstOrNull()=="--ci-mobile-share-transport") {
         require(args.size==2)
         verifyMobileShareTransport(Path.of(args[1]))
@@ -328,7 +333,9 @@ fun main(args: Array<String>) {
                     deleteStaged={Files.deleteIfExists(it)}).use { session->
                     check(session.scanLocalFolder(music)==1)
                     check(session.scanLocalFolder(music)==0)
-                    check(session.localSongs.value.single().title=="合成文件")
+                    check(session.localSongs.value.single().let {it.title=="合成文件" && it.durationMs>1000L}) {
+                        "Installed local scan must show metadata and duration before using an audio device."
+                    }
                     session.playRows(listOf(midi),0).join()
                     check(session.state.value.isPlaying)
                     delay(300)
@@ -519,6 +526,10 @@ fun main(args: Array<String>) {
             var windowMenu by remember {mutableStateOf(false)}
             val tray=remember { SystemTray.isSupported() }
             val chrome=remember {Platform.isWindows()}
+            if(chrome && bench==null) DisposableEffect(Unit) {
+                val mediaSession=WindowsSystemMedia.install(session)
+                onDispose {mediaSession?.close()}
+            }
             val appWindow=rememberWindowState(width=1120.dp,height=704.dp)
             val windowPlacement=remember {DesktopWindowPlacement()}
             var mountedFrame by remember {mutableStateOf<java.awt.Frame?>(null)}

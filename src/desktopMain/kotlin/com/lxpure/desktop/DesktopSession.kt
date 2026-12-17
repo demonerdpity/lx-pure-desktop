@@ -129,7 +129,91 @@ internal class DesktopSession(
     val localSongs = _localSongs.asStateFlow()
     private val _quality = MutableStateFlow(initial.quality)
     val preferredQuality = _quality.asStateFlow()
+    private data class GaplessReady(val plan:DesktopGaplessPlan,val native:NativeSoundEngine.QueuedLane,
+        val local:Boolean,val extension:String,val lyrics:ParsedLyrics)
+    private var gaplessAttempt:DesktopGaplessPlan?=null
+    private var gaplessJob:Job?=null
+    private var gaplessReady:GaplessReady?=null
+    internal suspend fun queuedGaplessTrack():String?=guard.withLock{gaplessReady?.plan?.nextId}
+
+    private fun localSidecarLyrics(path:Path):ParsedLyrics {
+        val stem=path.nameWithoutExtension
+        fun sidecar(name:String):String?=runCatching {
+            com.lxpure.music.core.sync.readBoundedFile(path.resolveSibling(name),262_144)?.decodeToString()
+        }.getOrNull()
+        return LrcParser.parse(sidecar(stem+".lrc"),sidecar(stem+".tr.lrc"))
+    }
+
+    private fun considerGaplessLocked() {
+        val s=_state.value
+        val progress=_progress.value
+        if(engine.activeLane()<0 || activeRanges!=null || stagedPath!=null || gaplessReady!=null ||
+            gaplessJob?.isActive==true || (s.currentTrack?.isLocal!=true && s.activeProviderName!="离线下载"))return
+        if(progress.sleepTimerRemainingMs?.let {it<=progress.durationMs-progress.positionMs}==true)return
+        val plan=DesktopGaplessPlan.plan(s,progress,navigator)?:return
+        if(plan==gaplessAttempt)return
+        val target=s.queue[plan.nextIndex]
+        gaplessAttempt=plan
+        gaplessJob=scope.launch {
+            val file=runCatching {
+                if(target.isLocal)directLocalAudioPath(Path.of(target.localUri ?:return@launch))
+                else if(target.source!=MusicSource.HTTPS)offline(target)
+                else null
+            }.getOrNull() ?:return@launch
+            val lyrics=if(target.isLocal)localSidecarLyrics(file) else ParsedLyrics()
+            guard.withLock {
+                if(!isActive || !plan.stillNext(_state.value,navigator) || gaplessAttempt!=plan || engine.ended() ||
+                    _progress.value.sleepTimerRemainingMs?.let {it<=_progress.value.durationMs-_progress.value.positionMs}==true)return@withLock
+                val result=runCatching{engine.queueLocal(file)}.getOrNull()?:return@withLock
+                gaplessReady=GaplessReady(plan,result,target.isLocal,file.name.substringAfterLast(".").uppercase(),lyrics)
+            }
+        }
+    }
+
+    private fun adoptGaplessLocked():Boolean {
+        val ready=gaplessReady?:return false
+        if(engine.activeLane()!=ready.native.lane)return false
+        gaplessReady=null
+        gaplessAttempt=null
+        val old=_state.value
+        val plan=ready.plan
+        if(!plan.stillNext(old,navigator)) {
+            // The OS decoder already crossed the boundary just as the queue changed.
+            // Stop the stale lane; do not keep playing without a matching queue item.
+            engine.pause();playable=false;_state.update {it.copy(isPlaying=false)}
+            return false
+        }
+        val actual=navigator.navigateNext(old.queue.size,old.currentIndex,old.repeatMode,true)
+        if(actual !is QueueNavigationOutcome.SwitchTo || actual.targetIndex!=plan.nextIndex) {
+            engine.pause();playable=false;_state.update {it.copy(isPlaying=false)}
+            return false
+        }
+        val rows=old.queue.toMutableList()
+        rows[plan.nextIndex]=rows[plan.nextIndex].copy(durationMs=ready.native.duration)
+        val badge=if(ready.local) {
+            if(ready.extension=="FLAC")"FLAC · "+engine.rate()/1000+" kHz" else ready.extension
+        } else null
+        _progress.update {it.copy(positionMs=engine.position(),durationMs=ready.native.duration)}
+        _state.value=old.copy(queue=rows,currentIndex=plan.nextIndex,durationMs=ready.native.duration,
+            activeProviderName=if(ready.local)"本地音乐" else "离线下载",activeQualityBadge=badge,
+            activeStreamSourceId=null,lyrics=ready.lyrics,
+            canSkipNext=navigator.canSkipNext(rows.size,plan.nextIndex,old.repeatMode),
+            canSkipPrevious=navigator.canSkipPrevious(rows.size,plan.nextIndex,old.repeatMode))
+        rememberCurrent()
+        persistLocked()
+        return true
+    }
+
+    private fun invalidateGaplessLocked() {
+        gaplessJob?.cancel()
+        gaplessJob=null
+        gaplessAttempt=null
+        if(gaplessReady!=null && !engine.cancelQueue())adoptGaplessLocked()
+        gaplessReady=null
+    }
+
     private fun releaseAudio() {
+        gaplessJob?.cancel();gaplessJob=null;gaplessReady=null;gaplessAttempt=null
         lyricWorker?.cancel();lyricWorker=null;activeLyricTrack=null
         activeRanges?.close()
         engine.unload()
@@ -259,6 +343,7 @@ internal class DesktopSession(
         }
     }
     fun enqueue(song:Track,next:Boolean) = scope.launch { guard.withLock {
+        invalidateGaplessLocked()
         val old=_state.value
         val order=old.queue.toMutableList()
         val destination=if(next && old.currentIndex>=0) (old.currentIndex+1).coerceAtMost(order.size) else order.size
@@ -288,6 +373,7 @@ internal class DesktopSession(
                 _state.first { it.isPlaying }
                 delay(250)
                 val advance=guard.withLock {
+                    adoptGaplessLocked()
                     val old = _state.value
                     if (!old.isPlaying) return@withLock false
                     _progress.update {
@@ -295,12 +381,17 @@ internal class DesktopSession(
                             sleepTimerRemainingMs=sleepyUntilNanos?.let { end -> ((end-System.nanoTime())/1_000_000).coerceAtLeast(0) })
                     }
                     if (_progress.value.sleepTimerRemainingMs == 0L) {
+                        invalidateGaplessLocked()
                         engine.pause()
                         sleepyUntilNanos=null
                         _progress.update { it.copy(sleepTimerRemainingMs=null) }
                         _state.update { it.copy(isPlaying=false) }
                         false
-                    } else activeRanges?.failed==true || engine.ended()
+                    } else {
+                        val end=activeRanges?.failed==true || engine.ended()
+                        if(!end)considerGaplessLocked()
+                        end
+                    }
                 }
                 if(advance)advanceWithoutUserRequest()
             }
@@ -312,7 +403,8 @@ internal class DesktopSession(
         guard.withLock {
             val original=_localSongs.value
             val seen=original.mapTo(hashSetOf(),Track::id)
-            val keep=(original+scanned).distinctBy(Track::id).take(2500)
+            val updated=scanned.associateBy(Track::id)
+            val keep=(original.map { updated[it.id]?:it }+scanned.filter {it.id !in seen}).take(2500)
             _localSongs.value=keep
             persistLocked()
             keep.count { it.id !in seen }
@@ -750,12 +842,7 @@ internal class DesktopSession(
             if(start>0) engine.seek(start)
             engine.volume(stored.value.gain)
             _progress.value = PlaybackProgress(positionMs=start,durationMs=duration)
-            val stem=path.nameWithoutExtension
-            fun sidecar(name: String): String? = runCatching {
-                val text=path.resolveSibling(name)
-                com.lxpure.music.core.sync.readBoundedFile(text,262_144)?.decodeToString()
-            }.getOrNull()
-            val lyrics=LrcParser.parse(sidecar(stem+".lrc"),sidecar(stem+".tr.lrc"))
+            val lyrics=localSidecarLyrics(path)
             if (play) engine.play()
             playable=true
             _state.update { now ->
@@ -903,20 +990,27 @@ internal class DesktopSession(
             _notice.value=e.message ?: "播放自定义音源失败。"
         }
     }
-    fun toggle():Job {
+    fun toggle():Job=changePlayback(null)
+    fun setPlayingFromSystem(playing:Boolean):Job=changePlayback(playing)
+    private fun changePlayback(wanted:Boolean?):Job {
+        if(wanted==true && waitingForInternet.get()!=null)return scope.launch {}
         if(waitingForInternet.getAndSet(null)?.also{it.cancel()}!=null)return scope.launch {guard.withLock {
             _notice.value="已取消回网自动续播。"
             persistLocked()
         }}
-        if(_state.value.isBuffering) return choose { guard.withLock {
-            releaseAudio()
-            _state.update { it.copy(isPlaying=false,isBuffering=false) }
-        } }
+        if(_state.value.isBuffering) {
+            if(wanted==true)return scope.launch {}
+            return choose { guard.withLock {
+                releaseAudio()
+                _state.update { it.copy(isPlaying=false,isBuffering=false) }
+            } }
+        }
         return scope.launch { guard.withLock {
+        invalidateGaplessLocked()
         val old=_state.value
         try {
-            if (old.currentTrack==null) return@withLock
-            if (!playable) { openIndexLocked(old.currentIndex,true);return@withLock }
+            if (old.currentTrack==null || wanted==old.isPlaying) return@withLock
+            if (!playable) { if(wanted!=false)openIndexLocked(old.currentIndex,true);return@withLock }
             if (old.isPlaying) engine.pause() else {
                 if (engine.ended()) engine.seek(0)
                 engine.play()
@@ -936,6 +1030,7 @@ internal class DesktopSession(
         } }
     }
     fun seek(ms: Long) = scope.launch { guard.withLock {
+        invalidateGaplessLocked()
         if (_state.value.durationMs<=0) return@withLock
         val pos=ms.coerceIn(0,_state.value.durationMs)
         if(waitingForInternet.get()!=null) {
@@ -983,6 +1078,9 @@ internal class DesktopSession(
         }
     }
     private suspend fun moveLocked(next: Boolean, auto: Boolean) {
+        val alreadyAdvanced=adoptGaplessLocked()
+        if(auto && alreadyAdvanced)return
+        invalidateGaplessLocked()
         val s = _state.value
         val result = if (next) navigator.navigateNext(s.queue.size,s.currentIndex,s.repeatMode,auto)
             else navigator.navigatePrevious(s.queue.size,s.currentIndex,s.repeatMode)
@@ -1004,6 +1102,7 @@ internal class DesktopSession(
         }
     }
     fun repeat() = scope.launch { guard.withLock {
+        invalidateGaplessLocked()
         val s=_state.value
         val next=s.repeatMode.next()
         navigator.onModeChanged(s.queue.size,s.currentIndex,next)
@@ -1011,6 +1110,7 @@ internal class DesktopSession(
         persistLocked()
     } }
     fun sleep(minutes: Int?) = scope.launch { guard.withLock {
+        invalidateGaplessLocked()
         sleepyUntilNanos=minutes?.let { System.nanoTime()+it.coerceIn(1,720)*60_000_000_000L }
         _progress.update { it.copy(sleepTimerRemainingMs=minutes?.times(60_000L)) }
     } }
@@ -1021,6 +1121,7 @@ internal class DesktopSession(
         }
     } }
     fun remove(index: Int) = scope.launch { guard.withLock {
+        invalidateGaplessLocked()
         val s=_state.value
         if (index !in s.queue.indices) return@withLock
         val rows=s.queue.toMutableList(); rows.removeAt(index)

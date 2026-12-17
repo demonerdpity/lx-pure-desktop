@@ -1,0 +1,74 @@
+name: 'Windows native audio and media session (verification only)'
+on:
+  push:
+    branches: ["ci/windows-native-media-probe-044"]
+permissions:
+  contents: read
+jobs:
+  x64-audio-and-media:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-native-media-probe-044'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Compile and verify exact native audio and media components
+        shell: pwsh
+        run: ./tools/build-native-windows.ps1
+      - name: Desktop playback, no stale preload, local scanning and media command rules
+        shell: pwsh
+        run: |
+          gradle --no-daemon --console=plain desktopTest --tests com.lxpure.desktop.DesktopGaplessPlaybackTest --tests com.lxpure.desktop.DesktopSystemMediaStateTest --tests com.lxpure.desktop.LocalMusicDurationTest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Observe actual server media controls
+        shell: pwsh
+        run: |
+          gradle --no-daemon --console=plain run "--args=--ci-windows-system-media"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  win11-client-media:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-native-media-probe-044'
+    runs-on: windows-11-arm
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: x64
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Compile exact x64 media session on stock Windows 11
+        shell: pwsh
+        run: |
+          $os=Get-CimInstance -ClassName Win32_OperatingSystem
+          if($os.ProductType -ne 1) { throw 'Expected stock Windows 11 client.' }
+          $where=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=& $where -latest -products '*' -property installationPath
+          if (-not $vs) { throw "Visual Studio is unavailable." }
+          $vars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          if (!(Test-Path -LiteralPath $vars)) { throw 'x64 developer tools not available on this image.' }
+          $source=Join-Path $pwd 'native\windows_media.cpp'
+          $native=Join-Path $pwd 'build\native'
+          New-Item -ItemType Directory -Force $native | Out-Null
+          $line='call "{0}" && cl.exe /nologo /O2 /MT /std:c++17 /EHsc /LD "{1}" /Fo"{2}\lxmedia.obj" /Fe"{2}\lxmedia.dll" /link windowsapp.lib runtimeobject.lib user32.lib /INCREMENTAL:NO' -f $vars,$source,$native
+          & cmd.exe /D /S /C $line
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify real Windows 11 media ownership, metadata and playback state
+        shell: pwsh
+        run: |
+          gradle --no-daemon --console=plain run "--args=--ci-windows-system-media"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

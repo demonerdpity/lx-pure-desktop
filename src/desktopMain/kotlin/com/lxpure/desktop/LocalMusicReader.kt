@@ -61,6 +61,7 @@ internal object LocalMusicReader {
         return Track(id="local_$id",title=tags["TITLE"]?.firstOrNull().orEmpty().ifBlank { file.nameWithoutExtension },
             artist=artist.ifBlank{"本地音乐"},album=tags["ALBUM"]?.firstOrNull().orEmpty(),
             source=MusicSource.LOCAL,localUri=absolute.toString(),artistNames=ArtistParser.extractArtists(artist),
+            durationMs=LocalMusicDuration.read(absolute,file.extension),
             coverUrl=if(file.extension.lowercase() in setOf("flac","mp3","m4a"))"local-audio:local_"+id else null)
     }
 
