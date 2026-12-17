@@ -18,6 +18,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.Proxy
+import java.net.ProxySelector
 import java.net.URI
 import java.net.UnknownHostException
 import java.nio.file.Files
@@ -34,6 +35,21 @@ internal object DesktopSourceHttp : ScriptRequest {
     private val documentHttp = client(7_500)
     private val playlistHttp = client(10_000,4_000,6_000)
     private val importHttp = client(16_000,5_000,9_000)
+    // OS proxy selection is limited to interactive source downloads and exact public GitHub file
+    // routes. Arbitrary download destinations and untrusted script traffic retain pinned public DNS.
+    private fun importClient(target:URI):OkHttpClient {
+        if(!desktopSystemProxyImportAllowed(target)) return importHttp
+        val systemProxy=ProxySelector.getDefault()?.select(URI("https",target.host,null,null))?.firstOrNull()
+            ?:return importHttp
+        if(systemProxy.type()==Proxy.Type.DIRECT) return importHttp
+        if(systemProxy.type()!=Proxy.Type.HTTP)
+            throw DesktopScriptImportFailure("系统为此链接设置了不受支持的代理类型。应用未绕过系统代理。")
+        // OkHttp resolves an HTTP proxy's hostname via Dns, not the origin's. Validate
+        // origin addresses explicitly; the proxy endpoint itself is trusted OS configuration.
+        requirePublicSourceAddresses(Dns.SYSTEM.lookup(target.host))
+        return importHttp.newBuilder().proxy(systemProxy).dns(Dns.SYSTEM).build()
+    }
+
     private const val MAX_BODY = 135_000L
     private const val MAX_AUDIO_BYTES = 180_000_000L
     private fun client(timeout:Long,connect:Long=minOf(1_500,timeout),read:Long=minOf(4_500,timeout)) =
@@ -135,7 +151,7 @@ internal object DesktopSourceHttp : ScriptRequest {
                 .header("Accept","text/plain, application/javascript, application/json, application/octet-stream;q=0.8")
                 .get().build()
             try {
-                val call=importHttp.newCall(request)
+                val call=importClient(target).newCall(request)
                 call.timeout().deadlineNanoTime(deadline)
                 call.execute().use { reply ->
                     if(reply.code in setOf(301,302,303,307,308)) return@use DesktopScriptResponse.Redirect(reply.header("Location"))
@@ -154,8 +170,12 @@ internal object DesktopSourceHttp : ScriptRequest {
                 throw DesktopScriptImportFailure("链接的 HTTPS 证书或安全连接无法验证，未导入音源。")
             } catch (_:java.net.UnknownHostException) {
                 throw DesktopScriptRouteUnavailable("无法解析音源下载域名，或地址不是公网。")
-            } catch (_:java.io.IOException) {
-                throw DesktopScriptRouteUnavailable("无法连接音源链接。请检查网络后重试。")
+            } catch (e:IOException) {
+                // CONNECT failures are reported as IOExceptions by OkHttp 4; do not
+                // mistake an explicit proxy refusal for an offline mirror.
+                val denied=desktopProxyConnectDenial(e)
+                if(denied!=null) throw DesktopScriptImportFailure(denied)
+                throw DesktopScriptRouteUnavailable("无法连接音源网站或系统代理。请检查网络后重试。")
             }
         }
     }

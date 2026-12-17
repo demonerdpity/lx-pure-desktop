@@ -1,0 +1,40 @@
+name: Windows system HTTPS proxy / exact source links proof
+on:
+  push:
+    branches: ["ci/windows-source-system-proxy"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/windows-source-system-proxy'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Compile native audio resources
+        shell: pwsh
+        run: ./tools/build-native-windows.ps1
+      - name: Windows regressions on synthetic data
+        shell: pwsh
+        run: ./tools/verify-windows-sync.ps1
+      - name: Build normal Setup with previous UI options
+        shell: pwsh
+        run: |
+          $wix='C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          if(Test-Path $wix) {$env:PATH="$wix;$env:PATH"}
+          gradle --no-daemon --console=plain createDistributable
+          if($LASTEXITCODE) {exit $LASTEXITCODE}
+          & ./tools/windows-preview-jpackage/package-options.ps1
+      - name: Fresh actual Setup and exact original source URL imports via disposable Windows system proxy
+        shell: pwsh
+        run: ./tools/verify-windows-source-system-proxy.ps1

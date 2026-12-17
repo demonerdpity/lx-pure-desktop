@@ -6,6 +6,20 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class DesktopScriptImportTest {
+    @Test fun systemProxyCanOnlyReceiveUnambiguousGitHubRawRoutes() {
+        val origin="https://raw.githubusercontent.com/example/sources/main/track/latest.js"
+        val mirror="https://gh-proxy.org/raw.githubusercontent.com/example/sources/main/track/latest.js"
+        for(value in listOf(origin,mirror))
+            assertTrue(desktopSystemProxyImportAllowed(java.net.URI(value)))
+        for(value in listOf(origin+"?token=private",mirror+"?token=private",mirror.replace("/main/","/%2e%2e/"),
+            mirror.replace("gh-proxy.org","static.other.example"),"https://raw.githubusercontent.com/",
+            "https://raw.githubusercontent.com.example.test/example/sources/main/latest.js"))
+            assertFalse(desktopSystemProxyImportAllowed(java.net.URI(value)))
+        assertTrue(desktopProxyConnectDenial(java.io.IOException("Unexpected response code for CONNECT: 403"))!!.contains("HTTP 403"))
+        assertTrue(desktopProxyConnectDenial(java.io.IOException("Failed to authenticate with proxy"))!!.contains("HTTP 407"))
+        assertNull(desktopProxyConnectDenial(java.io.IOException("Unrelated text")))
+    }
+
     @Test fun userChosenProxyShapeAndOfficialGithubRawAreDistinctAndValidated() {
         val explicit="https://proxy.synthetic.example/raw.githubusercontent.com/example/sources/main/track/latest.js"
         assertEquals(explicit,desktopScriptImportAddress(explicit).toString())

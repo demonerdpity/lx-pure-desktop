@@ -37,6 +37,7 @@ compose.desktop {
     application {
         from(kotlin.targets["desktop"])
         mainClass = "com.lxpure.desktop.MainKt"
+        jvmArgs += listOf("-Djava.net.useSystemProxies=true")
         nativeDistributions {
             targetFormats(TargetFormat.Exe)
             appResourcesRootDir.set(project.layout.projectDirectory.dir("build/desktop-resources"))

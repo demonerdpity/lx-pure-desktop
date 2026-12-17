@@ -1,5 +1,6 @@
 package com.lxpure.music.core.userapi
 
+import java.io.IOException
 import java.net.URI
 import java.util.Locale
 
@@ -90,6 +91,27 @@ internal fun desktopOfficialRawOrigin(mirror:URI):URI? {
     return URI("https://"+parts.joinToString("/"))
 }
 
+/** Never delegate arbitrary/user-controlled names or signed query strings to a system proxy. */
+internal fun desktopSystemProxyImportAllowed(url:URI):Boolean {
+    if(url.rawQuery!=null || url.rawUserInfo!=null || url.rawFragment!=null ||
+        !url.scheme.equals("https",true) || url.port !in setOf(-1,443)) return false
+    if(desktopOfficialRawOrigin(url)!=null) return true
+    return url.host.equals(GITHUB_RAW,ignoreCase=true) &&
+        url.rawPath.orEmpty().split('/').drop(1).let {parts->
+            parts.size>=4 && parts.all { it.matches(mirrorSegment) && it !in setOf(".","..") }
+        }
+}
+
+internal fun desktopProxyConnectDenial(error:IOException):String? {
+    // Exact error messages used by the checksum-pinned OkHttp 4.12.0 CONNECT tunnel.
+    // Never expose raw exceptions: they can contain local proxy or query information.
+    val message=error.message.orEmpty()
+    if(message=="Failed to authenticate with proxy") return "系统代理要求身份验证（HTTP 407）。未导入音源。"
+    val code=Regex("Unexpected response code for CONNECT: ([0-9]{3})").matchEntire(message)?.groupValues?.get(1)
+        ?: return null
+    return "系统代理未建立 HTTPS 连接（HTTP $code）。未导入音源。"
+}
+
 internal fun receiveDesktopScriptLink(
     input:String,
     retrieve:(URI)->DesktopScriptResponse
@@ -117,8 +139,8 @@ internal fun receiveDesktopScriptLink(
     catch(error:DesktopScriptRouteUnavailable) {
         val original=desktopOfficialRawOrigin(first) ?:throw error
         try { return follow(original) }
-        catch(_:DesktopScriptRouteUnavailable) {
-            throw DesktopScriptRouteUnavailable("无法连接音源链接或对应的 GitHub 原始地址。请检查网络后重试。")
+        catch(originError:DesktopScriptRouteUnavailable) {
+            throw DesktopScriptRouteUnavailable("音源链接：${error.message}\nGitHub 原始地址：${originError.message}")
         }
     }
 }
