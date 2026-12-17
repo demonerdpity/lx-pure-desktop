@@ -73,7 +73,7 @@ internal data class LxSyncDevice(
 
 internal class LxSyncClient(
     private val allowInsecureLoopbackForTests: Boolean = false,
-    private val http: OkHttpClient = OkHttpClient.Builder()
+    private val http: OkHttpClient = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)

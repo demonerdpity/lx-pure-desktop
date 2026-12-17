@@ -20,6 +20,18 @@ class DesktopScriptImportTest {
         assertNull(desktopProxyConnectDenial(java.io.IOException("Unrelated text")))
     }
 
+    @Test fun systemProxyRedirectCannotSilentlyChangeIntoAnUnapprovedDirectRoute() {
+        val mirror="https://gh-proxy.org/raw.githubusercontent.com/example/sources/main/source.js"
+        var calls=0
+        assertFailsWith<DesktopScriptImportFailure> {
+            receiveDesktopScriptLink(mirror) {
+                calls++
+                DesktopScriptResponse.Redirect("https://other.synthetic.example/script.js",true)
+            }
+        }
+        assertEquals(1,calls)
+    }
+
     @Test fun userChosenProxyShapeAndOfficialGithubRawAreDistinctAndValidated() {
         val explicit="https://proxy.synthetic.example/raw.githubusercontent.com/example/sources/main/track/latest.js"
         assertEquals(explicit,desktopScriptImportAddress(explicit).toString())

@@ -122,15 +122,19 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
         return try { SourceSession(runtime, source, diagnose).action() } finally { api.lxq_close(runtime) }
     }
 
+    private enum class ScriptPhase { Startup, OptionalAfterInit, Song }
+
     // A runtime is opened, used, and closed on one IO worker. No calls are made concurrently.
     internal inner class SourceSession(private val pointer: Pointer, private val source: DesktopScript,
         private val diagnose:(DesktopSourceFailure)->Unit) {
         private val timers = mutableMapOf<Long, Long>()
         private var httpRemaining = 3
+        private var startupHttpRemaining = 2
+        private var capabilities:Map<String,List<String>>?=null
         private fun call(action: String, value: JsonElement) {
             check(api.lxq_call(pointer, action, value.toString()) == 0) { "脚本执行失败或超时" }
         }
-        private fun waitFor(action: String, deadline: Long, key: String? = null): JsonObject? {
+        private fun waitFor(action:String,deadline:Long,key:String?=null,phase:ScriptPhase=ScriptPhase.Song):JsonObject? {
             var events = 0
             while (System.nanoTime() < deadline && events < 128) {
                 if (api.lxq_pump(pointer) < 0) return null
@@ -159,9 +163,12 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                             val options = body["options"].obj() ?: JsonObject(emptyMap())
                             val timeLeft=(deadline-System.nanoTime())/1_000_000L
                             val failure=when {
+                                phase==ScriptPhase.OptionalAfterInit -> DesktopSourceFailure.SCRIPT
                                 permittedSourceUri(url,source.hosts)==null -> DesktopSourceFailure.AUTHORIZATION
                                 timeLeft<250 -> DesktopSourceFailure.TIMEOUT
-                                httpRemaining-- <= 0 || bridge==null -> DesktopSourceFailure.SCRIPT
+                                bridge==null -> DesktopSourceFailure.SCRIPT
+                                phase==ScriptPhase.Startup && startupHttpRemaining--<=0 -> DesktopSourceFailure.SCRIPT
+                                phase==ScriptPhase.Song && httpRemaining--<=0 -> DesktopSourceFailure.SCRIPT
                                 else -> null
                             }
                             var requestError=failure
@@ -175,7 +182,7 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                             catch(_:InterruptedIOException) {requestError=DesktopSourceFailure.TIMEOUT;null}
                             catch(_:IOException) {requestError=DesktopSourceFailure.NETWORK;null}
                             catch(_:Exception) {requestError=DesktopSourceFailure.SCRIPT;null}
-                            requestError?.let(diagnose)
+                            if(phase!=ScriptPhase.OptionalAfterInit) requestError?.let(diagnose)
                             call("response", buildJsonObject {
                                 put("requestKey", requestKey)
                                 put("error", if (reply == null) JsonPrimitive(requestError?.hint ?: "音源请求失败") else JsonNull)
@@ -201,15 +208,23 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
             return null
         }
         fun supported(): Map<String, List<String>> {
-            val init = waitFor("init", System.nanoTime() + 1_000_000_000L) ?: return emptyMap()
-            if (init["status"].atom() != "true") return emptyMap()
-            return init["info"].obj()?.get("sources").obj().orEmpty().mapNotNull { (platform, item) ->
+            capabilities?.let {return it}
+            val init=waitFor("init",System.nanoTime()+1_500_000_000L,phase=ScriptPhase.Startup)
+            if(init?.get("status").atom()!="true") return emptyMap<String,List<String>>().also{capabilities=it}
+            val listed=init?.get("info").obj()?.get("sources").obj().orEmpty().mapNotNull { (platform,item)->
                 val support = item.obj() ?: return@mapNotNull null
                 if (support["actions"].items().none { it.atom() == "musicUrl" }) return@mapNotNull null
                 platform to support["qualitys"].items().mapNotNull { it.atom() }
             }.toMap()
+            capabilities=listed
+            // JS frequently queues telemetry/update pings immediately *after* emitting init.
+            // An ephemeral desktop session must not let these take the song's network slots.
+            // Resolve any immediate optional callbacks locally, without sending new network data.
+            waitFor("desktop-init-drained",System.nanoTime()+100_000_000L,phase=ScriptPhase.OptionalAfterInit)
+            return listed
         }
-        fun musicUrl(track: Track, quality: AudioQuality, budgetMs:Long=10_500L): URI? {
+        fun musicUrl(track: Track, quality: AudioQuality, budgetMs:Long=4_000L): URI? {
+            if(supported().isEmpty()) {diagnose(DesktopSourceFailure.SCRIPT);return null}
             val deadline=System.nanoTime()+budgetMs*1_000_000L
             val key = UUID.randomUUID().toString()
             call("request", buildJsonObject {
@@ -270,7 +285,7 @@ internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) 
                         val available = declared[candidate.source.code] ?: return@use null
                         if (quality.lxType !in available && !(available.isEmpty() && quality == AudioQuality.Q128K)) return@use null
                         if(skipCandidate(source,candidate))return@use null
-                        musicUrl(candidate,quality,remaining().coerceIn(100L,10_500L))
+                        musicUrl(candidate,quality,remaining().coerceIn(100L,4_000L))
                     }
                 } catch (stop: CancellationException) {
                     throw stop

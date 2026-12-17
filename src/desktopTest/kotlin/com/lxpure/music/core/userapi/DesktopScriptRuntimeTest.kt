@@ -41,6 +41,30 @@ class DesktopScriptRuntimeTest {
         assertFalse(DesktopSourceFailure.UNSUPPORTED in outcomes)
     }
 
+    @Test fun immediateStartupNetworkCannotConsumeTheSongRequestBudget() = runBlocking {
+        val boot=js("启动检查夹具","""
+            return new Promise(function(ok,fail){
+                lx.request('$url?step=song',{},function(err,resp,data){
+                    if(err || data!=='green') fail(new Error('blocked song request'));
+                    else ok('$url');
+                });
+            });
+        """.trimIndent()).let { source->source.copy(code=source.code+"""
+            for(let i=0;i<4;i++) lx.request('$url?step=background'+i,{},function(){});
+        """.trimIndent().prependIndent("\n")) }
+        val calls=mutableListOf<String>()
+        val bridge=ScriptRequest { _,address,_ ->
+            calls.add(address)
+            buildJsonObject {
+                put("statusCode",200);put("statusMessage","OK");put("binary",false);put("body","green")
+                put("headers",buildJsonObject {});put("finalUrl",address)
+            }
+        }
+        val result=DesktopSourceFallback(DesktopScriptRuntime(bridge)).firstPlayable(track,AudioQuality.FLAC,listOf(boot)){it}
+        assertEquals(url,result?.uri.toString())
+        assertEquals(listOf("$url?step=song"),calls)
+    }
+
     @Test fun firstScriptErrorFallsBackThroughOriginalPreload() = runBlocking {
         val one = js("一号","throw Error('unavailable');")
         val two = js("二号","return '$url';")

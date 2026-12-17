@@ -61,7 +61,7 @@ internal class DesktopOnlineLyrics(private val fetch: (HttpUrl)->Reply? = ::getO
     }
 
     companion object {
-        private val client=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        private val client=OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).callTimeout(3_500,TimeUnit.MILLISECONDS)
             .connectTimeout(1_750,TimeUnit.MILLISECONDS).build()
         internal fun signature(song:Track):HttpUrl? {

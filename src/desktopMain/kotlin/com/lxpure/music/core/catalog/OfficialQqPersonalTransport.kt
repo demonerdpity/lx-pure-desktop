@@ -110,7 +110,7 @@ internal class OfficialQqPersonalTransport(
         private val json="application/json; charset=utf-8".toMediaType()
         private val base="https://a.y.qq.com".toHttpUrl()
         private val client by lazy {
-            OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+            OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
                 .retryOnConnectionFailure(false).callTimeout(7,TimeUnit.SECONDS)
                 .connectTimeout(3,TimeUnit.SECONDS).build()
         }
