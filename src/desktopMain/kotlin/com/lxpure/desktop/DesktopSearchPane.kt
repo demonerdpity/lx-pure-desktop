@@ -62,7 +62,7 @@ import kotlinx.coroutines.withContext
         OutlinedTextField(query,{if(it.length<=240)query=it},modifier=Modifier.fillMaxWidth().focusRequester(inputFocus),singleLine=true,
             keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),keyboardActions=KeyboardActions(onSearch={submit()}),
             shape=RoundedCornerShape(28.dp),leadingIcon={Icon(Icons.Rounded.Search,null)},
-            trailingIcon={if(query.isNotBlank()) TextButton(::submit){Text("搜索")}},label={Text("搜索本地及已同步曲目")})
+            trailingIcon={if(query.isNotBlank()) TextButton(::submit){Text("搜索")}},label={Text("搜索本地、网络歌单和已同步曲目")})
         LazyRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             itemsIndexed(platforms,key={_,v->v?.code?:"all"}) {_,platform->
                 FilterChip(scope==platform,{scope=platform},label={Text(platform?.shortLabel ?: "聚合去重")})

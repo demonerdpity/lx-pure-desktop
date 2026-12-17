@@ -17,6 +17,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.catalog.CatalogChart
 import com.lxpure.music.core.catalog.CatalogPage
+import com.lxpure.music.core.catalog.CatalogPlaylists
 import com.lxpure.music.core.catalog.CatalogSong
 import com.lxpure.music.core.catalog.CatalogUnavailable
 import com.lxpure.music.core.catalog.QqPersonalCatalog
@@ -34,7 +35,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal enum class QqCatalogPaneMode(val title:String) { Search("搜索"), Discover("发现"), Share("导入分享歌单") }
+internal enum class QqCatalogPaneMode(val title:String) { Search("搜歌曲"), PlaylistSearch("搜歌单"), Discover("发现"), Share("导入分享歌单") }
 private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
 
 @Composable internal fun DesktopQqCatalogPane(
@@ -51,6 +52,8 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
     var page by remember {mutableStateOf<CatalogPage?>(null)}
     var pageIndex by remember {mutableStateOf(0)}
     var charts by remember {mutableStateOf(emptyList<CatalogChart>())}
+    var playlistHits by remember {mutableStateOf<CatalogPlaylists?>(null)}
+    var playlistIndex by remember {mutableStateOf(0)}
     var chart by remember {mutableStateOf<CatalogChart?>(null)}
     var message by remember {mutableStateOf<String?>(null)}
     var busy by remember {mutableStateOf(false)}
@@ -63,7 +66,7 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
     var songLink by remember {mutableStateOf<CatalogSong?>(null)}
     fun reset() {
         requestVersion++;work?.cancel();busy=false;page=null;pageIndex=0
-        charts=emptyList();chart=null;currentShare=null;message=null
+        charts=emptyList();chart=null;currentShare=null;message=null;playlistHits=null;playlistIndex=0
     }
     fun request(block:suspend()->Unit) {
         if(busy) return
@@ -95,7 +98,21 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
         val term=query.trim()
         if(term.isEmpty()) return
         reset()
-        request {show(account.catalog.songs(term),false)}
+        if(mode==QqCatalogPaneMode.PlaylistSearch) request {playlistHits=account.catalog.playlists(term)}
+        else request {show(account.catalog.songs(term),false)}
+    }
+    fun showCataloguePlaylist(id:Long) {
+        page=null;pageIndex=0;currentShare=null
+        request {show(account.catalog.sharedPlaylist(id.toString()),false);currentShare=id}
+    }
+    fun morePlaylists() {
+        val q=query.trim()
+        val next=playlistIndex+1
+        request {
+            val incoming=account.catalog.playlists(q,next)
+            playlistHits=incoming.copy(items=(playlistHits?.items.orEmpty()+incoming.items).distinctBy {it.id}.take(500))
+            playlistIndex=next
+        }
     }
     fun addShare() {
         val input=share
@@ -112,7 +129,7 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
         request {
             val next=when(mode) {
                 QqCatalogPaneMode.Search -> account.catalog.songs(q,target)
-                QqCatalogPaneMode.Share -> account.catalog.sharedPlaylist(requireNotNull(shareId),target)
+                QqCatalogPaneMode.Share,QqCatalogPaneMode.PlaylistSearch -> account.catalog.sharedPlaylist(requireNotNull(shareId),target)
                 QqCatalogPaneMode.Discover -> account.catalog.chart(requireNotNull(id),target)
             }
             show(next,true)
@@ -140,9 +157,9 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
                 }
             }
             when(mode) {
-                QqCatalogPaneMode.Search -> Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                QqCatalogPaneMode.Search,QqCatalogPaneMode.PlaylistSearch -> Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(query,{if(!busy && it.length<=160){ reset();query=it }},Modifier.weight(1f),
-                        singleLine=true,enabled=!busy,label={Text("搜 QQ 音乐曲目")},
+                        singleLine=true,enabled=!busy,label={Text(if(mode==QqCatalogPaneMode.PlaylistSearch)"搜 QQ 音乐歌单" else "搜 QQ 音乐曲目")},
                         leadingIcon={Icon(Icons.Rounded.Search,null)},keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),
                         keyboardActions=KeyboardActions(onSearch={if(!busy)search()}))
                     Button(::search,enabled=!busy && query.isNotBlank()){Text("搜索")}
@@ -150,6 +167,7 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
                 QqCatalogPaneMode.Discover -> Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     Button({reset();request {charts=account.catalog.charts()}},enabled=!busy){Text("音乐榜单")}
                     OutlinedButton({reset();request {show(account.catalog.daily(),false)}},enabled=!busy){Text("每日推荐")}
+                    TextButton({reset();request {show(account.catalog.radio(),false)}},enabled=!busy){Text("猜你喜欢")}
                 }
                 QqCatalogPaneMode.Share -> Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(share,{if(!busy && it.length<=2048){reset();share=it}},Modifier.weight(1f),
@@ -161,9 +179,10 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
             val shown=page
             if(shown!=null) Text(shown.title,style=MaterialTheme.typography.titleLarge)
             LazyColumn(Modifier.weight(1f)) {
-                if(!busy && shown==null && charts.isEmpty()) item {
+                if(!busy && shown==null && charts.isEmpty() && playlistHits==null) item {
                     Text(when(mode) {
                         QqCatalogPaneMode.Search -> "输入歌名或歌手，按「搜索」后才查询。"
+                        QqCatalogPaneMode.PlaylistSearch -> "按名称搜索公开歌单，可先预览再导入副本。"
                         QqCatalogPaneMode.Discover -> "选择排行或每日推荐开始查询。"
                         QqCatalogPaneMode.Share -> "读取后可预览曲目；不会覆盖你的原歌单。"
                     },Modifier.padding(top=12.dp),color=colors.textSecondary)
@@ -172,6 +191,22 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
                     itemsIndexed(charts,key={_,item->"chart-"+item.id}) {_,item->
                         ListItem(headlineContent={Text(item.name)},supportingContent={Text(item.group)},
                             trailingContent={TextButton({request {show(account.catalog.chart(item.id),false);chart=item}},enabled=!busy){Text("打开榜单")}})
+                    }
+                }
+                if(mode==QqCatalogPaneMode.PlaylistSearch) {
+                    val hits=playlistHits
+                    if(hits!=null && shown==null) {
+                        if(hits.items.isEmpty()) item {Text("没有找到歌单。",color=colors.textSecondary)}
+                        itemsIndexed(hits.items,key={_,item->"playlist-"+item.id}) {_,item->
+                            ListItem(headlineContent={Text(item.name)},supportingContent={Text(item.creator)},
+                                trailingContent={TextButton({showCataloguePlaylist(item.id)},enabled=!busy){Text("预览歌单")}})
+                        }
+                        if(hits.more && playlistIndex<49 && hits.items.size<500) item {
+                            TextButton(::morePlaylists,enabled=!busy){Text("读取下一页")}
+                        }
+                    }
+                    if(shown!=null && hits!=null) item {
+                        TextButton({page=null;pageIndex=0;currentShare=null},enabled=!busy){Text("返回歌单结果")}
                     }
                 }
                 if(shown!=null) {
@@ -186,7 +221,7 @@ private const val QQ_KEY_PAGE="https://y.qq.com/n/ryqq_v2/qqmusic_skills"
                     }
                 }
             }
-            if(mode==QqCatalogPaneMode.Share && currentShare!=null && shown?.songs?.isNotEmpty()==true) {
+            if(mode in setOf(QqCatalogPaneMode.Share,QqCatalogPaneMode.PlaylistSearch) && currentShare!=null && shown?.songs?.isNotEmpty()==true) {
                 Button({acceptImport=true},enabled=!busy) {
                     Text(if(shown.more) "导入已加载的 ${shown.songs.size} 首" else "导入 ${shown.songs.size} 首")
                 }

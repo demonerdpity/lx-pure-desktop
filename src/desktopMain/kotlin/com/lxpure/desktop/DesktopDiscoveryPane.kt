@@ -31,7 +31,7 @@ import com.lxpure.music.ui.theme.LocalLxColors
 @Composable internal fun DesktopDiscoveryPane(
     sections:List<LocalDiscoverySection>,own:List<DesktopLocalPlaylist>,canQq:Boolean,current:Track?,playing:Boolean,
     onBack:()->Unit,onImport:()->Unit,onPrivateList:(String)->Unit,onQq:()->Unit,
-    onOfficial:(String)->Unit,onPlay:(List<Track>,Int)->Unit,onMore:(Track)->Unit
+    onOfficial:(String)->Unit,onPlay:(List<Track>,Int)->Unit,onMore:(Track)->Unit,onNetworkImport:()->Unit={}
 ) {
     val colors=LocalLxColors.current
     var selected by remember {mutableIntStateOf(0)}
@@ -90,7 +90,10 @@ import com.lxpure.music.ui.theme.LocalLxColors
                 item {
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
                         Text("本地歌单",style=MaterialTheme.typography.titleMedium)
-                        TextButton(onImport){Text("导入 M3U")}
+                        Row {
+                            TextButton(onImport){Text("导入 M3U")}
+                            TextButton(onNetworkImport){Text("添加 HTTPS 歌单")}
+                        }
                     }
                 }
                 itemsIndexed(own,key={_,list->"private-"+list.id}) { _,list ->

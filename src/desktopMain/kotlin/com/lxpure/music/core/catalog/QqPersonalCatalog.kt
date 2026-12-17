@@ -7,7 +7,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Only documented user-requested metadata actions. No platform playback, scraping, auth guessing, or raw URL fetch. */
 internal enum class QqCatalogAction(val path:String) {
-    Search("/discover/search"), Daily("/discover/daily-mix"), Charts("/charts"),
+    Search("/discover/search"), Daily("/discover/daily-mix"), Radio("/discover/radio"), Charts("/charts"),
     ChartDetail("/charts/detail"), PlaylistDetail("/playlists/detail")
 }
 internal fun interface QqCatalogTransport {
@@ -16,6 +16,8 @@ internal fun interface QqCatalogTransport {
 internal data class CatalogSong(val track:Track,val officialPage:String)
 internal data class CatalogPage(val title:String,val songs:List<CatalogSong>,val more:Boolean)
 internal data class CatalogChart(val group:String,val id:Int,val name:String)
+internal data class CatalogPlaylistHit(val id:Long,val name:String,val creator:String)
+internal data class CatalogPlaylists(val items:List<CatalogPlaylistHit>,val more:Boolean)
 internal class CatalogUnavailable(text:String):Exception(text)
 internal class QqPersonalCatalog(private val wire:QqCatalogTransport) {
     suspend fun songs(query:String,page:Int=0):CatalogPage {
@@ -26,10 +28,29 @@ internal class QqPersonalCatalog(private val wire:QqCatalogTransport) {
         })
         return CatalogPage("QQ 音乐搜索",trackRows(rows,"songs"),rows.more())
     }
+    /** The public personal-query contract documents search type 2 and these specific fields. */
+    suspend fun playlists(query:String,page:Int=0):CatalogPlaylists {
+        val clean=query.trim()
+        require(clean.length in 1..160 && clean.none(Char::isISOControl))
+        val rows=call(QqCatalogAction.Search,buildJsonObject {
+            put("keyword",clean);put("type","2");put("page",validPage(page))
+        })
+        val entries=objects(rows,"playlists",100).mapNotNull { row ->
+            val id=row.l("dissId")?.takeIf { it>0 }?:return@mapNotNull null
+            val title=row.cleanText("dissName",120)?:return@mapNotNull null
+            CatalogPlaylistHit(id,title,row.cleanText("creatorName",100).orEmpty())
+        }.distinctBy(CatalogPlaylistHit::id)
+        return CatalogPlaylists(entries,rows.more())
+    }
+
     /** Account-based recommendations only when explicitly requested. */
     suspend fun daily():CatalogPage {
         val rows=call(QqCatalogAction.Daily)
         return CatalogPage("每日推荐",trackRows(rows,"songlist"),false)
+    }
+    suspend fun radio():CatalogPage {
+        val rows=call(QqCatalogAction.Radio)
+        return CatalogPage("猜你喜欢",trackRows(rows,"songlist"),false)
     }
     suspend fun charts():List<CatalogChart> {
         val data=call(QqCatalogAction.Charts)

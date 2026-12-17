@@ -30,6 +30,7 @@ internal object DesktopSourceHttp : ScriptRequest {
     private val mediaHttp = client(25_000)
     private val seekableHttp = client(3_200)
     private val documentHttp = client(7_500)
+    private val playlistHttp = client(10_000,4_000,6_000)
     private val importHttp = client(16_000,5_000,9_000)
     private const val MAX_BODY = 135_000L
     private const val MAX_AUDIO_BYTES = 180_000_000L
@@ -128,7 +129,7 @@ internal object DesktopSourceHttp : ScriptRequest {
         val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(25)
         return receiveDesktopScriptLink(address) { target ->
             val request=Request.Builder().url(target.toString().toHttpUrl())
-                .header("User-Agent","LXPureDesk/0.3.9")
+                .header("User-Agent","LXPureDesk/0.4.0")
                 .header("Accept","text/plain, application/javascript, application/json, application/octet-stream;q=0.8")
                 .get().build()
             try {
@@ -161,9 +162,9 @@ internal object DesktopSourceHttp : ScriptRequest {
             runCatching { readDocument(url,2_000_000,setOf("image/png","image/jpeg","image/webp","image/gif")) }.getOrNull()
         }
 
-    private fun readDocument(address:URI, max:Int, allowedMime:Set<String>?):ByteArray {
+    private fun readDocument(address:URI,max:Int,allowedMime:Set<String>?,transport:OkHttpClient=documentHttp):ByteArray {
         val request=Request.Builder().url(address.toString().toHttpUrl()).get().build()
-        return documentHttp.newCall(request).execute().use { reply->
+        return transport.newCall(request).execute().use { reply->
             require(reply.isSuccessful && reply.code!=206)
             val body=reply.body ?: error("空文档")
             require(body.contentLength()<=max)
@@ -172,15 +173,42 @@ internal object DesktopSourceHttp : ScriptRequest {
         }
     }
 
-    suspend fun range(candidate:ScriptCandidate):DesktopAudioRanges? {
-        val uri=permittedSourceUri(candidate.uri.toString(),candidate.source.hosts) ?: return null
+    /** User-initiated URL reads for a playlist: same bounded HTTPS transport, never any script. */
+    fun readUserPlaylist(address:String):String {
+        val target=explicitPublicDocument(address)?:error("请输入有效的公网 HTTPS 歌单地址。")
+        return try {
+            readDocument(target,262_144,setOf("text/plain","application/vnd.apple.mpegurl","audio/x-mpegurl",
+                "application/x-mpegurl","application/octet-stream","audio/mpegurl"),playlistHttp).decodeToString(throwOnInvalidSequence=true)
+        } catch (_:Exception) {error("无法读取网络歌单。请检查地址是否公开可访问、是否为 UTF-8 M3U 文件。")}
+    }
+    fun readUserPlaylistLyrics(target:URI):String? =
+        explicitPublicDocument(target.toASCIIString())?.let {allowed ->
+            runCatching {readDocument(allowed,262_144,setOf("text/plain","application/octet-stream","application/x-subrip"),playlistHttp)
+                .decodeToString(throwOnInvalidSequence=true)}.getOrNull()
+        }
+
+    private fun explicitPublicDocument(value:String):URI? {
+        val input=runCatching {URI(value)}.getOrNull()?:return null
+        if(input.rawQuery!=null)return null
+        val name=input.host?.lowercase(Locale.ROOT)?:return null
+        return permittedSourceUri(value,setOf(name))
+    }
+
+    suspend fun range(candidate:ScriptCandidate):DesktopAudioRanges? =
+        rangeApprovedAudio(candidate.uri,candidate.source.hosts)
+
+    suspend fun rangeApprovedAudio(input:URI,hosts:Set<String>):DesktopAudioRanges? {
+        val uri=permittedSourceUri(input.toASCIIString(),hosts) ?: return null
         return DesktopAudioRanges.probe(seekableHttp,uri.toString().toHttpUrl())
     }
 
     /** Private bounded staging. Selecting another song cancels the HTTP call and any partial file. */
-    suspend fun stage(candidate: ScriptCandidate, directory: Path): Path? {
-        val target = permittedSourceUri(candidate.uri.toString(), candidate.source.hosts) ?: return null
-        val request = Request.Builder().url(target.toString().toHttpUrl()).get().build()
+    suspend fun stage(candidate: ScriptCandidate, directory: Path): Path? =
+        stageApprovedAudio(candidate.uri,candidate.source.hosts,directory)
+
+    suspend fun stageApprovedAudio(input:URI,hosts:Set<String>,directory:Path):Path? {
+        val target=permittedSourceUri(input.toASCIIString(),hosts) ?: return null
+        val request=Request.Builder().url(target.toString().toHttpUrl()).get().build()
         return receiveAuthorizedAudio(mediaHttp.newCall(request),directory)
     }
 

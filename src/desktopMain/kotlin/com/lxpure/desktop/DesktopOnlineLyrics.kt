@@ -2,6 +2,7 @@ package com.lxpure.desktop
 
 import com.lxpure.music.core.musicsdk.LrcParser
 import com.lxpure.music.core.musicsdk.LxTrackMatch
+import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.ParsedLyrics
 import com.lxpure.music.domain.model.Track
 import kotlinx.coroutines.Dispatchers
@@ -65,7 +66,7 @@ internal class DesktopOnlineLyrics(private val fetch: (HttpUrl)->Reply? = ::getO
             .connectTimeout(1_750,TimeUnit.MILLISECONDS).build()
         internal fun signature(song:Track):HttpUrl? {
             val seconds=(song.durationMs+500L)/1000L
-            if(song.isLocal || song.title.isBlank() || song.artist.isBlank() || seconds !in 1..3_600)return null
+            if(song.isLocal || song.source==MusicSource.HTTPS || song.title.isBlank() || song.artist.isBlank() || seconds !in 1..3_600)return null
             return "https://lrclib.net/api/get".toHttpUrl().newBuilder()
                 .addQueryParameter("track_name",song.title.take(200))
                 .addQueryParameter("artist_name",song.artist.take(200))
@@ -74,7 +75,7 @@ internal class DesktopOnlineLyrics(private val fetch: (HttpUrl)->Reply? = ::getO
         }
         private fun getOfficial(uri:HttpUrl):Reply?=runCatching {
             val req=Request.Builder().url(uri).get()
-                .header("User-Agent","LX Pure Desk 0.3.6 (https://github.com/demonerdpity/lx-pure-desktop)")
+                .header("User-Agent","LX Pure Desk 0.4.0 (https://github.com/demonerdpity/lx-pure-desktop)")
                 .header("Accept","application/json").build()
             client.newCall(req).execute().use { r->
                 if(!r.isSuccessful)return@use Reply(r.code,null,r.header("Retry-After")?.trim()?.toLongOrNull())

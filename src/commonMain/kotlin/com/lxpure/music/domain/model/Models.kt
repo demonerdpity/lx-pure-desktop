@@ -16,7 +16,8 @@ enum class MusicSource(val code: String, val displayName: String, val shortLabel
     KG("kg", "酷狗音乐", "酷狗"),
     MG("mg", "咪咕音乐", "咪咕"),
     SODA("soda", "汽水音乐", "汽水"),
-    LOCAL("local", "本地音乐", "本地");
+    LOCAL("local", "本地音乐", "本地"),
+    HTTPS("https", "网络歌单", "网络");
 
     companion object {
         fun fromCode(code: String?): MusicSource =

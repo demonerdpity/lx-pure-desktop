@@ -57,6 +57,34 @@ class QqPersonalCatalogTest {
         assertEquals(listOf(QqCatalogAction.Daily,QqCatalogAction.Charts,QqCatalogAction.ChartDetail,QqCatalogAction.PlaylistDetail),calls)
     }
 
+    @Test fun playlistSearchUsesOfficialTypeAndMayPreviewIncludedId()=runBlocking {
+        val calls=mutableListOf<QqCatalogAction>()
+        val catalog=QqPersonalCatalog { action,body ->
+            calls+=action
+            val params=body["params"]!!.jsonObject
+            when(action) {
+                QqCatalogAction.Search -> {
+                    assertEquals("2",params["type"]!!.jsonPrimitive.content)
+                    assertEquals("合成跑步",params["keyword"]!!.jsonPrimitive.content)
+                    assertEquals(0,params["page"]!!.jsonPrimitive.int)
+                    data("""{"playlists":[{"dissId":10,"dissName":"合成跑步","creatorName":"示例作者"},{"dissId":10,"dissName":"重复"},{"dissId":0,"dissName":"非法"}],"hasMore":true}""")
+                }
+                QqCatalogAction.PlaylistDetail -> {
+                    assertEquals(10,params["dissId"]!!.jsonPrimitive.int)
+                    data("""{"dissId":10,"dissName":"合成跑步","trackList":[{"songMid":"test110","songName":"测试一首"}]}""")
+                }
+                QqCatalogAction.Radio -> data("""{"songlist":[{"songMid":"test111","songName":"合成电台"}]}""")
+                else -> error("Unexpected query")
+            }
+        }
+        val found=catalog.playlists("合成跑步")
+        assertEquals(CatalogPlaylistHit(10,"合成跑步","示例作者"),found.items.single())
+        assertTrue(found.more)
+        assertEquals("测试一首",catalog.sharedPlaylist(found.items.single().id.toString()).songs.single().track.title)
+        assertEquals("合成电台",catalog.radio().songs.single().track.title)
+        assertEquals(listOf(QqCatalogAction.Search,QqCatalogAction.PlaylistDetail,QqCatalogAction.Radio),calls)
+    }
+
     @Test fun rejectsUnrecognizedShareInputsBeforeAnyNetworkAndStopsOnProviderError()=runBlocking {
         var transportCalls=0
         val client=QqPersonalCatalog { _,_-> transportCalls++;data("""{"ret":5,"msg":"不展示外部错误源码","songs":[]}""") }

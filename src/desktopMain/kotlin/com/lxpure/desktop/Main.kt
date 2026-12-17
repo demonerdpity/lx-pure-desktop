@@ -103,6 +103,11 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 fun main(args: Array<String>) {
+    if(args.firstOrNull()=="--ci-preview-online-smoke") {
+        require(args.size==3)
+        verifyInstalledOnlinePlayback(args[1],Path.of(args[2]))
+        return
+    }
     if(args.firstOrNull()=="--ci-preview-link-import-smoke") {
         require(args.size==3)
         verifyInstalledDesktopLinkImport(args[1],Path.of(args[2]))
@@ -426,6 +431,8 @@ fun main(args: Array<String>) {
                 .flatMap { it.importableTracks().asSequence() }.take(4_000)
                 .filter { it.source != track.source && !it.isLocal && LxTrackMatch.isTrackMatch(track,it) }
                 .distinctBy(Track::source).sortedByDescending { LxTrackMatch.platformPriority(it.source) }.take(7).toList()
+        },networkStage={uri->
+            sources?.let { DesktopSourceHttp.stageApprovedAudio(uri,setOf(uri.host.lowercase(java.util.Locale.ROOT)),it.staged) }
         },scripts={if(benchmarkSource!=null) listOf(benchmarkSource) else sources?.active().orEmpty()},
         range={candidate ->
             if(bench==null) DesktopSourceHttp.range(candidate)
@@ -605,6 +612,9 @@ fun main(args: Array<String>) {
     var discoveryVisible by remember { mutableStateOf(proofPane?.startsWith("discover")==true) }
     var shareVisible by remember {mutableStateOf(false)}
     var localListId by remember {mutableStateOf<String?>(null)}
+    var networkListId by remember {mutableStateOf<String?>(null)}
+    var showNetworkImport by remember {mutableStateOf(false)}
+    var removeNetworkList by remember {mutableStateOf<DesktopNetworkPlaylist?>(null)}
     var removeLocalList by remember {mutableStateOf<DesktopLocalPlaylist?>(null)}
     var m3uProposal by remember {mutableStateOf<LocalPlaylistProposal?>(null)}
     var m3uBusy by remember {mutableStateOf(false)}
@@ -678,7 +688,12 @@ fun main(args: Array<String>) {
     val activeList = cloud.lists.firstOrNull { it.id==requestedList }
     val remoteFavorites = remember(cloud) { cloud.lists.firstOrNull { it.id=="love" }?.importableTracks().orEmpty() }
     val loved = remember(remoteFavorites) { remoteFavorites.map(Track::id).toSet() }
-    val localFavorites = remember(localTracks,favorites) { localTracks.filter { it.id in favorites } }
+    val networkTracks=remember(profile.networkPlaylists){
+        profile.networkPlaylists.flatMap(DesktopNetworkPlaylist::tracks).distinctBy(Track::id)
+    }
+    val localFavorites = remember(localTracks,networkTracks,favorites) { (localTracks+networkTracks).filter { it.id in favorites } }
+    val networkPlaylist=profile.networkPlaylists.firstOrNull {it.id==networkListId}
+    fun privateTrack(track:Track)=track.isLocal || track.source==MusicSource.HTTPS
     val localPlaylist=profile.localPlaylists.firstOrNull { it.id==localListId }
     fun browseOfficial(page:String) {
         pending.launch {
@@ -713,7 +728,8 @@ fun main(args: Array<String>) {
     fun isMatch(track:Track) = filter.isBlank() || listOf(track.title,track.artist,track.album).any { it.contains(filter.trim(),ignoreCase=true) }
     fun syncEdit(edit:suspend()->Unit) { pending.launch { runCatching { edit() }.onFailure { alert=it.message?: "无法保存这项歌单修改。" } } }
     fun download(track:Track?) {
-        if(track==null || track.isLocal) return
+        if(track==null || track.isLocal)return
+        if(track.source==MusicSource.HTTPS){alert="此网络歌单只播放，不自动下载。";return}
         if(downloads==null) {alert="本机离线资料无法安全打开。";return}
         downloads.enqueue(track,preference,profile.automaticCrossPlatform)
     }
@@ -763,7 +779,7 @@ fun main(args: Array<String>) {
         }
     }
     fun selectDestination(destination:DesktopDestination) {
-        player=false;qqPane=null;localListId=null;requestedList=null;collection=null;filter=""
+        player=false;qqPane=null;localListId=null;networkListId=null;requestedList=null;collection=null;filter=""
         settings=destination==DesktopDestination.Settings
         sourcesVisible=destination==DesktopDestination.Sources
         discoveryVisible=destination==DesktopDestination.Discover
@@ -773,7 +789,7 @@ fun main(args: Array<String>) {
     val currentDestination=when {
         sourcesVisible -> DesktopDestination.Sources
         settings -> DesktopDestination.Settings
-        searchVisible || qqPane==QqCatalogPaneMode.Search -> DesktopDestination.Search
+        searchVisible || qqPane in setOf(QqCatalogPaneMode.Search,QqCatalogPaneMode.PlaylistSearch) -> DesktopDestination.Search
         discoveryVisible || qqPane==QqCatalogPaneMode.Discover -> DesktopDestination.Discover
         else -> DesktopDestination.Library
     }
@@ -811,6 +827,12 @@ fun main(args: Array<String>) {
                             }
                         }
                     })
+            } else if(networkPlaylist!=null && !expanded) {
+                val songs=remember(networkPlaylist){networkPlaylist.tracks()}
+                DesktopLocalTrackListPane(networkPlaylist.id,networkPlaylist.title,"HTTPS 网络歌单 · 仅本机 · 不同步",
+                    songs,state.currentTrack,state.isPlaying,onBack={networkListId=null},
+                    onDelete={removeNetworkList=networkPlaylist},
+                    onPlay={rows,index->session.playRows(rows,index);player=true},onMore={trackMenu=null to it})
             } else if(localPlaylist!=null && !expanded) {
                 val songs=remember(localTracks,localPlaylist) {
                     val lookup=localTracks.associateBy(Track::id)
@@ -826,9 +848,11 @@ fun main(args: Array<String>) {
                     }
                 }
             } else if(discoveryVisible && !expanded) {
-                val sections=remember(localTracks,profile.recent,localFavorites,remoteFavorites,cloud) {
+                val sections=remember(localTracks,networkTracks,profile.recent,localFavorites,remoteFavorites,cloud) {
                     val synced=cloud.lists.asSequence().flatMap {it.importableTracks().asSequence()}.take(6_000).toList()
-                    desktopLocalDiscovery(localTracks,profile.recent,localFavorites+remoteFavorites,synced,LocalDate.now())
+                    desktopLocalDiscovery(localTracks,profile.recent,localFavorites+remoteFavorites,synced,LocalDate.now())+
+                        if(networkTracks.isEmpty())emptyList() else listOf(
+                            LocalDiscoverySection("网络歌单","你添加到本机的可授权 HTTPS 音频",networkTracks.take(30)))
                 }
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f)) {
@@ -836,7 +860,7 @@ fun main(args: Array<String>) {
                             {discoveryVisible=false},::pickM3u,{localListId=it},
                             {searchSeed="";qqPane=QqCatalogPaneMode.Discover},::browseOfficial,
                             {rows,index->session.playRows(rows,index);discoveryVisible=false;player=true},
-                            {trackMenu=null to it})
+                            {trackMenu=null to it},onNetworkImport={showNetworkImport=true})
                     }
                 }
             } else if (sourcesVisible && sources!=null && !expanded) {
@@ -846,7 +870,7 @@ fun main(args: Array<String>) {
                     isFavorite=state.currentTrack?.id in favorites || state.currentTrack?.id in loved,
                     preferredQuality=preference,animatedBackground=profile.animatedCover,
                     showingTranslation=profile.showLyricTranslation,
-                    readySources=playerSources,
+                    readySources=if(state.currentTrack?.source==MusicSource.HTTPS)emptyList() else playerSources,
                     onSource={session.trySource(it)},
                     onSwap={session.trySource(null)},
                     onArtist={name->selectDestination(DesktopDestination.Search);searchSeed=name},
@@ -857,18 +881,18 @@ fun main(args: Array<String>) {
                     onSeek={ session.seek(it) },onRepeat={ session.repeat() },
                     onFavorite={
                         state.currentTrack?.let { track ->
-                            if (track.isLocal) session.toggleLocalFavorite(track.id)
+                            if (privateTrack(track)) session.toggleLocalFavorite(track.id)
                             else if (syncHost!=null) syncEdit { syncHost.ledger.setFavorite(track,track.id !in loved) }
                         }
                     },onQueue={ queue=true },onSleep={ session.sleep(it) },
                     onAddToPlaylist={ state.currentTrack?.let { track ->
-                        if (track.isLocal) alert="本地文件不会上传到同步歌单。" else choosePlaylist=track
+                        if (privateTrack(track)) alert="本机与网络歌单音频不会上传洛雪。" else choosePlaylist=track
                     } },
                     onDownload={ download(state.currentTrack) },
-                    onQuality={ if(state.currentTrack?.isLocal==true) alert="本地文件使用原始音质。" else session.selectQuality(it) })
+                    onQuality={ if(state.currentTrack?.let(::privateTrack)==true) alert="本机或网络歌单使用原始音质。" else session.selectQuality(it) })
             } else if(searchVisible) {
-                val allTracks=remember(cloud,localTracks,profile.recent) {
-                    (localTracks.asSequence()+cloud.lists.asSequence().flatMap { it.importableTracks().asSequence() }+
+                val allTracks=remember(cloud,localTracks,networkTracks,profile.recent) {
+                    (localTracks.asSequence()+networkTracks.asSequence()+cloud.lists.asSequence().flatMap { it.importableTracks().asSequence() }+
                         profile.recent.asSequence()).take(6_000).distinctBy(Track::id).toList()
                 }
                 Column(Modifier.fillMaxSize()) {
@@ -1045,6 +1069,7 @@ fun main(args: Array<String>) {
                             leadingIcon={Icon(Icons.Rounded.Search,null)}, label={Text("筛选歌单和本地音乐")})
                         val songs=localTracks.filter(::isMatch)
                         val lists=cloud.lists.filter { filter.isBlank() || it.name.contains(filter.trim(),ignoreCase=true) }
+                        val webLists=profile.networkPlaylists.filter {filter.isBlank() || it.title.contains(filter.trim(),ignoreCase=true)}
                         val privateLists=profile.localPlaylists.filter { filter.isBlank() || it.title.contains(filter.trim(),ignoreCase=true) }
                         LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(16.dp),
                             contentPadding=PaddingValues(vertical=14.dp)) {
@@ -1099,9 +1124,19 @@ fun main(args: Array<String>) {
                                 PlaylistLibraryRow(list.title,list.trackIds.size,null,false){localListId=list.id}
                             }
                             item {
+                                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+                                    verticalAlignment=Alignment.CenterVertically) {
+                                    Text("网络歌单",style=MaterialTheme.typography.titleMedium)
+                                    TextButton({showNetworkImport=true}){Text("添加 HTTPS 歌单／音频")}
+                                }
+                            }
+                            itemsIndexed(webLists,key={_,list->list.id}) {_,list->
+                                PlaylistLibraryRow(list.title,list.rows.size,null,false){networkListId=list.id}
+                            }
+                            item {
                                 Text("本地音乐",Modifier.padding(top=12.dp,bottom=4.dp),style=MaterialTheme.typography.titleMedium)
                                 if(localTracks.isEmpty()) Text("尚未打开音频 · 支持 ${LocalMusicReader.supportedDescription} 与同名 LRC。",color=lx.textSecondary)
-                                if(filter.isNotBlank() && songs.isEmpty() && lists.isEmpty() && privateLists.isEmpty()) Text("没有匹配结果。",color=lx.textSecondary)
+                                if(filter.isNotBlank() && songs.isEmpty() && lists.isEmpty() && privateLists.isEmpty() && webLists.isEmpty()) Text("没有匹配结果。",color=lx.textSecondary)
                             }
                             itemsIndexed(songs,key={ i,t -> t.id+"-"+i }) { i,t ->
                                 TrackListItem(t,state.currentTrack?.id==t.id,state.isPlaying,
@@ -1110,6 +1145,22 @@ fun main(args: Array<String>) {
                         }
                     }
                 }
+            }
+            if(showNetworkImport)DesktopNetworkPlaylistDialog(session,{showNetworkImport=false}) {id,created->
+                showNetworkImport=false
+                networkListId=id
+                if(!created)alert="此网络歌单已经在音乐库内。"
+            }
+            removeNetworkList?.let { wanted -> AlertDialog(onDismissRequest={removeNetworkList=null},
+                title={Text("移除网络歌单？")},
+                text={Text("只移除本机歌单，不会删除网站音频或改动同步资料。")},
+                confirmButton={TextButton({
+                    removeNetworkList=null
+                    pending.launch {
+                        runCatching{session.removeNetworkPlaylist(wanted.id)}.onSuccess{networkListId=null}
+                            .onFailure{alert=it.message?:"没有移除网络歌单。"}
+                    }
+                }){Text("移除")}},dismissButton={TextButton({removeNetworkList=null}){Text("取消")}})
             }
             if(shareVisible) DesktopRecognizedShareDialog({shareVisible=false},syncHost!=null,
                 {page->shareVisible=false;browseOfficial(page)},
@@ -1143,10 +1194,10 @@ fun main(args: Array<String>) {
             trackMenu?.let { (list,track) -> TrackActionSheet(track,track.id in favorites || track.id in loved,
                 onDismiss={trackMenu=null},onPlayNext={session.enqueue(track,true)},onAddToQueue={session.enqueue(track,false)},
                 onToggleFavorite={
-                    if(track.isLocal)session.toggleLocalFavorite(track.id)
+                    if(privateTrack(track))session.toggleLocalFavorite(track.id)
                     else if(syncHost!=null)syncEdit { syncHost.ledger.setFavorite(track,track.id !in loved) }
                 },
-                onAddToPlaylist={if(track.isLocal)alert="本地文件不会上传到同步歌单。" else choosePlaylist=track},
+                onAddToPlaylist={if(privateTrack(track))alert="本机与网络歌单音频不会上传洛雪。" else choosePlaylist=track},
                 onDownload={download(track)},
                 onRemoveFromPlaylist=if(list!=null) { {removeSong=list to track} } else null,
                 onMoveWithinPlaylist=if(list!=null && filter.isBlank() && syncHost!=null) {

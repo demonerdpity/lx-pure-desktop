@@ -27,9 +27,9 @@ internal object DesktopCatalogueSearch {
         return candidates.groupBy { LxTrackMatch.normalizeText(it.title) }.values.flatMap { exactTitles->
             val groups=mutableListOf<MutableList<Track>>()
             for(track in exactTitles) {
-                if(track.isLocal) {groups+=mutableListOf(track);continue}
+                if(track.isLocal || track.source==MusicSource.HTTPS) {groups+=mutableListOf(track);continue}
                 val existing=groups.firstOrNull { same->same.first().let { first->
-                    !first.isLocal && LxTrackMatch.artistTokens(first.artist).isNotEmpty() &&
+                    !first.isLocal && first.source!=MusicSource.HTTPS && LxTrackMatch.artistTokens(first.artist).isNotEmpty() &&
                         LxTrackMatch.artistTokens(track.artist).isNotEmpty() && LxTrackMatch.isTrackMatch(first,track)
                 } }
                 if(existing==null) groups+=mutableListOf(track) else existing.add(track)

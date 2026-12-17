@@ -19,6 +19,7 @@ internal data class DesktopPlaybackProfile(
     val recent: List<Track> = emptyList(),
     val searchHistory: List<String> = emptyList(),
     val localPlaylists: List<DesktopLocalPlaylist> = emptyList(),
+    val networkPlaylists: List<DesktopNetworkPlaylist> = emptyList(),
     val localLoved: Set<String> = emptySet(),
     val queue: List<Track> = emptyList(),
     val queueIndex: Int = -1,
@@ -41,6 +42,8 @@ internal data class DesktopPlaybackProfile(
             localLoved=localLoved.take(2500).toSet(),
             localPlaylists=localPlaylists.mapNotNull(DesktopLocalPlaylist::valid)
                 .distinctBy(DesktopLocalPlaylist::id).take(MAX_LOCAL_PLAYLISTS),
+            networkPlaylists=networkPlaylists.mapNotNull(DesktopNetworkPlaylist::valid).distinctBy(DesktopNetworkPlaylist::id)
+                .take(MAX_NETWORK_PLAYLISTS),
             queue=safe,queueIndex=queueIndex.coerceIn(-1,safe.lastIndex),resumeMs=resumeMs.coerceAtLeast(0),
             gain=if(gain.isFinite())gain.coerceIn(0f,1f) else 1f)
     }

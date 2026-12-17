@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.net.URI
+import java.util.Locale
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -41,6 +43,11 @@ internal class DesktopSession(
     private val offline: (Track)->Path? = { null },
     private val alternateLookup: (Track)->List<Track> = { emptyList() },
     private val lyricLookup:DesktopOnlineLyrics=DesktopOnlineLyrics(),
+    private val networkRange:suspend (URI)->DesktopAudioRanges?={
+        DesktopSourceHttp.rangeApprovedAudio(it,setOf(it.host.lowercase(Locale.ROOT)))
+    },
+    private val networkStage:suspend (URI)->Path?={null},
+    private val networkLyrics:(URI)->String?=DesktopSourceHttp::readUserPlaylistLyrics,
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
     private val engine = NativeSoundEngine(silent)
@@ -189,6 +196,7 @@ internal class DesktopSession(
     fun setOnlineLyrics(enabled:Boolean) = scope.launch { guard.withLock {
         stored.update { it.copy(onlineLyrics=enabled) }
         val current=_state.value
+        if(current.currentTrack?.source==MusicSource.HTTPS) { persistLocked();return@withLock }
         if(!enabled) {
             lyricWorker?.cancel();lyricWorker=null
             if(current.currentTrack?.isLocal==false) _state.update { it.copy(lyrics=LrcParser.parse(null,null)) }
@@ -198,7 +206,7 @@ internal class DesktopSession(
         persistLocked()
     } }
     private fun requestLyrics(track:Track) {
-        if(track.isLocal || !stored.value.onlineLyrics)return
+        if(track.isLocal || track.source==MusicSource.HTTPS || !stored.value.onlineLyrics)return
         lyricWorker?.cancel()
         lyricWorker=scope.launch {
             val ready=lyricLookup.lookup(track) ?: return@launch
@@ -300,6 +308,104 @@ internal class DesktopSession(
         }
     }
 
+    suspend fun saveNetworkPlaylist(proposal:DesktopNetworkPlaylistProposal,lyrics:Boolean):Boolean=withContext(Dispatchers.IO) {
+        guard.withLock {
+            val target=writableStore?:error("本机音乐库无法安全保存。")
+            val playlist=proposal.playlist.copy(loadLyrics=lyrics).valid()?:error("网络歌单无效。")
+            val current=snapshot()
+            if(current.networkPlaylists.any{it.id==playlist.id})return@withLock false
+            require(current.networkPlaylists.size<MAX_NETWORK_PLAYLISTS){"最多保存 $MAX_NETWORK_PLAYLISTS 个网络歌单。"}
+            val next=current.copy(networkPlaylists=current.networkPlaylists+playlist)
+            target.save(next)
+            stored.value=next
+            true
+        }
+    }
+    suspend fun removeNetworkPlaylist(id:String):Boolean=withContext(Dispatchers.IO) {
+        guard.withLock {
+            val target=writableStore?:error("本机音乐库无法安全保存。")
+            val current=snapshot()
+            val remaining=current.networkPlaylists.filterNot{it.id==id}
+            if(remaining.size==current.networkPlaylists.size)return@withLock false
+            val kept=remaining.flatMap{it.rows}.mapTo(hashSetOf(),DesktopNetworkTrack::id)
+            val next=current.copy(networkPlaylists=remaining,
+                recent=current.recent.filter{it.source!=MusicSource.HTTPS || it.id in kept},
+                localLoved=current.localLoved.filterTo(hashSetOf()){!it.startsWith("https_") || it in kept})
+            target.save(next)
+            stored.value=next
+            true
+        }
+    }
+    private fun networkTrack(id:String):Pair<DesktopNetworkPlaylist,DesktopNetworkTrack>? =
+        stored.value.networkPlaylists.firstNotNullOfOrNull{list->list.rows.firstOrNull{it.id==id}?.let{list to it}}
+
+    private fun requestNetworkLyrics(song:Track,address:URI) {
+        lyricWorker?.cancel()
+        lyricWorker=scope.launch {
+            val lyric=lyricSidecarFor(address)?.let(networkLyrics) ?:return@launch
+            val translation=lyricSidecarFor(address,true)?.let(networkLyrics)
+            val parsed=LrcParser.parse(lyric,translation)
+            if(parsed.lines.isEmpty())return@launch
+            guard.withLock {
+                if(_state.value.currentTrack?.id==song.id && networkTrack(song.id)?.first?.loadLyrics==true)
+                    _state.update{it.copy(lyrics=parsed)}
+            }
+        }
+    }
+
+    private suspend fun openNetworkTrack(song:Track,index:Int,play:Boolean,resume:Long,recovering:Boolean) {
+        try {
+            val (list,track)=networkTrack(song.id) ?:error("该网络歌单已从本机移除。")
+            val address=networkAddress(track.address,URI(list.origin).host.lowercase(Locale.ROOT))
+                ?:error("此音频不符合网络歌单的 HTTPS 地址规则。")
+            var duration=0L
+            if(!recovering) {
+                val reader=try {networkRange(address)}catch(cancel:CancellationException){throw cancel}catch(_:Exception){null}
+                if(reader!=null) {
+                    activeRanges=reader
+                    try {
+                        duration=openRange(reader)
+                        check(duration>0L && !reader.failed)
+                    } catch(cancel:CancellationException){throw cancel}
+                    catch(_:Exception){reader.close();engine.unload();activeRanges=null;duration=0}
+                }
+            }
+            if(duration==0L) {
+                val file=networkStage(address)?:error("这个 HTTPS 音频目前不可用，未更改歌单。")
+                stagedPath=file
+                duration=engine.open(file)
+                check(duration>0L){"网络地址没有返回可播放的音频。"}
+            }
+            val start=resume.coerceIn(0L,duration-1)
+            if(start>0)engine.seek(start)
+            engine.volume(stored.value.gain)
+            if(play)engine.play()
+            playable=true
+            _progress.value=PlaybackProgress(positionMs=start,durationMs=duration)
+            _state.update { now ->
+                val rows=now.queue.toMutableList()
+                rows[index]=song.copy(durationMs=duration)
+                now.copy(queue=rows,currentIndex=index,isPlaying=play,isBuffering=false,durationMs=duration,
+                    activeProviderName="网络歌单",activeStreamSourceId=song.id,activeQualityBadge="HTTPS",
+                    canSkipPrevious=navigator.canSkipPrevious(rows.size,index,now.repeatMode),
+                    canSkipNext=navigator.canSkipNext(rows.size,index,now.repeatMode))
+            }
+            if(play) {
+                rememberCurrent()
+                if(list.loadLyrics)requestNetworkLyrics(song,address)
+            }
+            persistLocked()
+        } catch(cancel:CancellationException) {
+            releaseAudio()
+            _state.update {it.copy(isBuffering=false,isPlaying=false)}
+            throw cancel
+        } catch(error:Exception) {
+            releaseAudio()
+            _state.update {it.copy(isBuffering=false,isPlaying=false)}
+            _notice.value=error.message?:"网络音频没有成功播放。"
+        }
+    }
+
     suspend fun open(files: List<Path>, play: Boolean = true) = choose {
         val songs=files.distinct().take(250).mapNotNull(LocalMusicReader::track)
         guard.withLock {
@@ -325,7 +431,7 @@ internal class DesktopSession(
     fun selectQuality(value:AudioQuality) = choose { guard.withLock {
         _quality.value=value
         val current=_state.value
-        if (current.currentTrack?.isLocal==false) {
+        if (current.currentTrack?.let{!it.isLocal && it.source!=MusicSource.HTTPS}==true) {
             pendingResume=current.currentTrack?.id?.let { it to _progress.value.positionMs }
             openIndexLocked(current.currentIndex,current.isPlaying)
         }
@@ -334,7 +440,7 @@ internal class DesktopSession(
     fun trySource(id:String?) = choose { guard.withLock {
         val selected=_state.value
         val song=selected.currentTrack ?: return@withLock
-        if(song.isLocal) return@withLock
+        if(song.isLocal || song.source==MusicSource.HTTPS) return@withLock
         if(id==null && scripts().none { it.id!=selected.activeStreamSourceId }) {
             _notice.value="没有其他已授权的音源。"
             return@withLock
@@ -362,6 +468,10 @@ internal class DesktopSession(
         _progress.value=PlaybackProgress()
         _state.update { it.copy(currentIndex=index,isPlaying=false,isBuffering=true,durationMs=0,
             lyrics=LrcParser.parse(null,null),activeProviderName=null,activeQualityBadge=null,activeStreamSourceId=null) }
+        if(song.source==MusicSource.HTTPS) {
+            openNetworkTrack(song,index,play,resume,recovering)
+            return
+        }
         if (!song.isLocal) {
             val downloaded=if(forceSource)null else offline(song)
             if(downloaded!=null && openDownloaded(song,index,play,resume,downloaded)) return
@@ -522,7 +632,13 @@ internal class DesktopSession(
                 engine.play()
             }
             _state.update { it.copy(isPlaying=!old.isPlaying) }
-            if(!old.isPlaying) rememberCurrent()
+            if(!old.isPlaying) {
+                rememberCurrent()
+                old.currentTrack?.takeIf{it.source==MusicSource.HTTPS && old.lyrics.lines.isEmpty()}?.let{song->
+                    networkTrack(song.id)?.takeIf{it.first.loadLyrics}?.second?.address?.let{networkAddress(it)}
+                        ?.let{requestNetworkLyrics(song,it)}
+                }
+            }
             persistLocked()
         } catch(cancel:CancellationException) { throw cancel }
         catch(e: Exception) { _notice.value = e.message }

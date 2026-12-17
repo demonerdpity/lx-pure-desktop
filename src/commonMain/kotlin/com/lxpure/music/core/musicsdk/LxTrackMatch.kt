@@ -17,7 +17,7 @@ internal object LxTrackMatch {
      * WY (4) > TX (3) > KW (2) > KG (1) > MG (0)
      */
     fun platformPriority(source: MusicSource): Int = when (source) {
-        MusicSource.LOCAL -> 5
+        MusicSource.LOCAL, MusicSource.HTTPS -> 5
         MusicSource.WY -> 4
         MusicSource.TX -> 3
         MusicSource.KW -> 2
