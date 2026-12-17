@@ -82,3 +82,35 @@ jobs:
           $new=@(Get-ChildItem -LiteralPath build/compose/binaries/main/exe -File -Filter 'LXPureDeskKotlin-0.4.4.exe')
           if($old.Count -ne 1 -or $new.Count -ne 1) { throw 'Expected one installed preview fixture and one internal Setup.' }
           & ./tools/verify-windows-internal-044-upgrade.ps1 -Previous $old[0].FullName -Next $new[0].FullName
+      - name: Seal the unsigned user preview after all existing Windows gates pass
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $proof=Get-Content -LiteralPath build/windows-internal-044-upgrade-proof.json -Raw | ConvertFrom-Json
+          if($proof.candidate -ne '0.4.4' -or $proof.upgradeFrom -ne '0.4.2' -or -not $proof.retainedExactProfile -or -not $proof.decryptedOldProfile -or -not $proof.startMenuIntact -or -not $proof.uninstallKeepsIndependentProfile -or -not $proof.chromelessWindowVerified -or -not $proof.installedVorbisAndOpusVerified -or -not $proof.realHttpsCataloguePlayback -or -not $proof.sameOriginTimedLyrics -or -not $proof.simulatedCatalogueAndRealAudioFailover -or $proof.mobilePublicCatalogueVerified -ne $false) {
+              throw 'The required installed preview proof is missing or inconsistent.'
+          }
+          $origin='build/compose/binaries/main/exe/LXPureDeskKotlin-0.4.4.exe'
+          $candidate=Get-Item -LiteralPath $origin
+          if($candidate.Length -lt 1000000 -or $candidate.Length -gt 200000000 -or (Get-AuthenticodeSignature -LiteralPath $origin).Status.ToString() -ne 'NotSigned') {
+              throw 'Expected the unsigned Windows x64 preview within the size cap.'
+          }
+          if((Get-FileHash -LiteralPath $origin -Algorithm SHA256).Hash.ToLower() -ne $proof.setupSha256) {
+              throw 'The installer changed after installed verification.'
+          }
+          [void](New-Item -ItemType Directory -Path build/next-preview-delivery)
+          $download='build/next-preview-delivery/LXPureDeskKotlin-0.4.4-win-x64-Setup.exe'
+          Copy-Item -LiteralPath $origin -Destination $download
+          if((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLower() -ne $proof.setupSha256) {
+              throw 'The uploaded preview would differ from the tested installer.'
+          }
+          Write-Output ("Verified user preview, not a Release: {0}, {1} B, SHA-256 {2}; third-party public catalogues are not fully verified." -f $download,$candidate.Length,$proof.setupSha256)
+      - name: Upload only the verified preview EXE
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: success()
+        with:
+          name: lx-pure-desk-0.4.4-windows-x64-preview
+          path: build/next-preview-delivery/LXPureDeskKotlin-0.4.4-win-x64-Setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
