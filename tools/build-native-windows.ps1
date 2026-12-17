@@ -16,7 +16,16 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $xiph=Join-Path $root 'build\official-xiph'
 $prefix=Join-Path $xiph 'msvc-x64'
 foreach($library in @('libogg-1.3.6','libvorbis-1.3.7','opus-1.6.1')) {
-    & cmake -S (Join-Path $xiph $library) -B (Join-Path $xiph "$library-msvc") -A x64 "-DCMAKE_INSTALL_PREFIX=$prefix" "-DCMAKE_PREFIX_PATH=$prefix" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded '-DCMAKE_C_FLAGS_RELEASE=/O2 /MT /DNDEBUG' -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF
+    # Quote each native argument: PowerShell otherwise treats the dotted policy
+    # version as two tokens. CMake 3.15 also enables selecting the static MSVC CRT.
+    $configure=@(
+        '-S',(Join-Path $xiph $library),'-B',(Join-Path $xiph "$library-msvc"),'-A','x64',
+        "-DCMAKE_INSTALL_PREFIX:PATH=$prefix","-DCMAKE_PREFIX_PATH:PATH=$prefix",
+        '-DCMAKE_POLICY_VERSION_MINIMUM:STRING=3.15','-DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW',
+        '-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded','-DCMAKE_C_FLAGS_RELEASE:STRING=/O2 /MT /DNDEBUG',
+        '-DBUILD_SHARED_LIBS:BOOL=OFF','-DBUILD_TESTING:BOOL=OFF'
+    )
+    & cmake @configure
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     & cmake --build (Join-Path $xiph "$library-msvc") --config Release --target install --parallel 2
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
