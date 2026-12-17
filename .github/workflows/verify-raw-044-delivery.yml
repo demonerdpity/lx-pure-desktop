@@ -1,0 +1,68 @@
+name: 'Read-only verify the previously tested 0.4.4 raw Setup.exe'
+on:
+  push:
+    branches: ['ci/044-verify-raw-setup']
+permissions:
+  actions: read
+jobs:
+  verify-raw:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/044-verify-raw-setup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Download the exact previous artifact unchanged with existing actions read permission
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: demonerdpity/lx-pure-desktop
+          run-id: '50062079985'
+          artifact-ids: '17120338779'
+          path: verify-exe
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Check source metadata digest, original executable bytes and HTTP media type
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os, re, json, hashlib, struct, urllib.parse, urllib.request, urllib.error
+          from pathlib import Path
+          artifact=17120338779
+          expected_bytes=103757824
+          expected_hash="ca97d27b449a51642e79987c9c48b8ab47969e3de08394c16def21c152787e8c"
+          name="LXPureDeskKotlin-0.4.4-win-x64-Setup.exe"
+          files=[p for p in Path("verify-exe").rglob("*") if p.is_file()]
+          assert len(files)==1 and files[0].name==name, "Download did not preserve exact EXE name"
+          assert files[0].stat().st_size==expected_bytes
+          with files[0].open("rb") as f:
+              assert f.read(2)==b"MZ"
+              f.seek(60); ptr=struct.unpack("<I",f.read(4))[0]
+              assert 64 <= ptr <= 1048576
+              f.seek(ptr); assert f.read(6)==b"PE\0\0\x64\x86"
+              f.seek(0); assert hashlib.file_digest(f,"sha256").hexdigest()==expected_hash
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          root=f"https://api.github.com/repos/demonerdpity/lx-pure-desktop/actions/artifacts/{artifact}"
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"LX-preview-verifier"}
+          with opener.open(urllib.request.Request(root,headers=headers),timeout=12) as r:
+              data=json.load(r)
+          assert data["id"]==artifact and data["workflow_run"]["id"]==50062079985 and data["workflow_run"]["head_sha"]=="8dae3b4f0a0a08b92ca0a4e00c73fd4f5a9932a1"
+          assert data["digest"]=="sha256:"+expected_hash and data["name"]==name and data["size_in_bytes"]==expected_bytes and not data["expired"]
+          try:
+              with opener.open(urllib.request.Request(root+"/zip",headers=headers),timeout=12):
+                  raise AssertionError("Expected the documented artifact redirect")
+          except urllib.error.HTTPError as err:
+              assert err.code==302, f"Artifact read failed with HTTP {err.code}"
+              location=err.headers.get("Location","")
+          parts=urllib.parse.urlsplit(location)
+          host=parts.hostname or ""
+          assert parts.scheme=="https" and not parts.username and any(host.endswith(t) for t in (".blob.core.windows.net",".githubusercontent.com",".actions.githubusercontent.com")), "Unexpected official blob origin"
+          # Deliberately do not forward the API authorization header or print the signed redirect URL.
+          with opener.open(urllib.request.Request(location,headers={"Range":"bytes=0-63"}),timeout=15) as payload:
+              media=payload.headers.get_content_type()
+              assert payload.read(4).startswith(b"MZ"), "HTTP artifact is not the original uncompressed Windows EXE"
+              assert media in {"application/octet-stream","binary/octet-stream","application/vnd.microsoft.portable-executable","application/x-msdownload","application/x-dosexec"}, f"Unexpected artifact MIME {media}"
+          print(f"VERIFIED RAW DELIVERY: {name}, {expected_bytes} bytes, sha256={expected_hash}, MIME {media}, Windows x64 PE, no ZIP.")
+          print("Authenticated GitHub Actions download, not a Release: https://github.com/demonerdpity/lx-pure-desktop/actions/runs/50062079985/artifacts/17120338779")
+          PY
