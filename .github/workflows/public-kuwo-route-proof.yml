@@ -1,22 +1,29 @@
-name: "First-party Kuwo public playlist page index proof"
+name: "Check Kuwo homepage public playlist shares"
 on:
   push:
     branches: ["ci/mobile-kuwo-route-proof"]
 permissions: {}
 jobs:
-  playlist:
+  public-links:
     if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/mobile-kuwo-route-proof'
     runs-on: windows-2025
     timeout-minutes: 4
     steps:
-      - name: Check one ordinary first page and published status
+      - name: Two playlists directly linked by the official homepage
         shell: pwsh
         run: |
-          $path='https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=3676640706&pn=1&rn=100&encode=utf8&keyset=pl2012&newver=1'
-          $result=Invoke-WebRequest -Uri $path -UserAgent 'LXPureDesk/0.4.2' -MaximumRedirection 0 -TimeoutSec 10 -SkipHttpErrorCheck
-          Write-Output "First page HTTP $($result.StatusCode)"
-          if($result.StatusCode -eq 200 -and $result.Content.Length -lt 2500000) {
-            $json=$result.Content | ConvertFrom-Json
-            $rows=@($json.musiclist | Where-Object { $null -ne $_ })
-            Write-Output "Page returned $($json.pn); public $($json.ispub); rows $($rows.Count); total $($json.total); valid total $($json.validtotal)"
+          foreach($id in @('2982948112','2985597815')) {
+            $path="https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=$id&pn=0&rn=100&encode=utf8&keyset=pl2012&newver=1"
+            try {
+              $result=Invoke-WebRequest -Uri $path -UserAgent 'LXPureDesk/0.4.3' -MaximumRedirection 0 -TimeoutSec 9 -SkipHttpErrorCheck
+              Write-Output "Official homepage playlist $id HTTP $($result.StatusCode)"
+              if($result.StatusCode -eq 200 -and $result.Content.Length -lt 1500000) {
+                $json=$result.Content | ConvertFrom-Json
+                $rows=@($json.musiclist | Where-Object { $null -ne $_ })
+                $publishable=@($rows | Where-Object { $_.id -match '^[1-9][0-9]{0,18}$' -and $_.name }).Count
+                Write-Output "Homepage playlist $id declared $($json.total); public $($json.ispub); parseable rows $publishable; valid $($json.validtotal)"
+              }
+            } catch {
+              Write-Output "Official public connection exception $($_.Exception.GetType().Name)"
+            }
           }
