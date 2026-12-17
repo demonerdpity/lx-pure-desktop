@@ -1,0 +1,38 @@
+name: 'Isolated first-party share route diagnostics'
+on:
+  push:
+    branches: ['ci/mobile-share-route-proof']
+permissions:
+  contents: read
+jobs:
+  inspect-public-share:
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/mobile-share-route-proof'
+    runs-on: windows-2025
+    timeout-minutes: 3
+    steps:
+      - name: Read each original first-party redirect once; no credentials or automatic following
+        shell: pwsh
+        run: |
+          $sites = @(
+            @{ Label='NetEase'; URL='https://163cn.tv/i5SAG4'; Expected='y.music.163.com' },
+            @{ Label='QQ'; URL='https://c6.y.qq.com/base/fcgi-bin/u?__=9tLR5DUC9Yus'; Expected='i2.y.qq.com' }
+          )
+          foreach ($site in $sites) {
+            $from=[uri]$site.URL
+            $temp=Join-Path $env:RUNNER_TEMP ($site.Label+'.share.headers')
+            $dns=@(Resolve-DnsName -Name $from.DnsSafeHost -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress })
+            $status=& curl.exe --proto '=https' --silent --show-error --connect-timeout 5 --max-time 13 --user-agent 'LXPureDesk' --dump-header $temp --output NUL --write-out '%{http_code}' $site.URL
+            $completed=$LASTEXITCODE
+            $safe='none'
+            if(Test-Path -LiteralPath $temp){
+              $location=Get-Content -LiteralPath $temp | Where-Object { $_ -match '^Location:\s+' } | Select-Object -Last 1
+              if($location){
+                try {
+                  $to=[uri]::new($from,($location -replace '^Location:\s+',''))
+                  $safe=$to.Scheme+' '+$to.DnsSafeHost+' '+$to.AbsolutePath
+                } catch { $safe='unparseable' }
+              }
+              Remove-Item -LiteralPath $temp
+            }
+            Write-Output ("{0}: resolved={1}; curl={2}; HTTP={3}; redirect={4}" -f $site.Label,$dns.Count,$completed,$status,$safe)
+          }
