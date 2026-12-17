@@ -161,12 +161,12 @@ class DesktopScriptHttpsCallbackTest {
 
     /** This adapter never exists in production. Actual TLS, parser and hostname
      * validation are used with a synthetic CA and two private in-process fixtures. */
-    private class LoopbackTlsSocketFactory(private val port:Int):SocketFactory(){
+    private class LoopbackTlsSocketFactory(private val listenerPort:Int):SocketFactory(){
         override fun createSocket():Socket=object:Socket(){
             override fun connect(endpoint:SocketAddress?,timeout:Int){
                 val expected=endpoint as InetSocketAddress
                 require(expected.address.isLoopbackAddress && expected.port==443)
-                super.connect(InetSocketAddress(expected.address,port),timeout)
+                super.connect(InetSocketAddress(expected.address,listenerPort),timeout)
             }
         }
         override fun createSocket(host:String?,port:Int):Socket=error("unexpected socket")
