@@ -33,8 +33,9 @@ jobs:
         run: |
           $source='C:\Program Files (x86)\WiX Toolset v3.14\bin'
           if(Test-Path -LiteralPath $source) {$env:PATH="$source;$env:PATH"}
-          gradle --no-daemon --console=plain createDistributable packageExe
+          gradle --no-daemon --console=plain createDistributable
           if($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./tools/windows-preview-jpackage/package-options.ps1
           $build=@(Get-ChildItem -LiteralPath build/compose/binaries/main/exe -Filter LXPureDeskKotlin-0.4.4.exe -File)
           if($build.Count -ne 1 -or $build[0].Length -gt 200000000) {throw 'Internal installer missing or over 200 MB.'}
           $exe=$build[0]
@@ -90,6 +91,8 @@ jobs:
           if($proof.candidate -ne '0.4.4' -or $proof.upgradeFrom -ne '0.4.2' -or -not $proof.retainedExactProfile -or -not $proof.decryptedOldProfile -or -not $proof.startMenuIntact -or -not $proof.uninstallKeepsIndependentProfile -or -not $proof.chromelessWindowVerified -or -not $proof.installedVorbisAndOpusVerified -or -not $proof.realHttpsCataloguePlayback -or -not $proof.sameOriginTimedLyrics -or -not $proof.simulatedCatalogueAndRealAudioFailover -or $proof.mobilePublicCatalogueVerified -ne $false) {
               throw 'The required installed preview proof is missing or inconsistent.'
           }
+          $options=Get-Content -LiteralPath build/windows-installer-options-proof.json -Raw | ConvertFrom-Json
+          if($options.setupSha256 -ne $proof.setupSha256 -or -not $options.pathHonored -or -not $options.defaultNoDesktopShortcut -or -not $options.chosenDesktopShortcut -or -not $options.keepsUnrelatedFile) { throw 'Installer choices were not verified.' }
           $origin='build/compose/binaries/main/exe/LXPureDeskKotlin-0.4.4.exe'
           $candidate=Get-Item -LiteralPath $origin
           if($candidate.Length -lt 1000000 -or $candidate.Length -gt 200000000 -or (Get-AuthenticodeSignature -LiteralPath $origin).Status.ToString() -ne 'NotSigned') {

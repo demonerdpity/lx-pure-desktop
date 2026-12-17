@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<job id="LxSafeInstallerOptions">
+<script language="JScript"><![CDATA[
+var shell = new ActiveXObject("WScript.Shell");
+var msi = shell.Environment("PROCESS")("JpMsiFile");
+var proof = shell.Environment("PROCESS")("LX_MSI_OPTIONS_PROOF");
+if (!msi || !proof) throw new Error("Missing exact MSI proof inputs");
+var engine = new ActiveXObject("WindowsInstaller.Installer");
+var db = engine.OpenDatabase(msi, 1);
+var qt = String.fromCharCode(96);
+function q(v) { return qt + v + qt; }
+function expect(sql, expected) {
+  var view = db.OpenView(sql); view.Execute();
+  var row = view.Fetch();
+  if (expected === null ? row !== null : (!row || row.StringData(1) !== expected)) {
+    throw new Error("MSI option check failed: " + sql);
+  }
+  view.Close();
+}
+function change(sql) { var view = db.OpenView(sql); view.Execute(); view.Close(); }
+expect("SELECT "+q("Value")+" FROM "+q("Property")+" WHERE "+q("Property")+"='WIXUI_INSTALLDIR'", "INSTALLDIR");
+expect("SELECT "+q("Type")+" FROM "+q("Control")+" WHERE "+q("Dialog_")+"='InstallDirDlg' AND "+q("Type")+"='PathEdit'", "PathEdit");
+expect("SELECT "+q("Argument")+" FROM "+q("ControlEvent")+" WHERE "+q("Dialog_")+"='InstallDirDlg' AND "+q("Argument")+"='ShortcutPromptDlg'", "ShortcutPromptDlg");
+expect("SELECT "+q("Type")+" FROM "+q("Control")+" WHERE "+q("Dialog_")+"='ShortcutPromptDlg' AND "+q("Property")+"='JP_INSTALL_DESKTOP_SHORTCUT'", "CheckBox");
+expect("SELECT "+q("Value")+" FROM "+q("Property")+" WHERE "+q("Property")+"='JP_INSTALL_STARTMENU_SHORTCUT'", "1");
+change("DELETE FROM "+q("Property")+" WHERE "+q("Property")+"='JP_INSTALL_DESKTOP_SHORTCUT'");
+expect("SELECT "+q("Value")+" FROM "+q("Property")+" WHERE "+q("Property")+"='JP_INSTALL_DESKTOP_SHORTCUT'", null);
+// jpackage's recursive directory removal is unsafe when a user can select an existing folder.
+// Leave all standard MSI file and directory removal intact; only clear the wildcard rows.
+expect("SELECT "+q("Name")+" FROM "+q("_Tables")+" WHERE "+q("Name")+"='WixRemoveFolderEx'", "WixRemoveFolderEx");
+change("DELETE FROM "+q("WixRemoveFolderEx"));
+expect("SELECT * FROM "+q("WixRemoveFolderEx"), null);
+db.Commit();
+var log = new ActiveXObject("Scripting.FileSystemObject").CreateTextFile(proof, true);
+log.WriteLine("PASS exact MSI: install directory control leads to shortcut page; desktop checkbox unchecked by default; no recursive directory delete.");
+log.Close();
+]]></script>
+</job>

@@ -82,9 +82,9 @@ public static class LxTestWindowsInstaller {
 '@
 
 function Get-Scope($code,[uint32]$filter) { [LxTestWindowsInstaller]::Scope($code,$filter) }
-function Run-Setup([string]$binary) {
+function Run-Setup([string]$binary,[string[]]$extra=@()) {
     $log=Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($binary)+'.upgrade-test.log')
-    $p=Start-Process -FilePath $binary -ArgumentList @('/quiet','/norestart','/l*v',('"{0}"' -f $log)) -PassThru
+    $p=Start-Process -FilePath $binary -ArgumentList (@('/quiet','/norestart','/l*v',('"{0}"' -f $log))+$extra) -PassThru
     if(-not $p.WaitForExit(90000)) {
         Stop-Process -Id $p.Id -Force
         throw 'Installer did not exit within the isolated test limit.'
@@ -308,3 +308,54 @@ class LxCheckInstalled040Profile {
     Remove-ExactEphemeralProduct $new
     Remove-ExactEphemeralProduct $old
 }
+
+# Reinstall the exact wrapped candidate twice under fresh, non-default directories:
+# first with the real default applied, then with the property's checkbox-selected value.
+$desktop=[Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
+if(-not (Test-Path -LiteralPath $desktop -PathType Container)) {
+    [void](New-Item -ItemType Directory -Path $desktop)
+}
+$desktopLink=Join-Path $desktop 'LXPureDeskKotlin.lnk'
+function CandidateDesktopLinks {
+    @(Get-ChildItem -LiteralPath $desktop -Filter '*.lnk' -File |
+      Where-Object {[IO.Path]::GetFileName($shell.CreateShortcut($_.FullName).TargetPath) -eq 'LXPureDeskKotlin.exe'})
+}
+$installerOptions=[ordered]@{pathHonored=$false;defaultNoDesktopShortcut=$false;chosenDesktopShortcut=$false;keepsUnrelatedFile=$false}
+try {
+    if(@(CandidateDesktopLinks).Count -ne 0 -or (Test-Path -LiteralPath $desktopLink)) {throw 'Expected a disposable Desktop without a prior app shortcut.'}
+    foreach($createLink in @($false,$true)) {
+        $destination=Join-Path $env:LOCALAPPDATA ('LX Preview Install Path '+[Guid]::NewGuid().ToString('N'))
+        $properties=@(('INSTALLDIR="{0}"' -f $destination))
+        if($createLink) { $properties+='JP_INSTALL_DESKTOP_SHORTCUT=1' }
+        Run-Setup -binary $nextFile -extra $properties
+        $scope=Require-PerUser $new
+        $path=[IO.Path]::GetFullPath((Find-Launcher $new $scope))
+        if($path -ne (Join-Path $destination 'LXPureDeskKotlin.exe')) {throw 'The exact EXE did not honor the custom install location.'}
+        $links=@(CandidateDesktopLinks)
+        if($createLink) {
+            if($links.Count -ne 1 -or [IO.Path]::GetFullPath($shell.CreateShortcut($links[0].FullName).TargetPath) -ne $path) {throw 'Checking the configured option failed to make the correct desktop shortcut.'}
+            $installerOptions.chosenDesktopShortcut=$true
+        } else {
+            if($links.Count -ne 0) {throw 'A fresh install made a desktop shortcut without selecting it.'}
+            $installerOptions.defaultNoDesktopShortcut=$true
+        }
+        $installerOptions.pathHonored=$true
+        $alien=Join-Path $destination 'unrelated-existing-file.txt'
+        Set-Content -LiteralPath $alien -Value 'non-installer-owned synthetic sentinel'
+        $alienHash=Hash-File $alien
+        Remove-ExactEphemeralProduct $new
+        Assert-FileHash $alien $alienHash
+        Assert-FileHash $ledger $ledgerHash
+        Assert-FileHash $playback $finalPlaybackHash
+        Assert-FileHash $marker $markerHash
+        if(@(CandidateDesktopLinks).Count -ne 0) {throw 'Uninstall left an installer-owned desktop shortcut.'}
+        Remove-Item -LiteralPath $alien
+        if((Test-Path -LiteralPath $destination) -and @(Get-ChildItem -LiteralPath $destination -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $destination
+        }
+    }
+    $installerOptions.keepsUnrelatedFile=$true
+    $installerOptions.setupSha256=$setupHash
+    $installerOptions | ConvertTo-Json | Set-Content -LiteralPath build/windows-installer-options-proof.json -Encoding utf8
+    Write-Host 'PASS exact Setup custom install folder, desktop shortcut off by default and selectable; uninstall retained the unrelated file and the old profile.'
+} finally {Remove-ExactEphemeralProduct $new}
