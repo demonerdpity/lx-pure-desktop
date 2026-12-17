@@ -31,7 +31,7 @@ jobs:
       - name: Produce an internal x64 Setup without publishing or uploading
         shell: pwsh
         run: |
-          $source='C:Program Files (x86)WiX Toolset v3.14in'
+          $source='C:\Program Files (x86)\WiX Toolset v3.14\bin'
           if(Test-Path -LiteralPath $source) {$env:PATH="$source;$env:PATH"}
           gradle --no-daemon --console=plain createDistributable packageExe
           if($LASTEXITCODE) { exit $LASTEXITCODE }
