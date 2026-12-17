@@ -61,6 +61,7 @@ internal class DesktopSession(
     private val connectivity:DesktopConnectivity=WindowsDesktopConnectivity,
     private val networkCheckMs:Long=2_000L,
     private val networkWindowMs:Long=120_000L,
+    private val routeFixture:(()->Boolean)?=null,
     private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
 ): AutoCloseable {
     private val silentEngine=silent
@@ -469,6 +470,17 @@ internal class DesktopSession(
                 _state.first { it.isPlaying }
                 delay(250)
                 val advance=guard.withLock {
+                    if(_state.value.isPlaying && (routeFixture?.invoke()==true || engine.needsOutputPause())) {
+                        invalidateGaplessLocked()
+                        engine.pause()
+                        pendingResume=null
+                        waitingForInternet.getAndSet(null)?.cancel()
+                        _progress.update {it.copy(positionMs=engine.position())}
+                        _state.update {it.copy(isPlaying=false)}
+                        _notice.value="检测到播放设备变化，已暂停。按播放继续。"
+                        persistLocked()
+                        return@withLock false
+                    }
                     adoptGaplessLocked()
                     val queued=gaplessReady
                     if(queued?.authorized?.audio?.failed==true) {

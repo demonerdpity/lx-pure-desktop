@@ -16,6 +16,7 @@
 #include "lxaudio_range.inc"
 #include "lxaudio_mf.inc"
 #include "lx_gapless.inc"
+#include "lx_output_guard.inc"
 
 typedef struct lx_audio {
     lx_r_vfs vfs;
@@ -26,6 +27,7 @@ typedef struct lx_audio {
     ma_resource_manager_config resource_config;
     int has_alternate[2];
     ma_sound song;
+    lx_output_guard output_guard;
     lx_gapless join;
     ma_resource_manager_data_source decks[2];
     int has_deck[2];
@@ -40,7 +42,20 @@ typedef struct lx_audio {
 #endif
 } lx_audio;
 
+#ifdef _WIN32
+static void lx_audio_device_notification(const ma_device_notification* event) {
+    if(!event || !event->pDevice || event->type!=ma_device_notification_type_rerouted)return;
+    ma_engine* engine=(ma_engine*)event->pDevice->pUserData;
+    lx_audio* audio=engine?(lx_audio*)engine->pProcessUserData:NULL;
+    if(audio)lx_output_guard_reroute(&audio->output_guard);
+}
+static void lx_audio_guard_output(void* user,float* buffer,ma_uint64 frames) {
+    lx_audio* audio=(lx_audio*)user;
+    if(audio)lx_output_guard_apply(&audio->output_guard,buffer,frames,ma_engine_get_channels(&audio->engine));
+}
+#endif
 LX_EXPORT int lx_audio_abi(void) { return 1; }
+LX_EXPORT int lx_audio_output_rerouted(lx_audio* p) {return p && lx_output_guard_is_muted(&p->output_guard);}
 LX_EXPORT lx_audio* lx_audio_new(int silent) {
     lx_audio *p = (lx_audio*)calloc(1, sizeof(*p));
     if (!p) return NULL;
@@ -48,6 +63,13 @@ LX_EXPORT lx_audio* lx_audio_new(int silent) {
     ma_engine_config cfg = ma_engine_config_init();
     cfg.noAutoStart = MA_TRUE;
     cfg.periodSizeInMilliseconds = 25;
+#ifdef _WIN32
+    if(!silent) {
+        cfg.notificationCallback=lx_audio_device_notification;
+        cfg.onProcess=lx_audio_guard_output;
+        cfg.pProcessUserData=p;
+    }
+#endif
     if (silent) {
         ma_backend target = ma_backend_null;
         if (ma_context_init(&target, 1, NULL, &p->context) != MA_SUCCESS) { free(p); return NULL; }
@@ -286,6 +308,7 @@ LX_EXPORT int lx_audio_cancel_queue(lx_audio* p) {
 }
 LX_EXPORT int lx_audio_play(lx_audio *p) {
     if (!p || !p->has_song) return -1;
+    lx_output_guard_resume(&p->output_guard);
     ma_result r = ma_sound_start(&p->song);
     if (r != MA_SUCCESS) return r;
     r = ma_engine_start(&p->engine);

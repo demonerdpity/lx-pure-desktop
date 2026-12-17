@@ -5,6 +5,7 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
 #include "../lx_gapless.inc"
+#include "../lx_output_guard.inc"
 #include <assert.h>
 #include <stdio.h>
 
@@ -55,6 +56,19 @@ int main(void) {
     assert(lx_gapless_init(&mix,&a,&b)==MA_SUCCESS);
     assert(lx_gapless_arm(&mix,1)==MA_FORMAT_NOT_SUPPORTED);
     ma_data_source_uninit(&mix);ma_decoder_uninit(&b);ma_decoder_uninit(&a);
+    lx_output_guard output_guard={0};
+    float pcm_out[4]={0.2f,-0.3f,0.1f,0.6f};
+    lx_output_guard_apply(&output_guard,pcm_out,2,2);
+    assert(pcm_out[0]==0.2f && pcm_out[3]==0.6f);
+    lx_output_guard_reroute(&output_guard);
+    lx_output_guard_apply(&output_guard,pcm_out,2,2);
+    assert(lx_output_guard_is_muted(&output_guard));
+    for(int i=0;i<4;i++)assert(pcm_out[i]==0.0f);
+    lx_output_guard_resume(&output_guard);
+    pcm_out[0]=0.7f;
+    lx_output_guard_apply(&output_guard,pcm_out,2,2);
+    assert(pcm_out[0]==0.7f && !lx_output_guard_is_muted(&output_guard));
+    puts("PASS native route change mutes rendered samples until explicit play; fixture only, no physical device");
     puts("PASS gapless transport: exact sample boundary, cancelled decoder never read, incompatible PCM safely rejected");
     return 0;
 }

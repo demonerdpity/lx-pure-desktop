@@ -36,6 +36,7 @@ internal interface NativeAudioApi: Library {
     fun lx_audio_position(audio: Pointer): Long
     fun lx_audio_seek(audio: Pointer, ms: Long): Int
     fun lx_audio_ended(audio: Pointer): Int
+    fun lx_audio_output_rerouted(audio:Pointer):Int
     fun lx_audio_volume(audio: Pointer, v: Float)
 }
 
@@ -126,6 +127,7 @@ internal class NativeSoundEngine(private val silent: Boolean): AutoCloseable {
     @Synchronized fun position(): Long=pointer?.let(api::lx_audio_position)?:0
     @Synchronized fun rate(): Int=pointer?.let(api::lx_audio_rate)?:0
     @Synchronized fun ended(): Boolean=pointer?.let { api.lx_audio_ended(it)!=0 }?:false
+    @Synchronized fun needsOutputPause():Boolean=pointer?.let {api.lx_audio_output_rerouted(it)!=0}?:false
     @Synchronized fun volume(value: Float) { pointer?.let { api.lx_audio_volume(it,value.coerceIn(0f,1f)) } }
     @Synchronized override fun close() {
         val p=pointer

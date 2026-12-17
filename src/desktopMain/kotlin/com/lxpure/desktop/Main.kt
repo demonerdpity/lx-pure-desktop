@@ -462,6 +462,8 @@ fun main(args: Array<String>) {
         Path.of(args[1]) to Path.of(args[2])
     } else null
     if(args.isNotEmpty() && bench==null) error("Unsupported arguments.")
+    val gaplessBench=bench!=null && Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
+        System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_TRAY_GAPLESS_FIXTURE")=="1"
     val host = if(bench==null) {
         try { DesktopSyncHost() } catch (failure:Exception) {
             val notice=(failure as? com.lxpure.music.core.sync.LxSyncException)?.message
@@ -530,7 +532,7 @@ fun main(args: Array<String>) {
             LaunchedEffect(sources) {
                 sources?.sources?.drop(1)?.collect {session.invalidatePreloadedSources()}
             }
-            if(chrome && bench==null) DisposableEffect(Unit) {
+            if(chrome && (bench==null || gaplessBench)) DisposableEffect(Unit) {
                 val mediaSession=WindowsSystemMedia.install(session)
                 onDispose {mediaSession?.close()}
             }
@@ -549,8 +551,9 @@ fun main(args: Array<String>) {
                 val marker=bench.second
                 try {
                     Files.writeString(marker,"starting")
-                    session.playRows(listOf(Track("wy_bench-fixture","合成托盘","隔离",
-                        source=MusicSource.WY,songmid="bench-fixture")),0).join()
+                    val original=Track("wy_bench-fixture","合成托盘","隔离",source=MusicSource.WY,songmid="bench-fixture")
+                    val successor=original.copy(id="wy_bench-next",title="合成托盘下一首",songmid="bench-next")
+                    session.playRows(if(gaplessBench)listOf(original,successor) else listOf(original),0).join()
                     check(session.state.value.activeProviderName==benchmarkSource?.name)
                     check(session.state.value.isPlaying) { session.notice.value ?: "Fixture did not play." }
                     if(benchmarkRange!=null) check(session.playingFromRanges()) { "Installed app fell back instead of streaming the fixture." }
@@ -559,9 +562,28 @@ fun main(args: Array<String>) {
                     delay(4500)
                     visible=false
                     Files.writeString(marker,if(tray) "playing-tray" else "playing-hidden-no-tray")
-                    delay(15000)
+                    if(gaplessBench) {
+                        check(tray && benchmarkRange!=null) {"Hosted tray or synthetic range was unavailable."}
+                        val duration=session.progress.value.durationMs
+                        check(duration in 31_000L..40_000L)
+                        session.seek(duration-12_500L).join()
+                        withTimeout(7500) {while(session.queuedGaplessTrack()!=successor.id)delay(60)}
+                        check(session.state.value.currentTrack?.id==original.id && session.playingFromRanges())
+                        Files.writeString(marker,"playing-tray-preloaded")
+                        withTimeout(16_000L) {
+                            while(session.state.value.currentTrack?.id!=successor.id ||
+                                session.progress.value.positionMs<160L)delay(60)
+                        }
+                        check(session.playingFromRanges())
+                        Files.writeString(marker,"playing-tray-after-handoff")
+                        delay(4500)
+                    } else delay(15000)
                     check(session.state.value.isPlaying) { "Background playback stopped unexpectedly." }
-                    Files.writeString(marker,if(tray)"pass-tray" else "pass-hidden-no-tray")
+                    Files.writeString(marker,when {
+                        gaplessBench -> "pass-tray-gapless"
+                        tray -> "pass-tray"
+                        else -> "pass-hidden-no-tray"
+                    })
                 } catch (error: Exception) {
                     Files.writeString(marker,"failed-" + (error::class.simpleName?:"error"))
                 } finally { exitApplication() }
