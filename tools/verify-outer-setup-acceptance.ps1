@@ -14,8 +14,7 @@ if(Test-Path $dest){throw 'Expected unused test destination'}
 $previous=@(Get-ChildItem -LiteralPath $desktop -Filter '*LXPureDeskKotlin*.lnk')
 if($previous.Count){throw 'Expected isolated fresh install with no product shortcut'}
 $startInfo=Start-Process -FilePath $Setup -PassThru
-$home=[Windows.Automation.AutomationElement]::RootElement
-$tree=[Windows.Automation.TreeScope]
+$automationRoot=[Windows.Automation.AutomationElement]::RootElement
 $all=[Windows.Automation.Condition]::TrueCondition
 $sameSession=[Diagnostics.Process]::GetCurrentProcess().SessionId
 $seenPath=$false
@@ -34,7 +33,7 @@ function Invoke-Button($a) {
 }
 try {
     while($watch.Elapsed.TotalSeconds -lt 105) {
-        $top=@($home.FindAll($tree::Children,$all) | Where-Object {
+        $top=@($automationRoot.FindAll([Windows.Automation.TreeScope]::Children,$all) | Where-Object {
             try {
                 if($_.Current.Name -notmatch 'LXPureDeskKotlin'){return $false}
                 $owner=Get-Process -Id $_.Current.ProcessId -ErrorAction SilentlyContinue
@@ -42,7 +41,7 @@ try {
             } catch {return $false}
         }) | Select-Object -Last 1
         if(!$top){if($clickedFinish -and (Test-Path $entry)){break}; Start-Sleep -Milliseconds 250; continue}
-        $items=@($top.FindAll($tree::Descendants,$all) | Where-Object {$_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
+        $items=@($top.FindAll([Windows.Automation.TreeScope]::Descendants,$all) | Where-Object {$_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
         $pick=@($items | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Button})
         $signature=($items | ForEach-Object {$_.Current.ControlType.ProgrammaticName+':'+$_.Current.Name}) -join ' | '
         if($signature -ne $last){Write-Host ('Exact product dialog controls: '+$signature);$last=$signature}
