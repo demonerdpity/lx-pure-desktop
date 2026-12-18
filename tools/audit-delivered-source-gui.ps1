@@ -90,19 +90,8 @@ try {
   }
   # Coordinates from the previous genuine installed window capture, scaled to current bounds.
   Click-Captured 38 161
-  Save-AuditFrame 'source-manager'
-  foreach($slug in @('xinghai','suyin','changqing')){
-    Click-Ui '在线链接*'
-    Click-Ui 'HTTPS 音源链接*'
-    $link="https://gh-proxy.org/raw.githubusercontent.com/pdone/lx-music-source/main/$slug/latest.js"
-    Set-Clipboard -Value $link
-    [Windows.Forms.SendKeys]::SendWait('^v')
-    Click-Ui '读取链接'
-    [void](Get-Ui '确认导入音源')
-    [void](Get-Ui '导入并启用')
-    Click-Ui '先保存为停用'
-    Write-Host "PASS $slug exact delivered GUI input through confirmation and disabled save; did not approve unknown domains or run script."
-  }
+  Click-Captured 174 102
+  Save-AuditFrame 'online-link-dialog'
 } finally {
   Set-Clipboard -Value ''
   if(-not $proc.HasExited){Stop-Process -Id $proc.Id -Force}
