@@ -65,3 +65,18 @@ jobs:
           $out=Get-Content $proof -Raw
           Write-Host $out
           if($test.ExitCode -ne 0 -or $out -notlike 'PASS installed 0.4.7*continuous and short*'){throw 'Pointer proof not verified'}
+
+      - name: Verify the installed player visibly draws an authorized online album cover
+        shell: pwsh
+        run: |
+          $env:LX_CI_SYNTHETIC='1'
+          $launcher=@("$env:LOCALAPPDATA\LXPureDeskKotlin\LXPureDeskKotlin.exe","$env:LOCALAPPDATA\Programs\LXPureDeskKotlin\LXPureDeskKotlin.exe") | Where-Object {Test-Path $_} | Select-Object -First 1
+          if(-not $launcher){throw 'Missing installed launcher'}
+          $proof=Join-Path (Resolve-Path build).Path 'installed-cover-proof.txt'
+          $cover="https://raw.githubusercontent.com/demonerdpity/lx-pure-desktop/$env:GITHUB_SHA/tools/fixtures/public-online/synth-cover.webp"
+          $test=Start-Process $launcher -ArgumentList @('--ci-verify-visible-cover',$cover,('"{0}"' -f $proof)) -PassThru
+          if(-not $test.WaitForExit(45000)){Stop-Process -Id $test.Id -Force;throw 'Installed cover test timed out'}
+          $out=Get-Content $proof -Raw
+          Write-Host $out
+          if($test.ExitCode -ne 0 -or $out -notlike 'PASS installed full song page:*'){throw 'Visible cover proof not verified'}
+          Get-FileHash -Algorithm SHA256 build/visible-cover-screen.png
