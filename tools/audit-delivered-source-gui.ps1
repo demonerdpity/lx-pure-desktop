@@ -6,10 +6,15 @@ $p=Start-Process $asset -ArgumentList '/quiet','/norestart' -PassThru
 if(-not $p.WaitForExit(120000) -or $p.ExitCode -ne 0){throw 'Delivered Setup did not install'}
 $app=@("$env:LOCALAPPDATA\LXPureDeskKotlin\LXPureDeskKotlin.exe","$env:LOCALAPPDATA\Programs\LXPureDeskKotlin\LXPureDeskKotlin.exe") | Where-Object {Test-Path $_} | Select-Object -First 1
 if(-not $app){throw 'Installed app not found'}
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms,System.Drawing
 Add-Type @'
 using System.Runtime.InteropServices;
 public static class MouseAudit {
+[StructLayout(LayoutKind.Sequential)]
+public struct Rect { public int left,top,right,bottom; }
+[DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr hwnd,out Rect rect);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
 [DllImport("user32.dll")] public static extern void mouse_event(int flags,int x,int y,int data,int extra);
 }
@@ -34,6 +39,31 @@ function Click-Ui([string]$label) {
   [MouseAudit]::mouse_event(2,0,0,0,0);[MouseAudit]::mouse_event(4,0,0,0,0)
 }
 try {
+  for($i=0;$i -lt 40;$i++){
+    $proc.Refresh()
+    if($proc.MainWindowHandle -ne 0){break}
+    Start-Sleep -Milliseconds 250
+  }
+  $hwnd=$proc.MainWindowHandle
+  if($hwnd -eq 0){throw "App launched but did not expose a native window"}
+  [void][MouseAudit]::SetForegroundWindow($hwnd)
+  Start-Sleep -Milliseconds 450
+  if([MouseAudit]::GetForegroundWindow() -ne $hwnd){throw "Cannot safely capture unfocused app"}
+  $r=[MouseAudit+Rect]::new()
+  if(-not [MouseAudit]::GetWindowRect($hwnd,[ref]$r)){throw "No measured application window"}
+  Write-Host "APP_RECT $($r.left),$($r.top),$($r.right),$($r.bottom)"
+  $bmp=[Drawing.Bitmap]::new($r.right-$r.left,$r.bottom-$r.top)
+  $gfx=[Drawing.Graphics]::FromImage($bmp)
+  try {
+    $gfx.CopyFromScreen($r.left,$r.top,0,0,$bmp.Size)
+    $scaled=[Drawing.Bitmap]::new($bmp,[Drawing.Size]::new(600,[int]($bmp.Height*600/$bmp.Width)))
+    $jpg=[IO.MemoryStream]::new()
+    try{
+      $scaled.Save($jpg,[Drawing.Imaging.ImageFormat]::Jpeg)
+      $data=[Convert]::ToBase64String($jpg.ToArray())
+      for($x=0;$x -lt $data.Length;$x+=1000){Write-Host ('AUDIT_JPEG '+$data.Substring($x,[Math]::Min(1000,$data.Length-$x)))}
+    }finally{$jpg.Dispose();$scaled.Dispose()}
+  }finally{$gfx.Dispose();$bmp.Dispose()}
   Click-Ui '设置'
   Click-Ui '自定义音源管理*'
   foreach($slug in @('xinghai','suyin','changqing')){
