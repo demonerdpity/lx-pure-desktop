@@ -66,9 +66,8 @@ try {
         if($signature -ne $last){Write-Host ('Exact product dialog controls: '+$signature);$last=$signature}
         [LxOuterNative]::Activate($top.Current.NativeWindowHandle)
         $pBtn=$pick | Where-Object {($_.Current.Name -replace '&','').Trim() -match '^Change(\.{3}|…)?$'} | Select-Object -First 1
-        $pathContext=($signature -match 'folder|install to|destination')
         if($pBtn){$seenPath=$true}
-        $edit=$items | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -or [LxOuterNative]::Class($_.Current.NativeWindowHandle) -eq 'Edit'} | Select-Object -Last 1
+        $edit=$items | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -or [LxOuterNative]::Class($_.Current.NativeWindowHandle) -in @('Edit','RichEdit20W')} | Select-Object -Last 1
         $ok=$pick | Where-Object {($_.Current.Name -replace '&','').Trim() -eq 'OK'} | Select-Object -First 1
         if($edit -and $ok -and $seenPath -and !$setPath) {
             $val=$null
@@ -77,7 +76,7 @@ try {
                 if($val.Current.Value -ne $dest){throw 'Window did not retain the chosen folder'}
             } else {
                 $editHandle=$edit.Current.NativeWindowHandle
-                if([LxOuterNative]::Class($editHandle) -ne 'Edit' -or ![LxOuterNative]::SetText($editHandle,$dest)){
+                if([LxOuterNative]::Class($editHandle) -notin @('Edit','RichEdit20W') -or ![LxOuterNative]::SetText($editHandle,$dest)){
                     throw 'Could not set the native folder path edit control'
                 }
             }
