@@ -11,7 +11,7 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
   delete globalThis.lx_setup
   const _nativeCall = globalThis.__lx_native_call__
   delete globalThis.__lx_native_call__
-  const checkLength = (str, length = 1048576) => {
+  const checkLength = (str, length = 4194304) => {
     if (typeof str == 'string' && str.length > length) throw new Error('Input too long')
     return str
   }
@@ -54,7 +54,7 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
   }
   const nativeCall = (action, data) => {
     data = JSON.stringify(data)
-    checkLength(data, 2097152)
+    checkLength(data, 4194304)
     _nativeCall(key, action, data)
   }
 
@@ -313,7 +313,7 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
         switch (data.action) {
           case 'musicUrl': {
             const trimmedUrl = typeof response == 'string' ? response.trim() : ''
-            if (!trimmedUrl || trimmedUrl.length > 2048 || !/^https?:/i.test(trimmedUrl)) throw new Error('failed')
+            if (!trimmedUrl || trimmedUrl.length > 4096 || !/^https?:/i.test(trimmedUrl)) throw new Error('failed')
             result = {
               source: data.source,
               action: data.action,
@@ -333,7 +333,7 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
             break
           case 'pic': {
             const trimmedPic = typeof response == 'string' ? response.trim() : ''
-            if (!trimmedPic || trimmedPic.length > 2048 || !/^https?:/i.test(trimmedPic)) throw new Error('failed')
+            if (!trimmedPic || trimmedPic.length > 4096 || !/^https?:/i.test(trimmedPic)) throw new Error('failed')
             result = {
               source: data.source,
               action: data.action,

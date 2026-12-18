@@ -18,7 +18,7 @@ static uint64_t millisecond(void) {
 }
 #endif
 
-enum { LX_Q_EVENTS=16, LX_Q_MAX_EVENT=262144, LX_Q_MAX_UTIL=131072 };
+enum { LX_Q_EVENTS=64, LX_Q_MAX_EVENT=4194304, LX_Q_MAX_UTIL=1048576 };
 typedef int (*lxq_util)(int kind,const char *json,char *out,int cap);
 typedef struct event { char action[32]; char *data; } event;
 typedef struct lx_q {
@@ -68,7 +68,7 @@ static JSValue timer(JSContext *ctx,JSValueConst self,int argc,JSValueConst *arg
     (void)self;
     int64_t id=0, delay=0;
     if(argc<1 || JS_ToInt64(ctx,&id,args[0])<0 || id<0 || id>90000000000LL) return JS_ThrowRangeError(ctx,"invalid timer");
-    if(!magic && (argc<2 || JS_ToInt64(ctx,&delay,args[1])<0 || delay<0 || delay>2000))
+    if(!magic && (argc<2 || JS_ToInt64(ctx,&delay,args[1])<0 || delay<0 || delay>60000))
         return JS_ThrowRangeError(ctx,"timer exceeds the request budget");
     char code[64];
     int n=snprintf(code,sizeof(code),magic?"[%lld]":"[%lld,%lld]",(long long)id,(long long)delay);
@@ -120,17 +120,17 @@ LX_EXPORT void lxq_close(lx_q *q) {
     free(q);
 }
 LX_EXPORT lx_q* lxq_open(const char *preload,const char *meta,const char *script,const char *key,lxq_util helpers) {
-    if(!preload||strlen(preload)>100000||!meta||strlen(meta)>10000||!script||strlen(script)>1048576||
+    if(!preload||strlen(preload)>262144||!meta||strlen(meta)>32768||!script||strlen(script)>4194304||
         !key||strlen(key)>64||strlen(key)<16) return NULL;
     lx_q *q=(lx_q*)calloc(1,sizeof(*q));
     if(!q)return NULL;
     q->utilities=helpers;
     memcpy(q->key,key,strlen(key)+1);
-    q->deadline=millisecond()+950;
+    q->deadline=millisecond()+10000;
     q->rt=JS_NewRuntime();
     if(!q->rt) { lxq_close(q);return NULL; }
-    JS_SetMemoryLimit(q->rt,12*1024*1024);
-    JS_SetMaxStackSize(q->rt,384*1024);
+    JS_SetMemoryLimit(q->rt,64*1024*1024);
+    JS_SetMaxStackSize(q->rt,2*1024*1024);
     JS_SetInterruptHandler(q->rt,interrupted,q);
     // No filesystem, workers or network modules are loaded. All I/O must go through the explicit bridge.
     q->ctx=JS_NewContext(q->rt);
@@ -167,7 +167,7 @@ LX_EXPORT lx_q* lxq_open(const char *preload,const char *meta,const char *script
 }
 LX_EXPORT int lxq_call(lx_q *q,const char *action,const char *data) {
     if(!q || !action || strlen(action)>32 || !data || strlen(data)>LX_Q_MAX_EVENT) return -1;
-    q->deadline=millisecond()+650;
+    q->deadline=millisecond()+5000;
     JSContext *ctx=q->ctx;
     JSValue g=JS_GetGlobalObject(ctx);
     JSValue fn=JS_GetPropertyStr(ctx,g,"__lx_native__");
@@ -181,9 +181,9 @@ LX_EXPORT int lxq_call(lx_q *q,const char *action,const char *data) {
 }
 LX_EXPORT int lxq_pump(lx_q *q) {
     if(!q)return -1;
-    q->deadline=millisecond()+350;
+    q->deadline=millisecond()+3000;
     JSContext *ctx=NULL;
-    for (int i=0;i<96;i++) {
+    for (int i=0;i<512;i++) {
         int result=JS_ExecutePendingJob(q->rt,&ctx);
         if(result<0) { if(ctx)clear_exception(ctx);return -1; }
         if(result==0)return 0;

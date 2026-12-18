@@ -57,7 +57,7 @@ internal class DesktopSession(
     },
     private val networkStage:suspend (URI)->Path?={null},
     private val networkLyrics:(URI)->String?=DesktopSourceHttp::readUserPlaylistLyrics,
-    private val sourceCandidateTimeoutMs:Long=5000L,
+    private val sourceCandidateTimeoutMs:Long=12_000L,
     private val nativeLyricLookup: suspend (Track,Track?)->ParsedLyrics = {_,_->ParsedLyrics()},
     private val dynamicLookup: suspend (Track,Set<String>)->List<Track> = { _,_->emptyList() },
     private val meteredNetwork:()->Boolean=DesktopNetworkCost::currentIsMetered,

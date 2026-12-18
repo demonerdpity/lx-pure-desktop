@@ -17,13 +17,13 @@ internal class DesktopSourceHealth(
     private val accepts:suspend (ScriptCandidate)->Boolean=DesktopSourceHttp::probeAudioCandidate
 ) {
     suspend fun test(entry:StoredSource):SourceHealth=withContext(Dispatchers.IO) {
-        require(entry.enabled && entry.hosts.isNotEmpty()) {"请先启用并授权这个音源。"}
+        require(entry.enabled) {"请先启用这个音源。"}
         val source=entry.script
         val supported=runtime.use(source){supported()}
         require(supported.isNotEmpty()){ "音源未声明可用音乐平台。" }
         var tested=false
         val failures=linkedSetOf<DesktopSourceFailure>()
-        val match=withTimeoutOrNull(15_000L) {
+        val match=withTimeoutOrNull(20_000L) {
             for(platform in listOf(MusicSource.KW,MusicSource.KG,MusicSource.TX,MusicSource.WY)) {
                 if(platform.code !in supported)continue
                 val track=listOf("海阔天空","起风了","晴天").firstNotNullOfOrNull{query->
@@ -31,7 +31,7 @@ internal class DesktopSourceHealth(
                 }?:continue
                 tested=true
                 val start=System.nanoTime()
-                val address=try{runtime.use(source,{failures.add(it)}){musicUrl(track,AudioQuality.Q128K,6_000L)}}
+                val address=try{runtime.use(source,{failures.add(it)}){musicUrl(track,AudioQuality.Q128K,10_000L)}}
                     catch(cancel:CancellationException){throw cancel}
                     catch(_:Exception){failures.add(DesktopSourceFailure.SCRIPT);null}
                 if(address!=null) {

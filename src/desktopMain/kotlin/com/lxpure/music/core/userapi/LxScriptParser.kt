@@ -45,8 +45,8 @@ sealed class ScriptBundleParseResult {
 }
 
 object LxScriptParser {
-    const val MAX_SINGLE_SCRIPT_BYTES = 1 * 1024 * 1024
-    const val MAX_BUNDLE_PAYLOAD_BYTES = 4 * 1024 * 1024
+    const val MAX_SINGLE_SCRIPT_BYTES = 4 * 1024 * 1024
+    const val MAX_BUNDLE_PAYLOAD_BYTES = 8 * 1024 * 1024
     const val MAX_BUNDLE_SCRIPT_COUNT = 50
 
     // Matches both /** ... */ and /*! ... */ header comment blocks used by community LX scripts
@@ -75,7 +75,9 @@ object LxScriptParser {
         text.contains("lx", ignoreCase = true) ||
             text.contains("\\x6c\\x78", ignoreCase = true) ||
             text.contains("@name") ||
-            text.contains("globalThis")
+            text.contains("globalThis") ||
+            text.contains("EVENT_NAMES") ||
+            text.contains("musicUrl")
 
     private fun cleanFallbackName(rawName: String?): String {
         val trimmed = rawName.orEmpty().trim()
@@ -169,7 +171,7 @@ object LxScriptParser {
         val payload = exportJson.encodeToString(JsonObject.serializer(), root)
         if (payload.toByteArray(StandardCharsets.UTF_8).size > MAX_BUNDLE_PAYLOAD_BYTES) {
             return Result.failure(
-                IllegalArgumentException("导出内容体积超过 4 MB 上限，请取消部分音源后分批导出")
+                IllegalArgumentException("导出内容体积超过 8 MB 上限，请取消部分音源后分批导出")
             )
         }
         return Result.success(
@@ -195,7 +197,7 @@ object LxScriptParser {
             return ScriptBundleParseResult.InvalidBundle("文件包含二进制内容，不是有效的音源包")
         }
         if (rawContent.toByteArray(StandardCharsets.UTF_8).size > MAX_BUNDLE_PAYLOAD_BYTES) {
-            return ScriptBundleParseResult.InvalidBundle("音源包体积过大（上限 4 MB），请拆分后导入")
+            return ScriptBundleParseResult.InvalidBundle("音源包体积过大（上限 8 MB），请拆分后导入")
         }
 
         val root = runCatching { bundleJson.parseToJsonElement(trimmed) }.getOrElse {

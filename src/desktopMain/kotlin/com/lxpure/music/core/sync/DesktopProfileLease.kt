@@ -101,7 +101,7 @@ internal class DesktopProfileLease private constructor(
                 copyFile(sync,stage.resolve("sync"),"playlists.v1.json",20L*1024*1024)
                 copyFile(sync,stage.resolve("sync"),"device.dpapi",64*1024)
                 copyFile(directory(legacy,"playback"),stage.resolve("playback"),"playback.v1.protected",13_500_000)
-                copyFile(directory(legacy,"source-library"),stage.resolve("source-library"),"sources.v1.protected",12_750_000)
+                copyFile(directory(legacy,"source-library"),stage.resolve("source-library"),"sources.v1.protected",32_000_000)
                 val downloads=directory(legacy,"downloads")
                 copyFile(downloads,stage.resolve("downloads"),"downloads.v1.protected",5_000_000)
                 val audio=downloads?.let {directory(it,"audio")}

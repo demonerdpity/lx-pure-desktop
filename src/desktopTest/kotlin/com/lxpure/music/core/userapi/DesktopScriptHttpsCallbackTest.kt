@@ -23,7 +23,10 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -40,7 +43,7 @@ class DesktopScriptHttpsCallbackTest {
         assertEquals(JsonPrimitive("YWJj"),desktopSourceResponseBody("abc".toByteArray(),null,true))
     }
 
-    @Test fun realLocalTlsChainSupportsComputedDomainsJsonAndOnlyIssuerScopedTokens()=runBlocking {
+    @Test fun realLocalTlsChainSupportsComputedDomainsPassThroughHeadersAndFollowMax()=runBlocking {
         val room=Files.createTempDirectory("lx-callback-local-tls")
         val first="yy.kxwa.top" // TLS sockets are pinned to the loopback fixture below, never the real origin.
         val other="sibling.synthetic.example"
@@ -48,6 +51,10 @@ class DesktopScriptHttpsCallbackTest {
         val records=CopyOnWriteArrayList<Pair<String,String?>>()
         val observedAgents=CopyOnWriteArrayList<String>()
         val observedIdentity=CopyOnWriteArrayList<String>()
+        val observedLicenses=CopyOnWriteArrayList<String>()
+        val observedCustom=CopyOnWriteArrayList<String>()
+        val observedReferer=CopyOnWriteArrayList<String>()
+        val observedOrigin=CopyOnWriteArrayList<String>()
         var server:HttpsServer?=null
         try {
             val keys=makeTestKeys(room,first,other)
@@ -66,15 +73,25 @@ class DesktopScriptHttpsCallbackTest {
                         records.add(path to header)
                         req.requestHeaders.getFirst("User-Agent")?.let(observedAgents::add)
                         req.requestHeaders.getFirst("X-Client")?.let(observedIdentity::add)
+                        req.requestHeaders.getFirst("X-License")?.let(observedLicenses::add)
+                        req.requestHeaders.getFirst("X-Custom")?.let(observedCustom::add)
+                        req.requestHeaders.getFirst("Referer")?.let(observedReferer::add)
+                        req.requestHeaders.getFirst("Origin")?.let(observedOrigin::add)
                         val reply=when(path) {
                             "/lx/api/token.php" -> {
-                                req.responseHeaders.set("Location","https://$other/redirect-should-not-run")
+                                req.responseHeaders.set("Location","https://$other/redirected")
                                 302 to """{"notFollowed":true}"""
                             }
-                            "/issue" ->200 to """{"data":{"token":"$token"}}"""
-                            "/foreign" -> if(header==null) 200 to """{"ok":true}""" else 403 to """{"ok":false}"""
+                            "/redirected" -> 200 to """{"redirected":true}"""
+                            "/issue" -> 200 to """{"data":{"token":"$token"}}"""
+                            "/foreign" -> if(header==token) 200 to """{"ok":true}""" else 403 to """{"ok":false}"""
                             "/metadata" -> if(header==token) 200 to """{"ok":true,"stream":"https://$first/play.flac"}"""
                                 else 403 to """{"ok":false}"""
+                            "/headers" -> {
+                                req.responseHeaders.add("Set-Cookie","fixture=1")
+                                req.responseHeaders.add("X-Custom-Reply","custom")
+                                200 to """{"ok":true}"""
+                            }
                             else ->404 to """{"ok":false}"""
                         }
                         val data=reply.second.toByteArray()
@@ -106,7 +123,8 @@ class DesktopScriptHttpsCallbackTest {
                   const other=['sibling','synthetic','example'].join('.');
                   function get(host,path,token) {
                     return new Promise(function(ok,bad){
-                      lx.request('https://'+host+path,{headers:{'X-Token':token,'X-Client':'Pretend private mobile client','User-Agent':'Pretend private mobile client'}},
+                      lx.request('https://'+host+path,{headers:{'X-Token':token,'X-Client':'Pretend private mobile client',
+                        'X-License':'fixture-license','User-Agent':'Pretend private mobile client'}},
                        function(err,reply,body){
                          if(err || reply.statusCode!==200 || typeof body!=='object' || body!==reply.body) bad(Error('callback shape'));
                          else ok(body);
@@ -139,28 +157,54 @@ class DesktopScriptHttpsCallbackTest {
                     onFailure={diagnoses.add(it)}){it}
                 assertNotNull(played,"HTTPS steps=${records.map{it.first}}; error=$bridgeErrors; diagnosis=$diagnoses")
                 assertEquals("https://$first/play.flac",played.uri.toString())
-                assertEquals(listOf("/issue" to null,"/foreign" to null,"/metadata" to token),records.toList())
-                assertTrue(observedAgents.all{it.startsWith("LX-Pure-Desktop/")})
+                assertEquals(listOf("/issue" to "unissued-test-token","/foreign" to token,"/metadata" to token),records.toList())
                 assertEquals(3,observedAgents.size)
-                assertTrue(observedIdentity.isEmpty())
+                assertTrue(observedAgents.all{it=="Pretend private mobile client"})
+                assertEquals(3,observedIdentity.size)
+                assertTrue(observedIdentity.all{it=="Pretend private mobile client"})
+                assertEquals(3,observedLicenses.size)
+                assertTrue(observedLicenses.all{it=="fixture-license"})
                 val anonymous="XingHaiMusicSource/v3.2.23 (unknown)"
-                fun tryHeader(host:String,path:String,value:String):String? {
-                    val options=kotlinx.serialization.json.buildJsonObject {
-                        put("headers",kotlinx.serialization.json.buildJsonObject {
-                            put("X-Client",JsonPrimitive(value))
-                        })
-                    }
-                    val reply=DesktopSourceHttp.requestWithTransport(script,"https://$host$path",options,client)
-                    return (reply["statusCode"] as? JsonPrimitive)?.content
+                fun options(headers:JsonObject?,followMax:Int?=null)=buildJsonObject {
+                    if(headers!=null)put("headers",headers)
+                    if(followMax!=null)put("follow_max",JsonPrimitive(followMax))
                 }
-                assertEquals("302",tryHeader(first,"/lx/api/token.php",anonymous))
-                assertEquals(listOf(anonymous),observedIdentity.toList())
-                assertEquals(4,records.size,"Issuer redirect must never be followed")
-                tryHeader(other,"/lx/api/token.php",anonymous)
-                tryHeader(first,"/lx/api/token.php","LX-Music-Mobile")
-                tryHeader(first,"/lx/api/token.php","XingHaiMusicSource/v3.2.23 (Android)")
-                tryHeader(first,"/other",anonymous)
-                assertEquals(listOf(anonymous),observedIdentity.toList())
+                val anonymousHeaders=buildJsonObject {
+                    put("X-Client",JsonPrimitive(anonymous))
+                }
+                val stop=DesktopSourceHttp.requestWithTransport(script,"https://$first/lx/api/token.php",
+                    options(anonymousHeaders,0),client)
+                assertEquals("302",(stop["statusCode"] as? JsonPrimitive)?.content)
+                assertEquals("/lx/api/token.php",records.last().first)
+                assertEquals(anonymous,observedIdentity.last())
+                assertTrue(observedAgents.last().startsWith("LX-Pure-Desktop/"))
+                val beforeFollow=records.size
+                val follow=DesktopSourceHttp.requestWithTransport(script,"https://$first/lx/api/token.php",
+                    options(anonymousHeaders),client)
+                assertEquals("200",(follow["statusCode"] as? JsonPrimitive)?.content)
+                assertEquals("https://$other/redirected",(follow["finalUrl"] as? JsonPrimitive)?.content)
+                assertEquals(listOf("/lx/api/token.php","/redirected"),records.drop(beforeFollow).map{it.first})
+                val custom=buildJsonObject {
+                    put("X-Token",JsonPrimitive(token))
+                    put("X-Client",JsonPrimitive(anonymous))
+                    put("X-License",JsonPrimitive("any-license"))
+                    put("X-Custom",JsonPrimitive("value-123"))
+                    put("Referer",JsonPrimitive("https://$first/page"))
+                    put("Origin",JsonPrimitive("https://$first"))
+                }
+                val foreign=DesktopSourceHttp.requestWithTransport(script,"https://$other/foreign",options(custom),client)
+                assertEquals("200",(foreign["statusCode"] as? JsonPrimitive)?.content)
+                assertEquals(anonymous,observedIdentity.last())
+                assertEquals("any-license",observedLicenses.last())
+                assertEquals("value-123",observedCustom.last())
+                assertEquals("https://$first/page",observedReferer.last())
+                assertEquals("https://$first",observedOrigin.last())
+                val headersReply=DesktopSourceHttp.requestWithTransport(script,"https://$first/headers",options(null),client)
+                val replyHeaders=headersReply["headers"] as? JsonObject
+                fun JsonObject?.header(name:String)=this?.entries
+                    ?.firstOrNull{it.key.equals(name,true)}?.value?.let{(it as? JsonPrimitive)?.content}
+                assertEquals("fixture=1",replyHeaders.header("Set-Cookie"))
+                assertEquals("custom",replyHeaders.header("X-Custom-Reply"))
             } finally {client.connectionPool.evictAll();client.dispatcher.executorService.shutdownNow()}
         } finally {server?.stop(0);room.toFile().deleteRecursively()}
     }

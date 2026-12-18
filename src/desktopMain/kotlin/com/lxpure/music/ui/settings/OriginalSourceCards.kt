@@ -87,7 +87,6 @@ internal fun SourceItemCard(
     onTestHealth: () -> Unit,
     onUpdateSource: () -> Unit,
     onDelete: () -> Unit,
-    onManageDomains: () -> Unit,
     busy:Boolean=false
 ) {
     val lxColors = LocalLxColors.current
@@ -199,7 +198,6 @@ internal fun SourceItemCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    TextButton(onManageDomains,enabled=!busy) {Text("授权域名",maxLines=1)}
                     if (!isTopPriority) {
                         TextButton(
                             onClick = onMoveUp,

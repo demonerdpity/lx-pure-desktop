@@ -38,6 +38,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.awt.FileDialog
 import java.awt.Frame
+import javax.swing.JFileChooser
+import javax.swing.filechooser.FileNameExtensionFilter
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun DesktopSourceScreen(library:DesktopSourceLibrary,onBack:()->Unit) {
@@ -66,15 +68,11 @@ import java.awt.Frame
     var showUrl by remember { mutableStateOf(false) }
     var remote by remember { mutableStateOf("") }
     var linkError by remember { mutableStateOf<String?>(null) }
-    var editing by remember {mutableStateOf<StoredSource?>(null)}
-    var editHosts by remember {mutableStateOf("")}
     var export by remember { mutableStateOf<Set<String>?>(null) }
-    var allowed by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     fun prepare(result:List<PendingSource>,address:String?=null) {
         pendingAddress=address
-        allowed=DesktopSourceLibrary.suggestHosts(result).joinToString(", ")
         pending=result
     }
 
@@ -118,9 +116,14 @@ import java.awt.Frame
                     ImportActionTile(Icons.Rounded.Link,"在线链接","粘贴 .js / .json",!saving,
                         {remote="";linkError=null;showUrl=true},tile)
                     ImportActionTile(Icons.Rounded.FolderOpen,"本地文件","选择 .js / .json",!saving,{
-                        val paths=FileDialog(null as Frame?,"选择音源文件",FileDialog.LOAD).apply {
-                            isMultipleMode=true;isVisible=true
-                        }.files.take(30).map{it.toPath()}
+                        val chooser=JFileChooser().apply {
+                            dialogTitle="选择音源文件"
+                            isMultiSelectionEnabled=true
+                            fileSelectionMode=JFileChooser.FILES_ONLY
+                            fileFilter=FileNameExtensionFilter("音源脚本 (*.js, *.json)","js","json")
+                        }
+                        val paths=if(chooser.showOpenDialog(null)==JFileChooser.APPROVE_OPTION)
+                            chooser.selectedFiles.orEmpty().take(30).map{it.toPath()} else emptyList()
                         if(paths.isNotEmpty())scope.launch {
                             saving=true
                             val result=withContext(Dispatchers.IO){runCatching{
@@ -153,10 +156,7 @@ import java.awt.Frame
                     errorMessage=err?:result?.warning)
                 SourceItemCard(meta,isTopPriority=index==0,isTesting=testing==source.script.id,
                     isUpdating=updating==source.script.id,canUpdateOnline=source.sourceUrl!=null,
-                    onToggleEnabled={active->
-                        if(active && source.hosts.isEmpty()){editHosts="";editing=source}
-                        else action{library.enabled(source.script.id,active)}
-                    },
+                    onToggleEnabled={active-> action{library.enabled(source.script.id,active)}},
                     onMoveUp={action{library.order(source.script.id,-1)}},
                     onTestHealth={
                         scope.launch {
@@ -181,14 +181,13 @@ import java.awt.Frame
                         }
                     },
                     onDelete={removing=source},
-                    onManageDomains={editHosts=source.hosts.joinToString(", ");editing=source},
                     busy=saving)
             }
         }
     }
     if(showPaste) AlertDialog(
         onDismissRequest={showPaste=false},title={Text("粘贴洛雪音源脚本")},
-        text={OutlinedTextField(paste,{if(it.length<=1_048_576)paste=it},label={Text("脚本内容")},minLines=5,maxLines=9)},
+        text={OutlinedTextField(paste,{if(it.length<=4_194_304)paste=it},label={Text("脚本内容")},minLines=5,maxLines=9)},
         confirmButton={TextButton({
             val raw=paste
             scope.launch {
@@ -201,9 +200,9 @@ import java.awt.Frame
     )
     if(showUrl) AlertDialog(onDismissRequest={if(!saving)showUrl=false},title={Text("从链接导入音源")},
         text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
-            Text("粘贴 HTTPS 脚本或音源包链接。轻雪会直接读取并保留链接，方便下次检查更新。")
-            OutlinedTextField(remote,{if(it.length<=2048){remote=it;linkError=null}},singleLine=true,
-                label={Text("HTTPS 音源链接")},modifier=Modifier.fillMaxWidth(),isError=linkError!=null,enabled=!saving)
+            Text("粘贴 http:// 或 https:// 脚本或音源包链接。轻雪会直接读取并保留链接，方便下次检查更新。")
+            OutlinedTextField(remote,{if(it.length<=4096){remote=it;linkError=null}},singleLine=true,
+                label={Text("HTTP/HTTPS 音源链接")},modifier=Modifier.fillMaxWidth(),isError=linkError!=null,enabled=!saving)
             linkError?.let { Text(it,color=colors.danger) }
         }},confirmButton={TextButton({
             val url=remote
@@ -245,65 +244,41 @@ import java.awt.Frame
             dismissButton={TextButton({export=null},enabled=!saving){Text("取消")}})
     }
     pending?.let { items ->
+        val summaries=remember(items){
+            items.take(5).map { item ->
+                val meta=LxScriptParser.parse(item.raw,item.name)
+                "${meta.name} ${LxScriptParser.formatVersionBadge(meta.version)} · ${meta.author}"
+            }+(if(items.size>5) listOf("等 ${items.size} 个音源") else emptyList())
+        }
         fun commit(activate:Boolean) {
-            val domains=allowed
             val originalAddress=pendingAddress
             scope.launch {
                 saving=true
                 val result=withContext(Dispatchers.IO) { runCatching {
-                    library.import(items,if(activate)DesktopSourceLibrary.parseHosts(domains) else emptySet(),activate,originalAddress)
+                    library.import(items,emptySet(),activate,originalAddress)
                 } }
                 saving=false
                 result.onSuccess { imported ->
                     pending=null
                     message=when {
-                        imported==0 -> "这些音源已经导入，可在音源列表编辑权限。"
+                        imported==0 -> "这些音源已经导入。"
                         activate -> "已导入并启用 $imported 个音源。"
-                        else -> "已保存 $imported 个音源。它们目前已停用，配置域名后才能启用。"
+                        else -> "已保存 $imported 个音源，当前为停用。"
                     }
                 }.onFailure { message=it.message ?: "没有保存音源。" }
             }
         }
         AlertDialog(onDismissRequest={if(!saving)pending=null},title={Text("确认导入音源")},
             text={Column(Modifier.heightIn(max=386.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                Text(items.take(5).joinToString("、") { it.name }+(if(items.size>5)" 等 ${items.size} 个音源" else ""))
-                Text("可先保存为停用。要播放时，只授权你信任且有权使用的域名；脚本不能访问本地文件或未授权地址。")
-                if(allowed.isNotBlank())Text("下方为脚本文本中的候选域名。请删除不信任的域名再授权。",color=colors.textSecondary)
-                OutlinedTextField(allowed,{if(it.length<=4000)allowed=it},label={
-                    Text("HTTPS 域名（用逗号或换行分隔）")
-                },leadingIcon={Icon(Icons.Rounded.Link,null)},maxLines=4)
+                summaries.forEach { Text(it) }
+                Text("启用后脚本会通过本机网络读取音源服务，不能访问本地文件。")
             }},
             confirmButton={FlowRow(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                 TextButton({commit(activate=false)},enabled=!saving){Text("先保存为停用")}
-                TextButton({commit(activate=true)},enabled=!saving && allowed.isNotBlank()){Text("导入并启用")}
+                TextButton({commit(activate=true)},enabled=!saving){Text("导入并启用")}
             }},
             dismissButton={TextButton({pending=null},enabled=!saving){Text("取消")}}
         )
-    }
-    editing?.let { source ->
-        val hints=remember(source){DesktopSourceLibrary.suggestHosts(listOf(PendingSource(source.name,"",source.code)))}
-        AlertDialog(onDismissRequest={if(!saving)editing=null},title={Text("配置音源权限")},
-            text={Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                Text(source.name,maxLines=1,overflow=TextOverflow.Ellipsis)
-                Text("只允许主动批准的 HTTPS 域名。候选仅来自脚本文本，不代表已验证。")
-                if(hints.isNotEmpty()) TextButton({editHosts=hints.joinToString(", ")}) {Text("填入候选域名")}
-                OutlinedTextField(editHosts,{if(it.length<=4000)editHosts=it},Modifier.fillMaxWidth(),
-                    label={Text("域名，用逗号分开")},maxLines=4)
-            }},
-            confirmButton={TextButton({
-                val value=editHosts
-                scope.launch {
-                    saving=true
-                    val result=withContext(Dispatchers.IO) {runCatching {
-                        library.configure(source.script.id,DesktopSourceLibrary.parseHosts(value),true)
-                    }}
-                    saving=false
-                    result.onSuccess {editing=null;message="已保存授权并启用音源。"}
-                        .onFailure {message=it.message ?: "无法保存此权限。"}
-                }
-            },enabled=!saving && editHosts.isNotBlank()){Text("授权并启用")}},
-            dismissButton={TextButton({editing=null},enabled=!saving){Text("取消")}})
     }
     removing?.let { entry ->
         AlertDialog(onDismissRequest={removing=null},title={Text("移除音源？")},

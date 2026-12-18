@@ -4,6 +4,8 @@ import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.*
@@ -23,15 +25,16 @@ class DesktopScriptRuntimeTest {
         lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:'music', actions:['musicUrl'], qualitys:[$qualities]}}});
     """.trimIndent(), hosts)
 
-    @Test fun networkDenialAndUnapprovedHostAreNotReportedAsNoSong() = runBlocking {
+    @Test fun networkTimeoutAndBadReturnsAreNotReportedAsNoSong() = runBlocking {
         val outcomes=linkedSetOf<DesktopSourceFailure>()
+        val requested=mutableListOf<String>()
         val bridge=ScriptRequest { _,address,options ->
-            assertEquals(url,address)
-            assertTrue(boundedDesktopScriptTimeout(options) in 1..10_000)
+            requested.add(address)
+            assertTrue(boundedDesktopScriptTimeout(options) in 1..30_000)
             throw java.net.SocketTimeoutException()
         }
-        val bad=js("未授权音频域", "return 'https://unapproved.synthetic.example/a';")
-        val deniedApi=js("未授权脚本域", """
+        val bad=js("无效返回", "return 'not-a-url';")
+        val deniedApi=js("脚本请求超时", """
             return new Promise(function(ok,fail){
                 lx.request('https://unapproved.synthetic.example/a',{},function(err){fail(err);});
             });
@@ -42,10 +45,41 @@ class DesktopScriptRuntimeTest {
         val fallback=DesktopSourceFallback(DesktopScriptRuntime(bridge))
         assertNull(fallback.firstPlayable(track,AudioQuality.FLAC,listOf(bad,deniedApi,slow),
             onFailure={outcomes.add(it)}) { it })
-        assertTrue(DesktopSourceFailure.AUTHORIZATION in outcomes)
-        assertTrue(DesktopSourceFailure.MEDIA_PERMISSION in outcomes)
         assertTrue(DesktopSourceFailure.TIMEOUT in outcomes)
         assertFalse(DesktopSourceFailure.UNSUPPORTED in outcomes)
+        assertTrue("https://unapproved.synthetic.example/a" in requested)
+    }
+
+    @Test fun arbitraryHttpQueryAndPortSourceRequestsAndMusicUrlsStayAllowed() = runBlocking {
+        val requests=mutableListOf<String>()
+        val bridge=ScriptRequest { _,address,options ->
+            requests.add(address)
+            val headers=options["headers"] as? JsonObject
+            assertEquals("token-value",(headers?.get("X-Token") as? JsonPrimitive)?.content)
+            assertEquals("custom",(headers?.get("User-Agent") as? JsonPrimitive)?.content)
+            buildJsonObject {
+                put("statusCode",200);put("statusMessage","OK");put("binary",false);put("body","ok")
+                put("headers",buildJsonObject {});put("finalUrl",address)
+            }
+        }
+        val script=DesktopScript("任意网络音源","""
+            /** @name 任意网络音源 */
+            lx.on(lx.EVENT_NAMES.request,function(o) {
+                return new Promise(function(ok,fail){
+                    lx.request('http://api.synthetic.example:8080/lookup?q=1',
+                        {headers:{'X-Token':'token-value','User-Agent':'custom'}},function(err,reply,body){
+                        if(err || reply.statusCode!==200 || body!=='ok') fail(new Error('script request failed'));
+                        else ok('http://cdn.synthetic.example:9000/audio.flac?sign=abc');
+                    });
+                });
+            });
+            lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:'music',actions:['musicUrl'],qualitys:['flac']}}});
+        """.trimIndent(),emptySet())
+        val candidate=DesktopSourceFallback(DesktopScriptRuntime(bridge))
+            .firstPlayable(track,AudioQuality.FLAC,listOf(script)){it}
+        assertNotNull(candidate)
+        assertEquals("http://cdn.synthetic.example:9000/audio.flac?sign=abc",candidate.uri.toString())
+        assertEquals(listOf("http://api.synthetic.example:8080/lookup?q=1"),requests)
     }
 
     @Test fun immediateStartupNetworkCannotConsumeTheSongRequestBudget() = runBlocking {
@@ -72,7 +106,7 @@ class DesktopScriptRuntimeTest {
         assertEquals(listOf("$url?step=song"),calls)
     }
 
-    @Test fun slowReadySourceIsReusedAcrossSongsAndInvalidatedAfterPermissionChange() = runBlocking {
+    @Test fun slowReadySourceIsReusedAcrossSongsAndReinitializesAfterInvalidate() = runBlocking {
         val calls=mutableListOf<String>()
         val threads=linkedSetOf<Long>()
         val source=DesktopScript("慢初始化隔离验证","""
@@ -109,9 +143,8 @@ class DesktopScriptRuntimeTest {
             assertEquals(listOf("$url?boot=1","$url?song=fixture-0123","$url?song=second-0123"),calls)
             assertEquals(1,threads.size)
             resolver.invalidateReady()
-            assertNull(resolver.firstPlayable(next,AudioQuality.FLAC,listOf(source.copy(hosts=emptySet()))){it})
-            assertEquals(3,calls.size)
             assertEquals(url,resolver.firstPlayable(next,AudioQuality.FLAC,listOf(source)){it}?.uri.toString())
+            assertEquals(listOf("$url?boot=1","$url?song=fixture-0123","$url?song=second-0123","$url?boot=1","$url?song=second-0123"),calls)
             assertEquals(2,calls.count { it.endsWith("?boot=1") })
         } finally {resolver.closeReady()}
     }
@@ -159,7 +192,7 @@ class DesktopScriptRuntimeTest {
         assertEquals(AudioQuality.Q320K,candidate?.quality)
     }
 
-    @Test fun bridgeTimerAndCryptoAndNoUnapprovedHost() = runBlocking {
+    @Test fun bridgeTimerAndCryptoAndSandboxIsolation() = runBlocking {
         val mockRequests = mutableListOf<String>()
         val bridge = ScriptRequest { _, requestUrl, _ ->
             mockRequests += requestUrl
@@ -168,7 +201,7 @@ class DesktopScriptRuntimeTest {
                 put("headers", buildJsonObject {});put("finalUrl",requestUrl)
             }
         }
-        val malicious = js("没授权","return 'https://audio.synthetic.example.invalid/x';")
+        val malicious = js("无效地址","return 'file:///not-allowed';")
         val good = js("静态测试", """
             if (typeof require !== 'undefined' || typeof process !== 'undefined') throw Error('unexpected access');
             if (lx.utils.crypto.md5('local-test').length !== 32) throw Error('crypto shim');
@@ -183,7 +216,7 @@ class DesktopScriptRuntimeTest {
         assertEquals(listOf(url),mockRequests)
     }
 
-    @Test fun successDoesNotRunSecondScriptAndPrivateAddressesDenied() = runBlocking {
+    @Test fun successDoesNotRunSecondScriptAndLegacyHelpersStillRejectPrivateAddresses() = runBlocking {
         val one = js("一号","return '$url';")
         val two = js("二号","lx.request('$url',{},function(){}); throw Error('should not be asked');")
         var requests=0
@@ -194,5 +227,11 @@ class DesktopScriptRuntimeTest {
         assertNull(permittedSourceUri("https://192.0.2.44/a",setOf("192.0.2.44")))
         assertNull(permittedSourceUri("https://hello:secret@audio.synthetic.example/a",hosts))
         assertNull(permittedSourceUri("http://audio.synthetic.example/a",hosts))
+        assertEquals("http://audio.synthetic.example:8080/a?token=1",
+            validHttpUri("http://audio.synthetic.example:8080/a?token=1")?.toString())
+        assertEquals("https://unapproved.synthetic.example/a",validHttpUri("https://unapproved.synthetic.example/a")?.toString())
+        assertNull(validHttpUri("file:///tmp/a"))
+        assertNull(validHttpUri("https://example.test/"+"a".repeat(4096)))
+        assertNull(validHttpUri("https://"))
     }
 }

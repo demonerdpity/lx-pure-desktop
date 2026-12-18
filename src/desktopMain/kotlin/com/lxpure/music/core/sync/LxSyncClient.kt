@@ -73,7 +73,8 @@ internal data class LxSyncDevice(
 
 internal class LxSyncClient(
     private val allowInsecureLoopbackForTests: Boolean = false,
-    private val http: OkHttpClient = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
+    private val http: OkHttpClient = OkHttpClient.Builder()
+        .proxySelector(com.lxpure.music.core.userapi.desktopSystemProxySelector)
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)

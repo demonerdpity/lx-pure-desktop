@@ -68,7 +68,12 @@ class MobileKuwoAndroidParityTest {
         assertNull(transport.read("https://www.kuwo.cn.example/openapi/v1/www/lyric/getlyric?musicId=123&httpsStatus=1"))
         assertTrue(MobilePublicKuwoProvider(transport).getLyric("123").isEmpty)
         assertEquals(1,attempts)
-        assertNull(MobilePublicKuwoProvider.normalizeCover("https://bad.example/star/cover.jpg"))
+        assertEquals("https://bad.example/star/cover.jpg",MobilePublicKuwoProvider.normalizeCover("https://bad.example/star/cover.jpg"))
+        assertEquals("https://cdn.synthetic.example/cover.jpg?x=1",MobilePublicKuwoProvider.normalizeCover("http://cdn.synthetic.example/cover.jpg?x=1"))
+        assertEquals("https://img2.kuwo.cn/other/cover.png",MobilePublicKuwoProvider.normalizeCover("//img2.kuwo.cn/other/cover.png"))
+        assertEquals("https://img1.kuwo.cn/star/albumcover/500/abc.jpg",MobilePublicKuwoProvider.normalizeCover("120/abc.jpg"))
+        assertEquals("https://img1.kuwo.cn/star/albumcover/abc.jpg",MobilePublicKuwoProvider.normalizeCover("abc.jpg"))
+        assertNull(MobilePublicKuwoProvider.normalizeCover("ftp://bad.example/cover.jpg"))
         assertNull(recognizePlaylistShare("https://www.kuwo.cn/playlist_detail/23?pid=24"))
         assertNull(recognizePlaylistShare("https://www.kuwo.cn/artist/23?id=24"))
     }

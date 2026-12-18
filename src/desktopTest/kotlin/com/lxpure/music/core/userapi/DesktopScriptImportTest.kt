@@ -16,49 +16,55 @@ class DesktopScriptImportTest {
         assertFailsWith<DesktopScriptImportFailure>{parseWindowsManualSourceProxy(raw,"https://127.0.0.1:81","")}
     }
 
-    @Test fun systemProxyCanOnlyReceiveUnambiguousGitHubRawRoutes() {
+    @Test fun systemProxyAppliesToEveryValidHttpLinkAndConnectDenialsStayReadable() {
         val origin="https://raw.githubusercontent.com/example/sources/main/track/latest.js"
         val mirror="https://gh-proxy.org/raw.githubusercontent.com/example/sources/main/track/latest.js"
-        for(value in listOf(origin,mirror))
+        for(value in listOf(origin,mirror,origin+"?token=private","http://example.test:8080/source.js",
+            "https://cdn.synthetic.example/path/source.json?x=1"))
             assertTrue(desktopSystemProxyImportAllowed(java.net.URI(value)))
-        for(value in listOf(origin+"?token=private",mirror+"?token=private",mirror.replace("/main/","/%2e%2e/"),
-            mirror.replace("gh-proxy.org","static.other.example"),"https://raw.githubusercontent.com/",
-            "https://raw.githubusercontent.com.example.test/example/sources/main/latest.js"))
+        for(value in listOf("file:///tmp/source.js","ftp://example.test/source.js"))
             assertFalse(desktopSystemProxyImportAllowed(java.net.URI(value)))
         assertTrue(desktopProxyConnectDenial(java.io.IOException("Unexpected response code for CONNECT: 403"))!!.contains("HTTP 403"))
         assertTrue(desktopProxyConnectDenial(java.io.IOException("Failed to authenticate with proxy"))!!.contains("HTTP 407"))
         assertNull(desktopProxyConnectDenial(java.io.IOException("Unrelated text")))
     }
 
-    @Test fun systemProxyRedirectCannotSilentlyChangeIntoAnUnapprovedDirectRoute() {
+    @Test fun systemProxyRedirectMayFollowAnyValidHttpTarget() {
         val mirror="https://gh-proxy.org/raw.githubusercontent.com/example/sources/main/source.js"
+        val other="https://other.synthetic.example/script.js"
         var calls=0
-        assertFailsWith<DesktopScriptImportFailure> {
-            receiveDesktopScriptLink(mirror) {
-                calls++
-                DesktopScriptResponse.Redirect("https://other.synthetic.example/script.js",true)
-            }
+        val fetched=receiveDesktopScriptLink(mirror) {
+            calls++
+            if(calls==1) DesktopScriptResponse.Redirect(other,true)
+            else DesktopScriptResponse.Document("redirected script")
         }
-        assertEquals(1,calls)
+        assertEquals("redirected script",fetched.text)
+        assertEquals(other,fetched.origin.toString())
+        assertEquals(2,calls)
     }
 
-    @Test fun userChosenProxyShapeAndOfficialGithubRawAreDistinctAndValidated() {
+    @Test fun userChosenAddressAcceptsOrdinaryHttpLinksAndConvertsGithubBlob() {
         val explicit="https://proxy.synthetic.example/raw.githubusercontent.com/example/sources/main/track/latest.js"
         assertEquals(explicit,desktopScriptImportAddress(explicit).toString())
         assertEquals("https://raw.githubusercontent.com/example/sources/main/track/latest.js",
             desktopScriptImportAddress("https://github.com/example/sources/blob/main/track/latest.js").toString())
-        listOf("file:///tmp/source.js","http://github.com/example/source.js",
+        for(value in listOf("http://github.com/example/source.js","http://example.test:8080/script.js?v=1",
             "https://127.0.0.1/fixture.js","https://github.com:8443/fixture.js",
-            "https://user:password@github.com/fixture.js","https://github.com/example/sources/blob/main/%2e%2e/fixture.js")
+            "https://user:password@github.com/fixture.js","https://cdn.synthetic.example/a/b?x=1"))
+            assertEquals(value,desktopScriptImportAddress(value).toString())
+        listOf("file:///tmp/source.js","ftp://example.test/source.js",
+            "https://example.test/"+"a".repeat(4096),
+            "https://github.com/example/sources/blob/main/%2e%2e/fixture.js")
             .forEach {assertFailsWith<DesktopScriptImportFailure> {desktopScriptImportAddress(it)}}
     }
 
     @Test fun redirectsAccessDenialsHtmlAndOversizedBodiesCannotTurnIntoSourceCode() {
-        listOf(206,302,401,403,404,429).forEach {code->
+        listOf(302,401,403,404,429).forEach {code->
             assertFailsWith<DesktopScriptImportFailure> {
                 validateDesktopScriptDocument(code,"text/plain",4){ error("HTTP errors must not even be read") }
             }
         }
+        assertEquals("partial",validateDesktopScriptDocument(206,"application/javascript",7){"partial".toByteArray()})
         assertFailsWith<DesktopScriptImportFailure> {
             validateDesktopScriptDocument(200,"text/html; charset=utf-8",12){"<!doctype html>".encodeToByteArray()}
         }
@@ -69,6 +75,12 @@ class DesktopScriptImportTest {
         }
         assertFailsWith<DesktopScriptImportFailure> {
             validateDesktopScriptDocument(200,"text/plain",1){byteArrayOf(0xc0.toByte())}
+        }
+        assertFailsWith<DesktopScriptImportFailure> {
+            validateDesktopScriptDocument(200,"text/plain",0){byteArrayOf()}
+        }
+        assertFailsWith<DesktopScriptImportFailure> {
+            validateDesktopScriptDocument(200,"text/plain",13){"  <!doctype>".encodeToByteArray()}
         }
     }
 
@@ -97,19 +109,24 @@ class DesktopScriptImportTest {
         } finally {room.toFile().deleteRecursively()}
     }
 
-    @Test fun redirectsAreBoundedAndNeverReachLocalTargetsOrSendCredentials() {
+    @Test fun redirectsFollowAnyValidHttpTargetAndAreBounded() {
         listOf("https://127.0.0.1/a.js","http://cdn.synthetic.example/a.js",
             "https://user:secret@cdn.synthetic.example/a.js","https://cdn.synthetic.example:8080/a.js")
-            .forEach {destination->
-                var calls=0
-                assertFailsWith<DesktopScriptImportFailure>{
-                    receiveDesktopScriptLink("https://src.synthetic.example/source.js"){
-                        calls++
-                        DesktopScriptResponse.Redirect(destination)
-                    }
+            .forEachIndexed { index,destination->
+                val hops=mutableListOf<String>()
+                val fetched=receiveDesktopScriptLink("https://src.synthetic.example/source.js"){url->
+                    hops+=url.toString()
+                    if(hops.size==1) DesktopScriptResponse.Redirect(destination)
+                    else DesktopScriptResponse.Document("ok-$index")
                 }
-                assertEquals(1,calls)
+                assertEquals("ok-$index",fetched.text)
+                assertEquals(listOf("https://src.synthetic.example/source.js",destination),hops)
             }
+        assertFailsWith<DesktopScriptImportFailure>{
+            receiveDesktopScriptLink("https://src.synthetic.example/source.js"){
+                DesktopScriptResponse.Redirect("file:///tmp/a.js")
+            }
+        }
         assertFailsWith<UnknownHostException> {
             DesktopSourceHttp.requirePublicSourceAddresses(
                 listOf(InetAddress.getByAddress(byteArrayOf(8,8,8,8)),InetAddress.getLoopbackAddress()))
@@ -120,7 +137,7 @@ class DesktopScriptImportTest {
                 DesktopScriptResponse.Redirect("/hop-"+(++calls)+".js")
             }
         }
-        assertEquals(4,calls)
+        assertEquals(8,calls)
     }
 
     @Test fun githubMirrorFallbackIsOnlyForAnUnreachableRouteToTheSamePublicFile() {
@@ -149,7 +166,7 @@ class DesktopScriptImportTest {
         }
     }
 
-    @Test fun validImportedSourceCanBeSavedDisabledAndCannotRunUntilExplicitlyAuthorized() {
+    @Test fun validImportedSourceCanBeEnabledWithoutAnyHostList() {
         val room=Files.createTempDirectory("lx-safe-source-import")
         try {
             val code="\uFEFF/** @name 合成导入夹具 */\nconst declared='https://audio.synthetic.example/fixture'; lx.send(lx.EVENT_NAMES.inited,{sources:{}});"
@@ -163,7 +180,15 @@ class DesktopScriptImportTest {
             val item=saved.sources.value.single()
             assertFalse(item.enabled)
             assertTrue(item.hosts.isEmpty())
-            assertFailsWith<IllegalArgumentException> {saved.enabled(item.script.id,true)}
+            assertEquals(0,library.import(pending,emptySet(),activate=true))
+            val enabled=DesktopSourceLibrary(room).sources.value.single()
+            assertTrue(enabled.enabled)
+            assertTrue(enabled.hosts.isEmpty())
+            assertEquals(listOf("合成导入夹具"),DesktopSourceLibrary(room).active().map{it.name})
+            saved.enabled(item.script.id,true)
+            assertTrue(saved.active().any{it.id==item.script.id})
+            saved.enabled(item.script.id,false)
+            assertTrue(saved.active().none{it.id==item.script.id})
             saved.configure(item.script.id,setOf("audio.synthetic.example"),true)
             assertEquals(setOf("audio.synthetic.example"),saved.active().single().hosts)
             assertEquals(0,saved.import(pending,emptySet(),activate=false))

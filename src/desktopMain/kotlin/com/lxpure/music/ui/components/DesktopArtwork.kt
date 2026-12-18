@@ -4,7 +4,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import com.lxpure.music.core.userapi.DesktopSourceHttp
-import com.lxpure.music.core.userapi.permittedSourceUri
+import com.lxpure.music.core.userapi.validHttpUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -22,9 +22,18 @@ import javax.imageio.stream.MemoryCacheImageInputStream
 internal fun interface ArtworkAccess { suspend fun image(uri:String,thumbnail:Boolean):ImageBitmap? }
 internal val LocalDesktopArtwork=staticCompositionLocalOf<ArtworkAccess?> {null}
 
-/** Only known catalogue CDNs and user-approved hosts can supply images.
- * Only public catalogue URLs without an authorization query can use the private disk cache.
- */
+/** Local audio files and ordinary http/https cover URLs can supply images. */
+internal fun optimizeArtworkUrl(uri:String,thumbnail:Boolean):String {
+    var url=uri
+    if(url.contains("music.126.net",ignoreCase=true) && !url.contains("param=")) {
+        val size=if(thumbnail) "240y240" else "640y640"
+        url+=(if('?' in url) "&" else "?")+"param=$size"
+    }
+    if(thumbnail && url.contains("y.gtimg.cn",ignoreCase=true))
+        url=url.replace("T002R500x500M000","T002R300x300M000")
+    return url
+}
+
 internal class DesktopArtworkCache(private val domains:Set<String>,
     private val publicDomains:Set<String> = emptySet(),private val publicTransport:okhttp3.OkHttpClient?=null,
     private val localFile:(String)->Path?={null}):ArtworkAccess {
@@ -34,12 +43,13 @@ internal class DesktopArtworkCache(private val domains:Set<String>,
     private var epoch=0L
     fun estimatedCacheBytes():Int=synchronized(cache){cachedBytes}
     fun clearCache()=synchronized(cache){epoch++;cache.clear();cachedBytes=0}
-    private val loading=Semaphore(2)
+    private val loading=Semaphore(6)
     override suspend fun image(uri:String, thumbnail:Boolean):ImageBitmap? {
         val keyLocal=uri.takeIf{it.matches(Regex("local-audio:local_[a-f0-9]{20}"))}?.removePrefix("local-audio:")
         val local=keyLocal?.let(localFile)
-        if(keyLocal!=null && local==null || keyLocal==null && permittedSourceUri(uri,domains)==null)return null
-        val key=Key(uri,if(thumbnail) 144 else 520)
+        if(keyLocal!=null && local==null || keyLocal==null && validHttpUri(uri)==null)return null
+        val remoteUrl=if(keyLocal==null) optimizeArtworkUrl(uri,thumbnail) else uri
+        val key=Key(remoteUrl,if(thumbnail) 144 else 520)
         synchronized(cache){cache[key]?.let{return it}}
         return loading.withPermit {
             val requestedEpoch=synchronized(cache) {
@@ -48,7 +58,7 @@ internal class DesktopArtworkCache(private val domains:Set<String>,
             }
             val image=withContext(Dispatchers.IO) {
                 val bytes=(if(local!=null)LocalMusicTags.cover(local,local.extension)
-                    else DesktopSourceHttp.readApprovedImage(uri,domains,publicDomains,publicTransport))?:return@withContext null
+                    else DesktopSourceHttp.readApprovedImage(remoteUrl,emptySet(),publicDomains,publicTransport))?:return@withContext null
                 runCatching { decodeThumbnail(bytes,key.pixels) }.getOrNull()
             } ?: return@withPermit null
             synchronized(cache) {
@@ -56,7 +66,7 @@ internal class DesktopArtworkCache(private val domains:Set<String>,
                 if(requestedEpoch!=epoch) return@withPermit image
                 cache[key]=image
                 cachedBytes+=image.width*image.height*4
-                while(cachedBytes>13_000_000 || cache.size>26) {
+                while(cachedBytes>32_000_000 || cache.size>64) {
                     val first=cache.entries.iterator()
                     val old=first.next().value
                     cachedBytes-=old.width*old.height*4
@@ -68,7 +78,7 @@ internal class DesktopArtworkCache(private val domains:Set<String>,
     }
     companion object {
         internal fun decodeThumbnail(raw:ByteArray,maxPx:Int):ImageBitmap? {
-            if(raw.size !in 12..2_000_000 || maxPx !in 48..1024) return null
+            if(raw.size !in 12..10_000_000 || maxPx !in 48..1024) return null
             if(raw.copyOfRange(0,4).decodeToString()=="RIFF" && raw.copyOfRange(8,12).decodeToString()=="WEBP") {
                 return runCatching {
                     Image.makeFromEncoded(raw).use { source ->

@@ -55,18 +55,15 @@ internal class DesktopScriptLinkImport(
     }
 }
 
-/** HTTPS text only. A GitHub source-view URL denotes the same public bytes as its raw view. */
+/** Any ordinary http/https link. A GitHub source-view URL denotes the same public bytes as its raw view. */
 internal fun desktopScriptImportAddress(raw:String):URI {
     val text=raw.trim()
-    if(text.length !in 1..2048 || text.any(Char::isISOControl)) {
-        throw DesktopScriptImportFailure("请输入有效的 HTTPS 脚本链接。")
-    }
-    val input=runCatching {URI(text)}.getOrNull()
-        ?:throw DesktopScriptImportFailure("请输入有效的 HTTPS 脚本链接。")
+    val input=validHttpUri(text)
+        ?:throw DesktopScriptImportFailure("请输入有效的 HTTP/HTTPS 脚本链接。")
     val host=input.host?.lowercase(Locale.ROOT)
-        ?:throw DesktopScriptImportFailure("请输入有效的 HTTPS 脚本链接。")
-    val target=permittedSourceUri(input.toString(),setOf(host))
-        ?:throw DesktopScriptImportFailure("只支持公网 HTTPS 链接，不允许账号、IP 或非标准端口。")
+        ?:throw DesktopScriptImportFailure("请输入有效的 HTTP/HTTPS 脚本链接。")
+    val target=validHttpUri(input.toString())
+        ?:throw DesktopScriptImportFailure("请输入有效的 HTTP/HTTPS 脚本链接。")
     if(host!="github.com") return target
     val visiblePath=input.rawPath.orEmpty().split('/').drop(1)
     if(visiblePath.size<5 || visiblePath[2]!="blob") return target
@@ -75,7 +72,8 @@ internal fun desktopScriptImportAddress(raw:String):URI {
         throw DesktopScriptImportFailure("此 GitHub 路径无法转换，请点击 Raw 后复制完整链接。")
     }
     val names=visiblePath.take(2)+visiblePath.drop(3)
-    return URI("https://raw.githubusercontent.com/"+names.joinToString("/"))
+    return validHttpUri("https://raw.githubusercontent.com/"+names.joinToString("/"))
+        ?:throw DesktopScriptImportFailure("此 GitHub 路径无法转换，请点击 Raw 后复制完整链接。")
 }
 
 private val mirrorSegment=Regex("[A-Za-z0-9_.@-]+")
@@ -91,16 +89,9 @@ internal fun desktopOfficialRawOrigin(mirror:URI):URI? {
     return URI("https://"+parts.joinToString("/"))
 }
 
-/** Never delegate arbitrary/user-controlled names or signed query strings to a system proxy. */
-internal fun desktopSystemProxyImportAllowed(url:URI):Boolean {
-    if(url.rawQuery!=null || url.rawUserInfo!=null || url.rawFragment!=null ||
-        !url.scheme.equals("https",true) || url.port !in setOf(-1,443)) return false
-    if(desktopOfficialRawOrigin(url)!=null) return true
-    return url.host.equals(GITHUB_RAW,ignoreCase=true) &&
-        url.rawPath.orEmpty().split('/').drop(1).let {parts->
-            parts.size>=4 && parts.all { it.matches(mirrorSegment) && it !in setOf(".","..") }
-        }
-}
+/** Every user-chosen script link and redirect follows the OS proxy. */
+internal fun desktopSystemProxyImportAllowed(url:URI):Boolean =
+    validHttpUri(url.toString())!=null
 
 internal fun desktopProxyConnectDenial(error:IOException):String? {
     // Exact error messages used by the checksum-pinned OkHttp 4.12.0 CONNECT tunnel.
@@ -119,19 +110,16 @@ internal fun receiveDesktopScriptLink(
     fun follow(first:URI):DesktopScriptDownload {
         val seen=mutableSetOf<URI>()
         var address=first
-        repeat(4) {
+        repeat(8) {
             if(!seen.add(address)) throw DesktopScriptImportFailure("音源链接循环跳转，已停止。")
             when(val fetched=retrieve(address)) {
                 is DesktopScriptResponse.Document -> return DesktopScriptDownload(fetched.text,address)
                 is DesktopScriptResponse.Redirect -> {
-                    val location=fetched.location?.takeIf { it.isNotBlank() && it.length<=2048 && it.none(Char::isISOControl) }
-                        ?:throw DesktopScriptImportFailure("网站没有提供有效的 HTTPS 跳转地址。")
+                    val location=fetched.location?.takeIf { it.isNotBlank() && it.length<=4096 && it.none(Char::isISOControl) }
+                        ?:throw DesktopScriptImportFailure("网站没有提供有效的 HTTP/HTTPS 跳转地址。")
                     val next=runCatching { address.resolve(URI(location)) }.getOrNull()
-                        ?:throw DesktopScriptImportFailure("网站没有提供有效的 HTTPS 跳转地址。")
-                    val candidate=desktopScriptImportAddress(next.toString())
-                    if(fetched.viaSystemProxy && !desktopSystemProxyImportAllowed(candidate))
-                        throw DesktopScriptImportFailure("系统代理返回的跳转不属于可验证的 GitHub 脚本地址，已停止。")
-                    address=candidate
+                        ?:throw DesktopScriptImportFailure("网站没有提供有效的 HTTP/HTTPS 跳转地址。")
+                    address=desktopScriptImportAddress(next.toString())
                 }
             }
         }
@@ -152,16 +140,16 @@ internal fun receiveDesktopScriptLink(
 internal fun validateDesktopScriptDocument(
     status:Int,declaredMime:String?,length:Long,body:()->ByteArray
 ):String {
-    if(status in 300..399) throw DesktopScriptImportFailure("网站未返回有效的 HTTPS 脚本跳转。")
+    if(status in 300..399) throw DesktopScriptImportFailure("网站未返回有效的脚本跳转。")
     if(status==401 || status==403 || status==429)
         throw DesktopScriptImportFailure("网站拒绝了请求（HTTP $status）。应用不会代登录、绕过限制或自动重试。")
-    if(status!=200) throw DesktopScriptImportFailure("网站未返回完整脚本（HTTP $status）。")
+    if(status !in 200..299) throw DesktopScriptImportFailure("网站未返回完整脚本（HTTP $status）。")
     if(declaredMime?.lowercase(Locale.ROOT)?.let {it.startsWith("text/html") || it.startsWith("application/xhtml")}==true)
         throw DesktopScriptImportFailure("此地址返回网页，不是脚本。请输入原始脚本链接。")
     val max=LxScriptParser.MAX_BUNDLE_PAYLOAD_BYTES
-    if(length>max) throw DesktopScriptImportFailure("音源文件超过 4 MB 上限。")
+    if(length>max) throw DesktopScriptImportFailure("音源文件超过 8 MB 上限。")
     val raw=body()
-    if(raw.size !in 1..max) throw DesktopScriptImportFailure(if(raw.isEmpty())"链接没有返回内容。" else "音源文件超过 4 MB 上限。")
+    if(raw.size !in 1..max) throw DesktopScriptImportFailure(if(raw.isEmpty())"链接没有返回内容。" else "音源文件超过 8 MB 上限。")
     val text=try {raw.decodeToString(throwOnInvalidSequence=true).removePrefix("\uFEFF")}
         catch(_:Exception){throw DesktopScriptImportFailure("脚本不是有效的 UTF‑8 编码。")}
     if('\u0000' in text || text.trimStart().startsWith("<"))

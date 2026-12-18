@@ -24,21 +24,18 @@ internal class MobilePublicKuwoProvider(private val transport:MobilePublicTransp
     private val minfoRegex = Regex("level:(\\w+),bitrate:(\\d+),format:(\\w+),size:([\\w.]+)")
     companion object {
         internal fun validId(id:String)=id.matches(Regex("[1-9][0-9]{0,18}"))
-        /** The Android app accepts legacy clear-text images; Windows accepts only verified HTTPS hosts. */
+        /** The Android app accepts legacy clear-text and arbitrary cover image URLs. */
         internal fun normalizeCover(raw:String?):String? {
-            val value=raw?.trim()?.takeIf {it.length in 1..1500}?:return null
-            val url=when {
+            val value=raw?.trim()?.takeIf {it.isNotEmpty()}?:return null
+            val normalized=when {
                 value.startsWith("//") -> "https:$value"
                 value.startsWith("120/") -> "https://img1.kuwo.cn/star/albumcover/500/"+value.removePrefix("120/")
                 value.startsWith("http://",true) -> "https://"+value.substring(7)
                 !value.contains("://") -> "https://img1.kuwo.cn/star/albumcover/"+value.trimStart('/')
                 else -> value
-            }.toHttpUrlOrNull()?:return null
-            return url.takeIf{
-                it.isHttps && it.port==443 && it.username.isEmpty() && it.password.isEmpty() &&
-                    it.host.matches(Regex("(?:img[1-4]|kwimg[1-4])\\.kuwo\\.cn")) &&
-                    it.encodedPath.startsWith("/star/")
-            }?.toString()
+            }
+            val url=normalized.toHttpUrlOrNull()?:return null
+            return url.toString()
         }
         internal fun parseKuwoArtist(raw: String?): Pair<String, List<String>> {
             val decoded = FormatUtils.decodeHtml(raw)

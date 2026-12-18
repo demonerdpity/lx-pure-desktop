@@ -42,6 +42,22 @@ class DesktopSourceLibraryTest {
             assertEquals(listOf("选定音源"),lib.read(out).map { it.name })
         } finally {root.toFile().deleteRecursively()}
     }
+    @Test fun emptyHostImportsActivateAndEnableDirectlyWithoutHostWhitelist() {
+        val root=Files.createTempDirectory("lx-source-direct")
+        try {
+            val library=DesktopSourceLibrary(root)
+            val source=library.parse("/** @name 直接启用 */\nlx.send(lx.EVENT_NAMES.inited,{sources:{}});").single()
+            assertEquals(1,library.import(listOf(source),emptySet(),activate=true))
+            val saved=DesktopSourceLibrary(root).sources.value.single()
+            assertTrue(saved.enabled)
+            assertTrue(saved.hosts.isEmpty())
+            assertEquals(listOf("直接启用"),DesktopSourceLibrary(root).active().map{it.name})
+            library.enabled(saved.script.id,false)
+            assertTrue(DesktopSourceLibrary(root).active().isEmpty())
+            library.enabled(saved.script.id,true)
+            assertEquals(1,DesktopSourceLibrary(root).active().size)
+        } finally {root.toFile().deleteRecursively()}
+    }
     @Test fun rejectsRawIpWildcardAndPrivateDnsAnswers() {
         for (bad in listOf("*","*.synthetic.example","127.0.0.1","https://audio.example/path","localhost","audio.example:8080"))
             assertFails { DesktopSourceLibrary.parseHosts(bad) }
@@ -49,5 +65,9 @@ class DesktopSourceLibraryTest {
             assertFalse(DesktopSourceHttp.publicInternetAddress(InetAddress.getByName(address)),address)
         for (address in listOf("8.8.4.4","2606:4700::1111"))
             assertTrue(DesktopSourceHttp.publicInternetAddress(InetAddress.getByName(address)),address)
+        for (url in listOf("https://audio.example/a?token=1","http://audio.example:8080/a","https://127.0.0.1/a"))
+            assertNotNull(validHttpUri(url))
+        for (raw in listOf("file:///tmp/a","https://","https://audio.example/"+"a".repeat(4096)))
+            assertNull(validHttpUri(raw))
     }
 }

@@ -29,7 +29,7 @@ internal class DesktopSourceLibrary(profile: Path) {
     private val protection = DesktopProfileProtection(root)
     private val file = root.resolve("sources.v1.protected")
     val staged = privateRoot(root.resolve("staged-audio"))
-    private val maxStored = 12_750_000L  // JSON escaping can expand the source text.
+    private val maxStored = 32_000_000L  // JSON escaping can expand the source text.
     private val json = Json { ignoreUnknownKeys=true }
     private val state = MutableStateFlow(load())
     val sources = state.asStateFlow()
@@ -40,7 +40,7 @@ internal class DesktopSourceLibrary(profile: Path) {
                 .forEach { runCatching { Files.deleteIfExists(it) } }
         }
     }
-    fun active() = state.value.asSequence().filter { it.enabled && it.hosts.isNotEmpty() }.map { it.script }.toList()
+    fun active() = state.value.asSequence().filter { it.enabled }.map { it.script }.toList()
 
     fun read(path: Path): List<PendingSource> {
         require(Files.isRegularFile(path,NOFOLLOW_LINKS)) {"只接受本机 .js／音源包文件。"}
@@ -79,12 +79,12 @@ internal class DesktopSourceLibrary(profile: Path) {
         return PendingSource(meta.name.take(60),meta.version.take(24),normalized)
     }
 
-    @Synchronized fun import(items:List<PendingSource>,hosts:Set<String>,activate:Boolean=true,
+    @Synchronized fun import(items:List<PendingSource>,hosts:Set<String> = emptySet(),activate:Boolean=true,
         sourceUrl:String?=null):Int {
         val boundUrl=sourceUrl?.let {desktopScriptImportAddress(it).toASCIIString()}
         require(items.isNotEmpty() && items.size<=30) {"一次最多导入 30 个音源。"}
-        require((hosts.isNotEmpty() || !activate) && hosts.size<=24 && hosts.all(::admissibleHost)) {
-            "请明确授权音源能访问的 HTTPS 域名。"
+        require(hosts.size<=24 && hosts.all(::admissibleHost)) {
+            "请填写有效的 HTTPS 域名。"
         }
         val prior=state.value
         val prepared=items.map { first -> StoredSource(first.name,first.raw,hosts,activate,boundUrl) }
@@ -98,7 +98,7 @@ internal class DesktopSourceLibrary(profile: Path) {
             if(item.script.contentId !in hashes) item else item.copy(
                 sourceUrl=item.sourceUrl?:boundUrl,
                 enabled=item.enabled || activate,
-                hosts=if(activate && !item.enabled)hosts else item.hosts
+                hosts=if(activate && !item.enabled && hosts.isNotEmpty())hosts else item.hosts
             )
         }
         if(incoming.isNotEmpty() || rebound!=prior) save(rebound+incoming)
@@ -134,10 +134,7 @@ internal class DesktopSourceLibrary(profile: Path) {
     }
     @Synchronized fun enabled(id:String,active:Boolean) {
         save(state.value.map { source->
-            if(source.script.id!=id) source else {
-                require(!active || source.hosts.isNotEmpty()) {"请先配置这个音源的授权域名。"}
-                source.copy(enabled=active)
-            }
+            if(source.script.id!=id) source else source.copy(enabled=active)
         })
     }
     @Synchronized fun configure(id:String,hosts:Set<String>,activate:Boolean) {

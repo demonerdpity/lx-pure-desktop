@@ -7,7 +7,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.*
 
 class DesktopSourceHealthTest {
-    @Test fun usesOriginalMobileHealthOrderWithoutRunningDisabledOrUnapprovedScript()=runBlocking {
+    @Test fun usesOriginalMobileHealthOrderAndRunsAnyEnabledScriptWithoutHostWhitelist()=runBlocking {
         val searches=mutableListOf<Pair<MusicSource,String>>()
         var byteReads=0
         val code="""
@@ -36,9 +36,14 @@ class DesktopSourceHealthTest {
         assertEquals(listOf(MusicSource.WY to "海阔天空"),searches)
         assertEquals(1,byteReads)
         assertFailsWith<IllegalArgumentException>{health.test(fixture.copy(enabled=false))}
-        val denied=health.test(fixture.copy(hosts=setOf("other.example")))
-        assertNotNull(denied.warning)
-        assertEquals(1,byteReads)
+        val otherHosts=health.test(fixture.copy(hosts=setOf("other.example")))
+        assertNull(otherHosts.warning)
+        assertNotNull(otherHosts.latencyMs)
+        assertEquals(2,byteReads)
         assertEquals(2,searches.size)
+        val noHosts=health.test(fixture.copy(hosts=emptySet()))
+        assertNull(noHosts.warning)
+        assertEquals(3,byteReads)
+        assertEquals(3,searches.size)
     }
 }
