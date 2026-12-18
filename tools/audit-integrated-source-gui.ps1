@@ -179,14 +179,18 @@ try {
   Start-Sleep -Milliseconds 550
   if(-not [MouseAudit]::GetWindowRect($hwnd,[ref]$r)){throw 'Missing restored UI location'}
   Click-Captured 35 73
-  Click-Captured 246 74
-  [Windows.Forms.SendKeys]::SendWait('^a')
-  Set-Clipboard -Value $publicTitle
-  [Windows.Forms.SendKeys]::SendWait('^v')
-  [Windows.Forms.SendKeys]::SendWait('^a')
-  Set-Clipboard -Value 'NOT-COPIED-FROM-SEARCH-INPUT'
-  [Windows.Forms.SendKeys]::SendWait('^c')
-  if((Get-Clipboard -Raw).Trim() -ne $publicTitle){throw 'Search text was not proven before playback'}
+  $searchFocused=$false
+  foreach($y in @(74,87,104,59)){
+    Click-Captured 246 $y
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Set-Clipboard -Value $publicTitle
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Set-Clipboard -Value 'NOT-COPIED-FROM-SEARCH-INPUT'
+    [Windows.Forms.SendKeys]::SendWait('^c')
+    if((Get-Clipboard -Raw).Trim() -eq $publicTitle){$searchFocused=$true;break}
+  }
+  if(!$searchFocused){Save-AuditFrame 'integrated-unconfirmed-search-focus';throw 'Search text was not proven before playback'}
   Click-Captured 149 106
   Start-Sleep -Seconds 9
   Save-AuditFrame 'integrated-audited-track-before-play'
