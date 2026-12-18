@@ -27,7 +27,7 @@ import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
-/** Only HTTPS, no implicit proxy/redirect/cookies, and every address returned by DNS must be public. */
+/** HTTPS only, no implicit redirects/cookies. Direct routes and approved proxy origins are checked for public DNS. */
 internal object DesktopSourceHttp : ScriptRequest {
     private val scriptHttp = client(10_000,5_000,10_000)
     private val mediaHttp = client(25_000)
@@ -49,6 +49,21 @@ internal object DesktopSourceHttp : ScriptRequest {
         // origin addresses explicitly; the proxy endpoint itself is trusted OS configuration.
         requirePublicSourceAddresses(Dns.SYSTEM.lookup(target.host))
         return importHttp.newBuilder().proxy(systemProxy).dns(Dns.SYSTEM).build()
+    }
+
+    // Unlike script downloads this route can only be reached after the user approved this
+    // exact origin for this particular script. No proxy is applied to other HTTP clients.
+    private fun approvedWindowsSourceClient(base:OkHttpClient,target:URI,hosts:Set<String>):OkHttpClient {
+        check(permittedSourceUri(target.toASCIIString(),hosts)!=null) {"该音源未获准访问此 HTTPS 域名。"}
+        if(!com.sun.jna.Platform.isWindows()) return base
+        val selected=windowsManualSourceProxy(target) ?:
+            ProxySelector.getDefault()?.select(URI("https",target.host,null,null))?.firstOrNull() ?: Proxy.NO_PROXY
+        if(selected.type()==Proxy.Type.DIRECT)return base
+        if(selected.type()!=Proxy.Type.HTTP)throw IOException("系统代理类型不支持，音源未改用直连。")
+        // Match link import: validate the public destination *before* involving the
+        // OS-configured proxy. Proxy DNS is trusted only for that exact TLS authority.
+        requirePublicSourceAddresses(Dns.SYSTEM.lookup(target.host))
+        return base.newBuilder().proxy(selected).dns(Dns.SYSTEM).build()
     }
 
     private const val MAX_BODY = 135_000L
@@ -93,8 +108,10 @@ internal object DesktopSourceHttp : ScriptRequest {
     private fun JsonElement?.content() = (this as? JsonPrimitive)?.contentOrNull
     private val permittedHeaders = setOf("accept","accept-language","content-type","user-agent","referer","origin",
         "authorization","cookie","x-api-key","x-requested-with")
-    override fun request(source:DesktopScript,url:String,options:JsonObject):JsonObject =
-        requestWithTransport(source,url,options,scriptHttp)
+    override fun request(source:DesktopScript,url:String,options:JsonObject):JsonObject {
+        val target=permittedSourceUri(url,source.hosts)?:error("该音源未获准访问此 HTTPS 域名。")
+        return requestWithTransport(source,url,options,approvedWindowsSourceClient(scriptHttp,target,source.hosts))
+    }
 
     /** Production always supplies the HTTPS/public-DNS client. Only tests inject transport. */
     internal fun requestWithTransport(source:DesktopScript,url:String,options:JsonObject,transport:OkHttpClient):JsonObject {
@@ -292,7 +309,7 @@ internal object DesktopSourceHttp : ScriptRequest {
             val req=Request.Builder().url(target.toString().toHttpUrl()).get()
                 .header("Range","bytes=0-511").header("Accept-Encoding","identity").build()
             try {
-                seekableHttp.newCall(req).awaitExternalProbe().use { reply ->
+                approvedWindowsSourceClient(seekableHttp,target,candidate.source.hosts).newCall(req).awaitExternalProbe().use { reply ->
                     if(reply.code !in setOf(200,206) || reply.header("Content-Encoding")?.lowercase() !in setOf(null,"identity"))
                         return@use false
                     if(reply.code==206 && reply.header("Content-Range")?.startsWith("bytes 0-")!=true)return@use false
@@ -312,7 +329,17 @@ internal object DesktopSourceHttp : ScriptRequest {
         }
 
     suspend fun range(candidate:ScriptCandidate,cache:DesktopAudioRangeCache?=null):DesktopAudioRanges? =
-        rangeApprovedAudio(candidate.uri,candidate.source.hosts,cache,candidate.source.contentId+":"+candidate.quality.lxType)
+        sourceRange(candidate,cache)
+
+    private suspend fun sourceRange(candidate:ScriptCandidate,cache:DesktopAudioRangeCache?):DesktopAudioRanges? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val uri=permittedSourceUri(candidate.uri.toASCIIString(),candidate.source.hosts)?:return@withContext null
+            val client=try {approvedWindowsSourceClient(seekableHttp,uri,candidate.source.hosts)}
+                catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
+                catch(_:Exception){return@withContext null}
+            DesktopAudioRanges.probe(client,uri.toString().toHttpUrl(),cache,
+                candidate.source.contentId+":"+candidate.quality.lxType)
+        }
 
     suspend fun rangeApprovedAudio(input:URI,hosts:Set<String>,cache:DesktopAudioRangeCache?=null,
         partition:String=""):DesktopAudioRanges? {
@@ -322,7 +349,14 @@ internal object DesktopSourceHttp : ScriptRequest {
 
     /** Private bounded staging. Selecting another song cancels the HTTP call and any partial file. */
     suspend fun stage(candidate:ScriptCandidate,directory:Path,onBytes:((Long,Long?)->Unit)?=null):Path? =
-        stageApprovedAudio(candidate.uri,candidate.source.hosts,directory,onBytes)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val uri=permittedSourceUri(candidate.uri.toASCIIString(),candidate.source.hosts)?:return@withContext null
+            val client=try {approvedWindowsSourceClient(mediaHttp,uri,candidate.source.hosts)}
+                catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
+                catch(_:Exception){return@withContext null}
+            val request=Request.Builder().url(uri.toString().toHttpUrl()).get().build()
+            receiveAuthorizedAudio(client.newCall(request),directory,onBytes)
+        }
 
     suspend fun stageApprovedAudio(input:URI,hosts:Set<String>,directory:Path,onBytes:((Long,Long?)->Unit)?=null):Path? {
         val target=permittedSourceUri(input.toASCIIString(),hosts) ?: return null

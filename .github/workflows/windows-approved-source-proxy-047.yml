@@ -1,0 +1,49 @@
+name: Internal Windows playback-proxy differential
+on:
+  push:
+    branches: ['ci/approved-source-proxy-047']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-2025
+    timeout-minutes: 26
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/approved-source-proxy-047'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Build pinned native code
+        run: ./tools/build-native-windows.ps1
+        shell: pwsh
+      - name: Playback and synchronization regressions
+        run: ./tools/verify-windows-sync.ps1
+        shell: pwsh
+      - name: Build a disposable installer, not for publication
+        shell: pwsh
+        run: |
+          $wix='C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          if(Test-Path $wix) {$env:PATH="$wix;$env:PATH"}
+          gradle --no-daemon --console=plain createDistributable
+          if($LASTEXITCODE) {exit $LASTEXITCODE}
+          & ./tools/windows-preview-jpackage/package-options.ps1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50080027821
+          artifact-ids: 17129716772
+          skip-decompress: true
+          digest-mismatch: error
+          path: build/known-046
+      - name: Prove real installed script API, range probe and playback use the same Windows proxy without downgrade
+        shell: pwsh
+        run: ./tools/verify-installed-source-proxy-ab.ps1

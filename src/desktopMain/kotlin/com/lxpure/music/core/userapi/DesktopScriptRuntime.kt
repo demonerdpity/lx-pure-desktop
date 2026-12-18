@@ -185,7 +185,11 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                                 }
                             } catch(cancel:CancellationException) {throw cancel}
                             catch(_:InterruptedIOException) {requestError=DesktopSourceFailure.TIMEOUT;null}
-                            catch(_:IOException) {requestError=DesktopSourceFailure.NETWORK;null}
+                            catch(error:IOException) {
+                                requestError=if(desktopProxyConnectDenial(error)!=null)DesktopSourceFailure.SERVICE_DENIED
+                                    else DesktopSourceFailure.NETWORK
+                                null
+                            }
                             catch(_:Exception) {requestError=DesktopSourceFailure.SCRIPT;null}
                             if(phase!=ScriptPhase.OptionalAfterInit) requestError?.let(diagnose)
                             call("response", buildJsonObject {
