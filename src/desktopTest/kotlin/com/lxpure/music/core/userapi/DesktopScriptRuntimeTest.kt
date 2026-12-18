@@ -25,18 +25,25 @@ class DesktopScriptRuntimeTest {
 
     @Test fun networkDenialAndUnapprovedHostAreNotReportedAsNoSong() = runBlocking {
         val outcomes=linkedSetOf<DesktopSourceFailure>()
-        val bridge=ScriptRequest { _,_,options ->
+        val bridge=ScriptRequest { _,address,options ->
+            assertEquals(url,address)
             assertTrue(boundedDesktopScriptTimeout(options) in 1..10_000)
             throw java.net.SocketTimeoutException()
         }
-        val bad=js("未授权", "return 'https://unapproved.synthetic.example/a';")
+        val bad=js("未授权音频域", "return 'https://unapproved.synthetic.example/a';")
+        val deniedApi=js("未授权脚本域", """
+            return new Promise(function(ok,fail){
+                lx.request('https://unapproved.synthetic.example/a',{},function(err){fail(err);});
+            });
+        """.trimIndent())
         val slow=js("慢请求","""
             return new Promise(function(ok,fail){lx.request('$url',{timeout:8000},function(err){fail(err);});});
         """.trimIndent())
         val fallback=DesktopSourceFallback(DesktopScriptRuntime(bridge))
-        assertNull(fallback.firstPlayable(track,AudioQuality.FLAC,listOf(bad,slow),
+        assertNull(fallback.firstPlayable(track,AudioQuality.FLAC,listOf(bad,deniedApi,slow),
             onFailure={outcomes.add(it)}) { it })
         assertTrue(DesktopSourceFailure.AUTHORIZATION in outcomes)
+        assertTrue(DesktopSourceFailure.MEDIA_PERMISSION in outcomes)
         assertTrue(DesktopSourceFailure.TIMEOUT in outcomes)
         assertFalse(DesktopSourceFailure.UNSUPPORTED in outcomes)
     }
