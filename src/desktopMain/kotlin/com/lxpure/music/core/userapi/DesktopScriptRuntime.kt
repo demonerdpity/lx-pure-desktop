@@ -256,13 +256,13 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
             val url=reply["result"].obj()?.get("data").obj()?.get("url").atom()
                 ?:return null.also{diagnose(DesktopSourceFailure.UNSUPPORTED)}
             permittedSourceUri(url,source.hosts)?.let{return it}
-            if(readMediaOrigin) {
-                val target=runCatching{ URI(url) }.getOrNull()
-                val name=target?.host?.lowercase(Locale.ROOT)
-                if(target!=null && name!=null && target.rawQuery==null)
-                    permittedSourceUri(url,setOf(name))?.let{return it}
-                diagnose(DesktopSourceFailure.MEDIA_UNSAFE)
-            } else diagnose(DesktopSourceFailure.AUTHORIZATION)
+            val target=runCatching{ URI(url) }.getOrNull()
+            val name=target?.host?.lowercase(Locale.ROOT)
+            val newMedia=if(target!=null && name!=null && target.rawQuery==null)
+                permittedSourceUri(url,setOf(name)) else null
+            if(newMedia==null) diagnose(DesktopSourceFailure.MEDIA_UNSAFE)
+            else if(readMediaOrigin)return newMedia
+            else diagnose(DesktopSourceFailure.MEDIA_PERMISSION)
             return null
         }
     }

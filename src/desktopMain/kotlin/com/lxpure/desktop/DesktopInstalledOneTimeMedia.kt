@@ -1,6 +1,9 @@
 package com.lxpure.desktop
 
 import com.lxpure.music.core.userapi.DesktopScript
+import com.lxpure.music.core.userapi.DesktopScriptRuntime
+import com.lxpure.music.core.userapi.DesktopSourceFailure
+import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.core.userapi.DesktopSourceHttp
 import com.lxpure.music.core.userapi.permittedSourceUri
 import com.lxpure.music.domain.model.MusicSource
@@ -31,6 +34,13 @@ internal fun verifyInstalledOneTimeMedia(address:String,proof:Path) {
     val track=Track("tx_synthetic001","Synthetic authorized clip","LX Synthetic",source=MusicSource.TX,songmid="synthetic001")
     try {
         check(permittedSourceUri(address,source.hosts)==null)
+        val silentDiagnostics=mutableListOf<DesktopSourceFailure>()
+        val backgroundAddress=DesktopScriptRuntime().use(source,{silentDiagnostics.add(it)}) {
+            musicUrl(track,AudioQuality.FLAC)
+        }
+        check(backgroundAddress==null && silentDiagnostics==listOf(DesktopSourceFailure.MEDIA_PERMISSION)) {
+            "A background lookup may not ask for, authorize, or blame script API for a new playback domain."
+        }
         check(!DesktopSourceHttp.verifyOneTimeMediaOrigin(java.net.URI("https://127.0.0.1/a")))
         check(!DesktopSourceHttp.verifyOneTimeMediaOrigin(java.net.URI("https://raw.githubusercontent.com/a?secret=fixture")))
         DesktopSession(silent=true,scripts={listOf(source)},range={candidate->
