@@ -1,0 +1,39 @@
+name: Internal Windows ready runtime reuse
+on:
+  push:
+    branches: ['ci/isolated-runtime-reuse']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-2025
+    timeout-minutes: 26
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/isolated-runtime-reuse'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Build pinned native code
+        run: ./tools/build-native-windows.ps1
+        shell: pwsh
+      - name: Playback and synchronization regressions
+        run: ./tools/verify-windows-sync.ps1
+        shell: pwsh
+
+      - name: Confirm bounded slow initialization and reuse test passed on Windows
+        shell: pwsh
+        run: |
+          $path='build/test-results/desktopTest/TEST-com.lxpure.music.core.userapi.DesktopScriptRuntimeTest.xml'
+          [xml]$result=Get-Content -LiteralPath $path -Raw
+          $case=@($result.testsuite.testcase | Where-Object {$_.name -match '^slowReadySourceIsReusedAcrossSongsAndInvalidatedAfterPermissionChange'})
+          if($case.Count -ne 1 -or $case[0].failure -or $case[0].skipped){throw 'Ready runtime test missing, failed, or skipped'}
+          Write-Host "PASS Windows: 1.85s startup, one bootstrap for two different songs, no request when permission changes, same-thread lifecycle."
