@@ -42,7 +42,7 @@ class DesktopScriptHttpsCallbackTest {
 
     @Test fun realLocalTlsChainSupportsComputedDomainsJsonAndOnlyIssuerScopedTokens()=runBlocking {
         val room=Files.createTempDirectory("lx-callback-local-tls")
-        val first="bridge.synthetic.example"
+        val first="yy.kxwa.top" // TLS sockets are pinned to the loopback fixture below, never the real origin.
         val other="sibling.synthetic.example"
         val token="synthetic-issuer-only-01460"
         val records=CopyOnWriteArrayList<Pair<String,String?>>()
@@ -67,6 +67,10 @@ class DesktopScriptHttpsCallbackTest {
                         req.requestHeaders.getFirst("User-Agent")?.let(observedAgents::add)
                         req.requestHeaders.getFirst("X-Client")?.let(observedIdentity::add)
                         val reply=when(path) {
+                            "/lx/api/token.php" -> {
+                                req.responseHeaders.set("Location","https://$other/redirect-should-not-run")
+                                302 to """{"notFollowed":true}"""
+                            }
                             "/issue" ->200 to """{"data":{"token":"$token"}}"""
                             "/foreign" -> if(header==null) 200 to """{"ok":true}""" else 403 to """{"ok":false}"""
                             "/metadata" -> if(header==token) 200 to """{"ok":true,"stream":"https://$first/play.flac"}"""
@@ -98,7 +102,7 @@ class DesktopScriptHttpsCallbackTest {
                   if(req.source!=="tx" || req.action!=="musicUrl" || req.info.type!=="flac" ||
                      req.info.musicInfo.songmid!=="tx-fixture" || req.info.musicInfo.meta.songId!=="tx-fixture" ||
                      req.info.musicInfo.meta._qualitys.flac.hash!=="synthetic-quality-hash") throw Error("catalog fields");
-                  const first=['bridge','synthetic','example'].join('.');
+                  const first=['yy','kxwa','top'].join('.');
                   const other=['sibling','synthetic','example'].join('.');
                   function get(host,path,token) {
                     return new Promise(function(ok,bad){
@@ -139,6 +143,24 @@ class DesktopScriptHttpsCallbackTest {
                 assertTrue(observedAgents.all{it.startsWith("LX-Pure-Desktop/")})
                 assertEquals(3,observedAgents.size)
                 assertTrue(observedIdentity.isEmpty())
+                val anonymous="XingHaiMusicSource/v3.2.23 (unknown)"
+                fun tryHeader(host:String,path:String,value:String):String? {
+                    val options=kotlinx.serialization.json.buildJsonObject {
+                        put("headers",kotlinx.serialization.json.buildJsonObject {
+                            put("X-Client",JsonPrimitive(value))
+                        })
+                    }
+                    val reply=DesktopSourceHttp.requestWithTransport(script,"https://$host$path",options,client)
+                    return (reply["statusCode"] as? JsonPrimitive)?.content
+                }
+                assertEquals("302",tryHeader(first,"/lx/api/token.php",anonymous))
+                assertEquals(listOf(anonymous),observedIdentity.toList())
+                assertEquals(4,records.size,"Issuer redirect must never be followed")
+                tryHeader(other,"/lx/api/token.php",anonymous)
+                tryHeader(first,"/lx/api/token.php","LX-Music-Mobile")
+                tryHeader(first,"/lx/api/token.php","XingHaiMusicSource/v3.2.23 (Android)")
+                tryHeader(first,"/other",anonymous)
+                assertEquals(listOf(anonymous),observedIdentity.toList())
             } finally {client.connectionPool.evictAll();client.dispatcher.executorService.shutdownNow()}
         } finally {server?.stop(0);room.toFile().deleteRecursively()}
     }
