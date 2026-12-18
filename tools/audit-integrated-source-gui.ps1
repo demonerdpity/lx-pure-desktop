@@ -134,6 +134,13 @@ try {
   [Windows.Forms.SendKeys]::SendWait('{ENTER}')
   Start-Sleep -Seconds 7
   Save-AuditFrame 'integrated-documented-search-results'
+  # Scoped NetEase catalogue only; no play and no credentialed provider request.
+  Click-Captured 149 106
+  Start-Sleep -Seconds 7
+  Save-AuditFrame 'integrated-netease-public-search'
+  Click-Captured 33 134
+  Start-Sleep -Milliseconds 750
+  Save-AuditFrame 'integrated-settings-before-platform-scope'
 } finally {
   Set-Clipboard -Value ''
   if(-not $proc.HasExited){Stop-Process -Id $proc.Id -Force}
