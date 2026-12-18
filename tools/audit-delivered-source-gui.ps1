@@ -21,7 +21,11 @@ public struct Rect { public int left,top,right,bottom; }
 '@
 $errFile=Join-Path (Resolve-Path build).Path 'isolated-ui-stderr.txt'
 $outFile=Join-Path (Resolve-Path build).Path 'isolated-ui-stdout.txt'
-$proc=Start-Process $app -WorkingDirectory (Split-Path -Parent $app) -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru
+$proc=Get-Process -Name LXPureDeskKotlin -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $app -and $_.MainWindowHandle -ne 0} | Select-Object -First 1
+if(-not $proc){
+  $proc=Start-Process $app -WorkingDirectory (Split-Path -Parent $app) -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru
+}
+Write-Host "Using installed same-path app pid=$($proc.Id)"
 $root=[Windows.Automation.AutomationElement]::RootElement
 $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$proc.Id)
 function Get-Ui([string]$label) {
