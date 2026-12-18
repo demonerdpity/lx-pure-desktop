@@ -8,7 +8,7 @@ proxy.on('connect',(req,client,head)=>{
   if(req.url!==allowed){client.end('HTTP/1.1 400 Bad Request\r\n\r\n');return}
   const stage=fs.existsSync(stageFile)?fs.readFileSync(stageFile,'utf8').slice(0,240).trim():'unlabelled'
   fs.appendFileSync(logFile,JSON.stringify({stage,destination:allowed})+'\n')
-  if(fs.existsSync(denyFile) && stage.startsWith('TEST mobile source test')){
+  if(fs.existsSync(denyFile) && (stage.startsWith('TEST mobile source test') || stage==='TEST installed cover')){
     const status=fs.readFileSync(denyFile,'utf8').trim()==='407'?'407 Proxy Authentication Required':'403 Forbidden'
     client.end('HTTP/1.1 '+status+'\r\nContent-Length: 0\r\n\r\n')
     return
