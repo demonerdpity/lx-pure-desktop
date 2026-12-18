@@ -189,13 +189,14 @@ private fun Modifier.titleDrag(frame:Frame,placement:DesktopWindowPlacement):Mod
             val change=event.changes.firstOrNull { it.id==down.id }?:break
             if(change.isConsumed)break
             if(!change.pressed) {
-                if(!moved) {
+                val releasedAt=MouseInfo.getPointerInfo()?.location
+                if(!moved && releasedAt!=null && releasedAt.distance(origin)<=2) {
                     val last=lastPoint
                     if(last!=null && change.uptimeMillis-lastClick in 40L..viewConfiguration.doubleTapTimeoutMillis &&
                         last.distance(origin)<=viewConfiguration.touchSlop*2) {
                         placement.toggle(frame);lastPoint=null;lastClick=0
                     } else {lastPoint=origin;lastClick=change.uptimeMillis}
-                }
+                } else {lastPoint=null;lastClick=0}
                 change.consume()
                 break
             }
