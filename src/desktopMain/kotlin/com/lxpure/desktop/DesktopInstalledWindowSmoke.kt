@@ -123,6 +123,18 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
                     phase("restoring the exact original window rectangle")
                     placement.toggle(frame)
                     withTimeout(6500){while(placement.maximized || frame.bounds!=normal)delay(40)}
+                    phase("ordinary drag ending at top screen edge stays distinct from a double-click")
+                    val beforeTop=Rectangle(frame.bounds)
+                    val captionX=beforeTop.x+beforeTop.width/3
+                    val captionY=beforeTop.y+22
+                    val topEdgeY=desktopMonitorWorkArea(frame).y+2
+                    if(captionY-topEdgeY>8) {
+                        drag(captionX,captionY,0,topEdgeY-captionY)
+                        withTimeout(2500){while(frame.location==beforeTop.location)delay(25)}
+                        check(!placement.maximized && frame.size==beforeTop.size) {"Top-edge drag unexpectedly maximized."}
+                        drag(captionX,topEdgeY,0,captionY-topEdgeY)
+                        withTimeout(2500){while(frame.location!=beforeTop.location)delay(25)}
+                    }
                     phase("minimizing actual Windows frame")
                     minimizeDesktopWindow(frame,state,true)
                     withTimeout(6500){while(!isDesktopWindowMinimized(frame))delay(40)}
