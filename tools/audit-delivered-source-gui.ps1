@@ -45,11 +45,13 @@ function Click-Ui([string]$label) {
   [MouseAudit]::mouse_event(2,0,0,0,0);[MouseAudit]::mouse_event(4,0,0,0,0)
 }
 try {
-  for($i=0;$i -lt 40;$i++){
-    $proc.Refresh()
-    if($proc.MainWindowHandle -ne 0){break}
+  for($i=0;$i -lt 72;$i++){
+    $visible=Get-Process -Name LXPureDeskKotlin -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $app -and $_.MainWindowHandle -ne 0} | Select-Object -First 1
+    if($visible){$proc=$visible;break}
     Start-Sleep -Milliseconds 250
   }
+  $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$proc.Id)
+  Write-Host "Visible owner pid=$($proc.Id)"
   $hwnd=$proc.MainWindowHandle
   if($hwnd -eq 0){
     Write-Host "Launcher pid=$($proc.Id) exited=$($proc.HasExited) session=$([Diagnostics.Process]::GetCurrentProcess().SessionId)"
