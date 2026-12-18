@@ -100,7 +100,7 @@ try {
     Click-Captured 355 253
     Start-Sleep -Milliseconds 850
     Save-AuditFrame ("saved-"+$slug)
-    Click-Captured 407 227
+    Click-Captured 371 201
   }
   Save-AuditFrame 'integrated-source-list'
 } finally {
