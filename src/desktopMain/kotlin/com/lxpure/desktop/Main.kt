@@ -215,6 +215,11 @@ fun main(args: Array<String>) {
         }
         return
     }
+    if(args.firstOrNull()=="--ci-verify-visible-cover") {
+        require(args.size==3)
+        verifyInstalledVisibleCover(args[1],Path.of(args[2]))
+        return
+    }
     if(args.firstOrNull()=="--ci-preview-window-smoke") {
         require(args.size==2)
         verifyInstalledDesktopWindow(Path.of(args[1]))
