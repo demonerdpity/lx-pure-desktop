@@ -1,5 +1,5 @@
 $ErrorActionPreference='Stop'
-if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/ci/one-time-media-consent') { throw 'Installer verification is isolated to the named Windows runner.' }
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'demonerdpity/lx-pure-desktop' -or $env:GITHUB_REF -ne 'refs/heads/ci/installed-drag-artwork') { throw 'Installer verification is isolated to the named Windows runner.' }
 $jdk=Join-Path $env:JAVA_HOME 'bin\jpackage.exe'
 $root=(Get-Location).Path
 $image=(Resolve-Path 'build/compose/binaries/main/app/LXPureDeskKotlin').Path
