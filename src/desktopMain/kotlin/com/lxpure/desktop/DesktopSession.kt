@@ -66,7 +66,7 @@ internal class DesktopSession(
     private val networkWindowMs:Long=120_000L,
     private val routeFixture:(()->Boolean)?=null,
     private val sleepMinuteMs:Long=60_000L,
-    private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp))
+    private val fallback: DesktopSourceFallback = DesktopSourceFallback(DesktopScriptRuntime(DesktopSourceHttp,reuseReady=true))
 ): AutoCloseable {
     private val silentEngine=silent
     private var engine=NativeSoundEngine(silentEngine)
@@ -196,7 +196,10 @@ internal class DesktopSession(
         plan.stillNext(_state.value,navigator) && gaplessAttempt==plan && !engine.ended() &&
             sleepDeadline.get()?.remainingMs()?.let {it<=_progress.value.durationMs-_progress.value.positionMs}!=true
 
-    fun invalidatePreloadedSources()=scope.launch { guard.withLock {invalidateGaplessLocked()} }
+    fun invalidatePreloadedSources() {
+        fallback.invalidateReady()
+        scope.launch { guard.withLock {invalidateGaplessLocked()} }
+    }
 
     private fun considerGaplessLocked() {
         val s=_state.value
@@ -1401,6 +1404,7 @@ internal class DesktopSession(
         persistLocked()
     } }
     override fun close() {
+        fallback.closeReady()
         scope.cancel()
         persistLocked()
         activeRanges?.close()
