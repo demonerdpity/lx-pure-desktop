@@ -796,7 +796,7 @@ internal class DesktopSession(
             if (index !in rows.indices) return@withLock
             _state.update { it.copy(queue=rows,currentIndex=index,queueSource=source?.normalizedDesktopOrigin()) }
             navigator.onQueueReplaced(rows.size,index,_state.value.repeatMode)
-            openIndexLocked(index,true)
+            openIndexLocked(index,true,askMedia=true)
         }
     }
     fun selectQuality(value:AudioQuality) = choose { guard.withLock {
@@ -1022,7 +1022,7 @@ internal class DesktopSession(
         }
     }
     private suspend fun openIndexLocked(index: Int, play: Boolean, prefer:String?=null, exclude:String?=null,
-        forceSource:Boolean=false,recovering:Boolean=false,qualityOverride:AudioQuality?=null) {
+        forceSource:Boolean=false,recovering:Boolean=false,qualityOverride:AudioQuality?=null,askMedia:Boolean=false) {
         val s = _state.value
         val song = s.queue.getOrNull(index) ?: return
         dormantLegacyCursorMs=null
@@ -1041,7 +1041,7 @@ internal class DesktopSession(
         if (!song.isLocal) {
             val downloaded=if(forceSource)null else offline(song)
             if(downloaded!=null && openDownloaded(song,index,play,resume,downloaded)) return
-            openSourceTrack(song,index,play,resume,prefer,exclude,qualityDecision(qualityOverride))
+            openSourceTrack(song,index,play,resume,prefer,exclude,qualityDecision(qualityOverride),askMedia)
             return
         }
         try {
@@ -1163,7 +1163,7 @@ internal class DesktopSession(
         }
     }
 
-    private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long,prefer:String?,exclude:String?,selection:DesktopQualityDecision) {
+    private suspend fun openSourceTrack(song:Track,index:Int,play:Boolean,resume:Long,prefer:String?,exclude:String?,selection:DesktopQualityDecision,askMedia:Boolean) {
         val active = runCatching(scripts).getOrDefault(emptyList()).filter { it.id!=exclude && it.id !in failedStreamIds }
         try {
             check(active.isNotEmpty()) {
@@ -1175,7 +1175,7 @@ internal class DesktopSession(
             val sourceFailures=linkedSetOf<com.lxpure.music.core.userapi.DesktopSourceFailure>()
             val resolved=fallback.firstPlayable(song.copy(alternates=linked),selection.quality,active,
                 onFailure={sourceFailures.add(it)},
-                approveNewMediaOrigin=if(play) ::askForAudioOrigin else null,
+                approveNewMediaOrigin=if(play && askMedia) ::askForAudioOrigin else null,
                 allowAlternates=crossPlatform,preferredSourceId=prefer,
                 discoverAlternates={codes->dynamicLookup(song,codes)}) { candidate ->
                 acceptBoundedSource(candidate,play,resume,if(active.size>1)sourceCandidateTimeoutMs else 30_000L)
@@ -1232,7 +1232,7 @@ internal class DesktopSession(
         val old=_state.value
         try {
             if (old.currentTrack==null || wanted==old.isPlaying) return@withLock
-            if (!playable) { if(wanted!=false)openIndexLocked(old.currentIndex,true);return@withLock }
+            if (!playable) { if(wanted!=false)openIndexLocked(old.currentIndex,true,askMedia=true);return@withLock }
             if (old.isPlaying) engine.pause() else {
                 if (engine.ended()) engine.seek(0)
                 engine.play()
@@ -1267,7 +1267,7 @@ internal class DesktopSession(
     fun select(index: Int) = choose { guard.withLock {
         val s=_state.value
         navigator.onManualSelectIndex(s.queue.size,index,s.repeatMode)
-        openIndexLocked(index,true)
+        openIndexLocked(index,true,askMedia=true)
     } }
     fun move(next: Boolean) = choose { guard.withLock { moveLocked(next,auto=false) } }
     /** Android's bounded automatic skip: only when the queue itself is advancing, there
@@ -1308,9 +1308,9 @@ internal class DesktopSession(
             else navigator.navigatePrevious(s.queue.size,s.currentIndex,s.repeatMode)
         when (result) {
             is QueueNavigationOutcome.SwitchTo -> if(auto)advancePlayableQueue(result.targetIndex,s.activeStreamSourceId)
-                else openIndexLocked(result.targetIndex,true)
+                else openIndexLocked(result.targetIndex,true,askMedia=true)
             is QueueNavigationOutcome.RestartCurrent -> {
-                if (s.currentIndex>=0 && !playable) openIndexLocked(s.currentIndex,true)
+                if (s.currentIndex>=0 && !playable) openIndexLocked(s.currentIndex,true,askMedia=!auto)
                 else if (s.currentIndex>=0) {
                     engine.seek(0)
                     engine.play()

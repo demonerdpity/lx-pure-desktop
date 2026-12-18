@@ -360,7 +360,7 @@ internal object DesktopSourceHttp : ScriptRequest {
                 catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
                 catch(_:Exception){return@withContext null}
             DesktopAudioRanges.probe(client,uri.toString().toHttpUrl(),cache.takeIf{candidate.oneTimeAudioHost==null},
-                candidate.source.contentId+":"+candidate.quality.lxType+"\u0000"+candidate.oneTimeAudioHost.orEmpty())
+                candidate.source.contentId+":"+candidate.quality.lxType)
         }
 
     suspend fun rangeApprovedAudio(input:URI,hosts:Set<String>,cache:DesktopAudioRangeCache?=null,

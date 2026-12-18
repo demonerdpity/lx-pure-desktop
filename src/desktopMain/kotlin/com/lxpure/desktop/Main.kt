@@ -1564,11 +1564,11 @@ fun main(args: Array<String>) {
                 AlertDialog(onDismissRequest={session.answerMediaApproval(request.id,false)},
                     title={Text("允许这次播放？")},
                     text={Text(request.sourceName+" 返回了新的音频域名："+request.host+
-                        "。只用于当前曲目的音频下载，不授予脚本联网权限。")},
+                        "。只用于读取当前曲目的音频，不授予脚本联网权限。")},
                     confirmButton={TextButton({session.answerMediaApproval(request.id,true)}){Text("仅允许本次播放")}},
                     dismissButton={TextButton({session.answerMediaApproval(request.id,false)}){Text("不允许")}})
             }
-            if(queue) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
+            if(queue && mediaApproval==null) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
                 onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()},onOpenQueueSource=::openQueueSource)
             alert?.let {warning->AlertDialog(
                 onDismissRequest={alert=null},text={Text(warning)},confirmButton={TextButton({alert=null}){Text("知道了")}})}

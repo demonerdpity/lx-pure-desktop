@@ -52,12 +52,12 @@ internal enum class DesktopSourceFailure(val hint:String) {
     AUTHORIZATION("取流阶段：音源 API 的 HTTPS 域名未授权。请核对该音源的脚本联网权限。"),
     MEDIA_PERMISSION("音频阶段：新域名未获得本次播放授权。"),
     MEDIA_UNSAFE("音频阶段：返回地址不符合公网 HTTPS 要求，或当前代理无法确认新域名的公网连接。"),
-    TIMEOUT("音源请求超时，未能确认这首歌是否可用。"),
-    NETWORK("音源网络请求失败，未能确认这首歌是否可用。"),
-    SERVICE_DENIED("音源服务拒绝了请求，未能确认这首歌是否可用。"),
-    SCRIPT("音源脚本返回错误，未能确认这首歌是否可用。"),
-    MEDIA("音源返回了地址，但音频没有成功读取或解码。"),
-    UNSUPPORTED("已启用的音源没有为这首歌的平台和音质提供可用地址。")
+    TIMEOUT("取流阶段：音源请求超时，未能确认这首歌是否可用。"),
+    NETWORK("取流阶段：音源网络请求失败，未能确认这首歌是否可用。"),
+    SERVICE_DENIED("取流阶段：音源服务拒绝了请求，未能确认这首歌是否可用。"),
+    SCRIPT("脚本阶段：音源脚本返回错误，未能确认这首歌是否可用。"),
+    MEDIA("音频阶段：音源已经返回地址，但音频没有成功读取或解码。"),
+    UNSUPPORTED("匹配阶段：已启用的音源没有为这首歌的平台和音质提供可用地址。")
 }
 
 internal fun boundedDesktopScriptTimeout(options:JsonObject):Long =
