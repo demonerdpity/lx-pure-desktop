@@ -1,0 +1,67 @@
+name: Internal Windows drag and artwork evidence
+on:
+  push:
+    branches: ['ci/installed-drag-artwork']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-2025
+    timeout-minutes: 26
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/installed-drag-artwork'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Build pinned native code
+        run: ./tools/build-native-windows.ps1
+        shell: pwsh
+      - name: Playback and synchronization regressions
+        run: ./tools/verify-windows-sync.ps1
+        shell: pwsh
+      - name: Build a disposable installer, not for publication
+        shell: pwsh
+        run: |
+          $wix='C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          if(Test-Path $wix) {$env:PATH="$wix;$env:PATH"}
+          gradle --no-daemon --console=plain createDistributable
+          if($LASTEXITCODE) {exit $LASTEXITCODE}
+          & ./tools/windows-preview-jpackage/package-options.ps1
+      - name: Verify allowed, denied and stale consent on installed player
+        shell: pwsh
+        run: |
+          $env:LX_CI_SYNTHETIC='1'
+          $exe=(Resolve-Path 'build/compose/binaries/main/exe/LXPureDeskKotlin-0.4.7.exe').Path
+          $setup=Start-Process $exe -ArgumentList '/quiet','/norestart' -PassThru
+          if(-not $setup.WaitForExit(120000) -or $setup.ExitCode -ne 0){throw 'Internal Setup failed'}
+          $launcher=@("$env:LOCALAPPDATA\LXPureDeskKotlin\LXPureDeskKotlin.exe","$env:LOCALAPPDATA\Programs\LXPureDeskKotlin\LXPureDeskKotlin.exe") | Where-Object {Test-Path $_} | Select-Object -First 1
+          if(-not $launcher){throw 'Missing installed launcher'}
+          $proof=Join-Path (Resolve-Path build).Path 'one-time-media-proof.txt'
+          $flac="https://raw.githubusercontent.com/demonerdpity/lx-pure-desktop/$env:GITHUB_SHA/tools/fixtures/public-online/synth.flac"
+          $test=Start-Process $launcher -ArgumentList @('--ci-verify-one-time-media',$flac,('"{0}"' -f $proof)) -PassThru
+          if(-not $test.WaitForExit(120000)){Stop-Process -Id $test.Id -Force;throw 'Player test timed out'}
+          $out=Get-Content $proof -Raw
+          Write-Host $out
+          if($test.ExitCode -ne 0 -or $out -notlike 'PASS installed playback:*'){throw 'Consent proof not verified'}
+
+      - name: Validate real pointer drags and double-click on installed preview
+        shell: pwsh
+        run: |
+          $env:LX_CI_SYNTHETIC='1'
+          $launcher=@("$env:LOCALAPPDATA\LXPureDeskKotlin\LXPureDeskKotlin.exe","$env:LOCALAPPDATA\Programs\LXPureDeskKotlin\LXPureDeskKotlin.exe") | Where-Object {Test-Path $_} | Select-Object -First 1
+          if(-not $launcher){throw 'Missing installed launcher'}
+          $proof=Join-Path (Resolve-Path build).Path 'installed-window-proof.txt'
+          $test=Start-Process $launcher -ArgumentList @('--ci-preview-window-smoke',('"{0}"' -f $proof)) -PassThru
+          if(-not $test.WaitForExit(55000)){Stop-Process -Id $test.Id -Force;throw 'Installed pointer test timed out'}
+          $out=Get-Content $proof -Raw
+          Write-Host $out
+          if($test.ExitCode -ne 0 -or $out -notlike 'PASS installed 0.4.7*continuous and short*'){throw 'Pointer proof not verified'}
