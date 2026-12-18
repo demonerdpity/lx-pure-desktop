@@ -29,6 +29,7 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
     private val kugouLyrics=MobilePublicKugouLyrics(transport)
     suspend fun getDirectLyrics(track:Track):ParsedLyrics=when(track.source) {
         MusicSource.WY -> netEaseLyrics.getLyric(track.songmid)
+        MusicSource.TX -> qq.fetchLyrics(track.songmid)
         MusicSource.KG -> kugouLyrics.getLyric(track)
         MusicSource.KW -> kuwo.getLyric(track.songmid)
         MusicSource.SODA -> qishui.getLyric(track.songmid)
@@ -39,7 +40,7 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
         if(track.isLocal || track.source==MusicSource.HTTPS)return ParsedLyrics()
         val attemptedKeys=HashSet<String>()
         suspend fun fetchDirect(target:Track):ParsedLyrics {
-            if(target.isLocal || target.source !in setOf(MusicSource.WY,MusicSource.KG,MusicSource.KW,MusicSource.SODA))return ParsedLyrics()
+            if(target.isLocal || target.source !in setOf(MusicSource.WY,MusicSource.TX,MusicSource.KG,MusicSource.KW,MusicSource.SODA))return ParsedLyrics()
             val id=target.songmid.trim().ifEmpty {if(target.source==MusicSource.KG)target.hash.orEmpty() else ""}
             if(id.isEmpty() || !attemptedKeys.add("${target.source.code}:$id"))return ParsedLyrics()
             return getDirectLyrics(target)
@@ -55,23 +56,28 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
         val query="${track.title} $primaryArtist".trim()
         if(query.isEmpty())return ParsedLyrics()
 
-        // Keep the phone's top-two compatible matches. Only query a platform if there is
-        // an independently verified public lyric route; QQ's direct lyric call is not one.
-        val wyCandidates=suspendRunCatching{netEase.search(query,1,5)}.getOrDefault(emptyList())
-        val wyMatched=wyCandidates.filter { candidate ->
-            candidate.songmid.isNotBlank() &&
-                "${candidate.source.code}:${candidate.songmid}" !in attemptedKeys &&
-                isTrackMatch(track,candidate,maxDurationDiffMs=10_000L)
-        }.take(2)
-        for(candidate in wyMatched) {
-            val parsed=fetchDirect(candidate)
-            if(!parsed.isEmpty)return parsed
+        // Keep the phone's top-two compatible matches per platform.
+        suspend fun tryPlatform(candidates:List<Track>):ParsedLyrics {
+            val matched=candidates.filter { candidate ->
+                candidate.songmid.isNotBlank() &&
+                    "${candidate.source.code}:${candidate.songmid}" !in attemptedKeys &&
+                    isTrackMatch(track,candidate,maxDurationDiffMs=10_000L)
+            }.take(2)
+            for(candidate in matched) {
+                val parsed=fetchDirect(candidate)
+                if(!parsed.isEmpty)return parsed
+            }
+            return ParsedLyrics()
         }
-        return ParsedLyrics()
+        val wyCandidates=suspendRunCatching{netEase.search(query,1,5)}.getOrDefault(emptyList())
+        val wyLyrics=tryPlatform(wyCandidates)
+        if(!wyLyrics.isEmpty)return wyLyrics
+        val qqCandidates=suspendRunCatching{qq.search(query,1,5)}.getOrDefault(emptyList())
+        return tryPlatform(qqCandidates)
     }
 
     val availableDiscoverySources=setOf(MusicSource.WY,MusicSource.TX,MusicSource.KW,MusicSource.SODA)
-    val supportedSearchSources=listOf(MusicSource.WY,MusicSource.TX)
+    val supportedSearchSources=listOf(MusicSource.WY,MusicSource.TX,MusicSource.KW,MusicSource.KG)
     fun getLeaderboards(source:MusicSource):List<LeaderboardItem> = when(source) {
         MusicSource.WY -> netEase.leaderboards
         MusicSource.TX -> qq.leaderboards
@@ -106,6 +112,8 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
         when(source) {
             MusicSource.WY -> netEase.search(query,page,limit)
             MusicSource.TX -> qq.search(query,page,limit)
+            MusicSource.KW -> kuwo.search(query,page,limit)
+            MusicSource.KG -> kugouLyrics.search(query,page,limit)
             else -> emptyList()
         }
 

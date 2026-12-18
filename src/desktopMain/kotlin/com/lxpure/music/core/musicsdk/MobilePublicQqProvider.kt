@@ -1,9 +1,11 @@
 package com.lxpure.music.core.musicsdk
 
+import com.lxpure.music.core.userapi.LxCrypto
 import com.lxpure.music.domain.model.LibraryLimits
 import com.lxpure.music.domain.model.LeaderboardItem
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.OnlinePlaylist
+import com.lxpure.music.domain.model.ParsedLyrics
 import com.lxpure.music.domain.model.QualityInfo
 import com.lxpure.music.domain.model.Track
 import kotlinx.serialization.json.Json
@@ -46,6 +48,31 @@ internal class MobilePublicQqProvider(private val transport:MobilePublicTranspor
         val data=root["data"].asJsonObjectOrNull()?.get("song").asJsonObjectOrNull()
         return data?.get("list").asJsonArrayOrNull().orEmpty().take(limit)
             .mapNotNull { it.asJsonObjectOrNull()?.let(::parsePublicSong) }.distinctBy(Track::id)
+    }
+
+    suspend fun fetchLyrics(songmid:String):ParsedLyrics {
+        val mid=songmid.trim().takeIf{it.isNotEmpty() && it.none(Char::isISOControl)}?:return ParsedLyrics()
+        val url="https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg".toHttpUrl().newBuilder()
+            .addQueryParameter("songmid",mid).addQueryParameter("format","json")
+            .addQueryParameter("nobase64","0").build().toString()
+        return parseQqLyricJson(transport.read(url))
+    }
+
+    internal fun parseQqLyricJson(body:String?):ParsedLyrics {
+        if(body.isNullOrBlank())return ParsedLyrics()
+        return runCatching {
+            val root=json.parseToJsonElement(body).asJsonObjectOrNull()?:return@runCatching ParsedLyrics()
+            val rawLrc=decodeQqLyricText(root["lyric"].asNonBlankStringOrNull())
+            val rawTrans=decodeQqLyricText(root["trans"].asNonBlankStringOrNull())
+            LrcParser.parse(rawLrc,rawTrans)
+        }.getOrDefault(ParsedLyrics())
+    }
+
+    private fun decodeQqLyricText(encoded:String?):String? {
+        if(encoded==null)return null
+        val bytes=LxCrypto.decodeBase64Flexible(encoded)?:return null
+        val decoded=runCatching{bytes.decodeToString(throwOnInvalidSequence=true)}.getOrNull()?:return null
+        return FormatUtils.decodeHtml(decoded.replace("&#10;","\n"))
     }
 
     private fun parsePublicSong(item:JsonObject):Track? {

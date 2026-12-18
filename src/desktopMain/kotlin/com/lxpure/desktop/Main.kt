@@ -42,6 +42,7 @@ import com.lxpure.music.domain.model.PlaybackQueueSource
 import com.lxpure.music.domain.model.QueueSourceType
 import com.lxpure.music.domain.model.OnlinePlaylist
 import com.lxpure.music.ui.components.LocalDesktopArtwork
+import com.lxpure.music.ui.components.LocalAnimationsActive
 import com.lxpure.music.ui.components.GlassCard
 import com.lxpure.music.ui.components.SmallActionPill
 import com.lxpure.music.ui.components.TrackActionSheet
@@ -574,6 +575,7 @@ fun main(args: Array<String>) {
     try {
         application {
             var visible by remember {mutableStateOf(true)}
+            var windowMinimized by remember {mutableStateOf(false)}
             var windowMenu by remember {mutableStateOf(false)}
             val tray=remember { SystemTray.isSupported() }
             val chrome=remember {Platform.isWindows()}
@@ -585,16 +587,20 @@ fun main(args: Array<String>) {
                 onDispose {mediaSession?.close()}
             }
             val appWindow=rememberWindowState(width=1120.dp,height=704.dp)
+            LaunchedEffect(appWindow.isMinimized) { windowMinimized=appWindow.isMinimized }
             val windowPlacement=remember {DesktopWindowPlacement()}
             var mountedFrame by remember {mutableStateOf<java.awt.Frame?>(null)}
             val icon=rememberVectorPainter(Icons.Rounded.MusicNote)
             val closeWindow={windowMenu=false;if(tray)visible=false else exitApplication()}
             val showWindow={
                 appWindow.isMinimized=false
+                windowMinimized=false
                 mountedFrame?.takeIf {chrome && it.isShowing && isDesktopWindowMinimized(it)}
                     ?.let {minimizeDesktopWindow(it,appWindow,false)}
                 visible=true
             }
+            val uiActive=visible && !windowMinimized
+            LaunchedEffect(uiActive) { session.setUiVisible(uiActive) }
             if (bench!=null) LaunchedEffect(Unit) {
                 val marker=bench.second
                 try {
@@ -655,6 +661,19 @@ fun main(args: Array<String>) {
                 }
             ) {
                 SideEffect { window.minimumSize=Dimension(425,440) }
+                val awtFrame=window as? java.awt.Frame
+                DisposableEffect(awtFrame) {
+                    val listener=object:java.awt.event.WindowStateListener {
+                        override fun windowStateChanged(e:java.awt.event.WindowEvent) {
+                            when(e.id) {
+                                java.awt.event.WindowEvent.WINDOW_ICONIFIED -> windowMinimized=true
+                                java.awt.event.WindowEvent.WINDOW_DEICONIFIED -> windowMinimized=false
+                            }
+                        }
+                    }
+                    awtFrame?.addWindowStateListener(listener)
+                    onDispose { awtFrame?.removeWindowStateListener(listener) }
+                }
                 if(chrome) {
                     val frame=window as java.awt.Frame
                     DisposableEffect(frame) {
@@ -670,13 +689,13 @@ fun main(args: Array<String>) {
                             Column(Modifier.fillMaxSize()) {
                                 DesktopTitleBar(appWindow,windowPlacement,windowMenu,{windowMenu=it},closeWindow)
                                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads)
+                                    DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive)
                                 }
                             }
                             DesktopResizeOverlay(windowPlacement)
                         }
                     }
-                } else DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads)
+                } else DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive)
             }
         }
     } finally {
@@ -726,13 +745,12 @@ fun main(args: Array<String>) {
     shortcuts:WindowsHotkeys?, keyPrefs:HotkeyPreferences?,
     sources:com.lxpure.music.core.userapi.DesktopSourceLibrary?,downloads:DesktopDownloads?,
     proofPane:String?=null,proofCloud:LxListPreview?=null,proofSync:LxAutoSync?=null,
-    proofOnDestination:((DesktopDestination)->Unit)?=null) {
+    proofOnDestination:((DesktopDestination)->Unit)?=null,animationsActive:Boolean=true) {
     val localTracks by session.localSongs.collectAsState()
     val profile by session.settings.collectAsState()
     val preference by session.preferredQuality.collectAsState()
     val state by session.state.collectAsState()
     val notice by session.notice.collectAsState()
-    val mediaApproval by session.mediaApproval.collectAsState()
     val pending=rememberCoroutineScope()
     val snackbar=remember{SnackbarHostState()}
     fun showMusicNotice(message:String?) {
@@ -1043,7 +1061,8 @@ fun main(args: Array<String>) {
     if(proofOnDestination!=null) LaunchedEffect(currentDestination) {proofOnDestination(currentDestination)}
     LxPureTheme(mode) {
         val lx=LocalLxColors.current
-        CompositionLocalProvider(LocalContentColor provides lx.textPrimary,LocalDesktopArtwork provides artwork) {
+        CompositionLocalProvider(LocalContentColor provides lx.textPrimary,LocalDesktopArtwork provides artwork,
+            LocalAnimationsActive provides animationsActive) {
           DesktopNavigationShell(currentDestination,sources!=null,::selectDestination,
               Modifier.onPreviewKeyEvent { key ->
                 if(key.type==KeyEventType.KeyDown && key.isCtrlPressed && key.key==Key.K) {
@@ -1565,15 +1584,7 @@ fun main(args: Array<String>) {
                 }){Text("保存")}},
                 dismissButton={TextButton({showKeys=false}){Text("取消")}}
             )
-            mediaApproval?.let {request->
-                AlertDialog(onDismissRequest={session.answerMediaApproval(request.id,false)},
-                    title={Text("允许这次播放？")},
-                    text={Text(request.sourceName+" 返回了新的音频域名："+request.host+
-                        "。只用于读取当前曲目的音频，不授予脚本联网权限。")},
-                    confirmButton={TextButton({session.answerMediaApproval(request.id,true)}){Text("仅允许本次播放")}},
-                    dismissButton={TextButton({session.answerMediaApproval(request.id,false)}){Text("不允许")}})
-            }
-            if(queue && mediaApproval==null) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
+            if(queue) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
                 onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()},onOpenQueueSource=::openQueueSource)
             alert?.let {warning->AlertDialog(
                 onDismissRequest={alert=null},text={Text(warning)},confirmButton={TextButton({alert=null}){Text("知道了")}})}

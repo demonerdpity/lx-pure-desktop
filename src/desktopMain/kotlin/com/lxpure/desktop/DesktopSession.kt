@@ -72,6 +72,8 @@ internal class DesktopSession(
     private var engine=NativeSoundEngine(silentEngine)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val guard = Mutex()
+    private val uiVisible=java.util.concurrent.atomic.AtomicBoolean(true)
+    fun setUiVisible(visible:Boolean) { uiVisible.set(visible) }
     private val pendingMedia=AtomicReference<InflightMediaApproval?>()
     private val _mediaApproval=MutableStateFlow<DesktopMediaApproval?>(null)
     val mediaApproval=_mediaApproval.asStateFlow()
@@ -532,7 +534,7 @@ internal class DesktopSession(
             while (isActive) {
                 // No polling while paused or before the user starts audio.
                 _state.first { it.isPlaying }
-                delay(250)
+                delay(if (uiVisible.get()) 250L else 1000L)
                 val advance=guard.withLock {
                     if(expireSleepTimerLocked())return@withLock false
                     if(_state.value.isPlaying && (routeFixture?.invoke()==true || engine.needsOutputPause())) {

@@ -59,6 +59,45 @@ internal class MobilePublicKuwoProvider(private val transport:MobilePublicTransp
     )
 
 
+    suspend fun search(query:String,page:Int=1,limit:Int=30):List<Track> {
+        val term=query.trim().takeIf{it.isNotBlank() && it.length<=120 && it.none(Char::isISOControl)}?:return emptyList()
+        require(page in 1..50 && limit in 1..35)
+        val url="https://search.kuwo.cn/r.s".toHttpUrl().newBuilder()
+            .addQueryParameter("client","kt").addQueryParameter("all",term)
+            .addQueryParameter("pn",(page-1).toString()).addQueryParameter("rn",limit.toString())
+            .addQueryParameter("uid","794762570").addQueryParameter("ver","kwplayer_ar_9.2.2.1")
+            .addQueryParameter("vipver","1").addQueryParameter("show_copyright_off","1")
+            .addQueryParameter("newver","1").addQueryParameter("ft","music")
+            .addQueryParameter("cluster","0").addQueryParameter("strategy","2012")
+            .addQueryParameter("encoding","utf8").addQueryParameter("rformat","json")
+            .addQueryParameter("vermerge","1").addQueryParameter("mobi","1")
+            .addQueryParameter("issubtitle","1").build().toString()
+        val body=transport.read(url,stopOnRefusal=true)?:error("酷我音乐未返回公开搜索结果。")
+        val root=json.parseToJsonElement(body).asJsonObjectOrNull()?:return emptyList()
+        val absList=root["abslist"].asJsonArrayOrNull()?:return emptyList()
+        return absList.mapNotNull { el ->
+            runCatching<Track?> {
+                val obj=el.asJsonObjectOrNull()?:return@runCatching null
+                val rid=obj["MUSICRID"].asNonBlankStringOrNull()?.removePrefix("MUSIC_")
+                    ?:return@runCatching null
+                val title=FormatUtils.decodeHtml(obj["SONGNAME"].asNonBlankStringOrNull()
+                    ?:obj["NAME"].asNonBlankStringOrNull()).ifBlank{return@runCatching null}
+                val (artist,artistList)=parseKuwoArtist(obj["ARTIST"].asStringOrNull())
+                val durationSec=obj["DURATION"].asLongOrNull()?:0L
+                val rawPic=obj["hts_MVPIC"].asNonBlankStringOrNull()
+                    ?:obj["web_albumpic_short"].asNonBlankStringOrNull()
+                    ?:obj["albumpic"].asNonBlankStringOrNull()
+                Track(id="kw_$rid",title=title,artist=artist,
+                    album=FormatUtils.decodeHtml(obj["ALBUM"].asStringOrNull()),
+                    source=MusicSource.KW,songmid=rid,durationMs=durationSec*1000L,
+                    coverUrl=normalizeCover(rawPic),albumId=obj["ALBUMID"].asStringOrNull(),
+                    qualities=parseMinfoQualities(obj["N_MINFO"].asNonBlankStringOrNull()
+                        ?:obj["n_minfo"].asNonBlankStringOrNull()),
+                    artistNames=artistList)
+            }.getOrNull()
+        }
+    }
+
     suspend fun getHotPlaylists(page:Int=1,limit:Int=20):List<OnlinePlaylist> {
         require(page in 1..30 && limit in 1..30)
         val root=read("https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList",

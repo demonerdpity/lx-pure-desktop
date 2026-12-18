@@ -37,7 +37,16 @@ compose.desktop {
     application {
         from(kotlin.targets["desktop"])
         mainClass = "com.lxpure.desktop.MainKt"
-        jvmArgs += listOf("-Djava.net.useSystemProxies=true")
+        jvmArgs += listOf(
+            "-Djava.net.useSystemProxies=true",
+            // Keep the game/tray background footprint low and return unused heap promptly.
+            "-Xmx256m",
+            "-XX:+UseG1GC",
+            "-XX:MaxHeapFreeRatio=30",
+            "-XX:MinHeapFreeRatio=15",
+            "-XX:G1PeriodicGCInterval=60000",
+            "-XX:SoftRefLRUPolicyMSPerMB=100"
+        )
         nativeDistributions {
             targetFormats(TargetFormat.Exe)
             appResourcesRootDir.set(project.layout.projectDirectory.dir("build/desktop-resources"))

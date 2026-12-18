@@ -10,7 +10,9 @@ class MobileLyricFallbackTest {
         val lyricRequests=mutableListOf<String>()
         val catalogue=MobilePublicCatalogue(MobilePublicTransport{url,body->
             assertNull(body)
-            if("/api/search/get?" in url) {
+            if("fcg_query_lyric_new.fcg?" in url) {
+                """{"code":0,"lyric":"","trans":""}"""
+            } else if("/api/search/get?" in url) {
                 """{"code":200,"result":{"songs":[
                     {"id":1001,"name":"纸飞机 (Live)","artists":[{"name":"轻雪合成"}],"duration":72000},
                     {"id":1002,"name":"纸飞机","artists":[{"name":"陌生艺人"}],"duration":72000},
@@ -48,6 +50,30 @@ class MobileLyricFallbackTest {
         val track=Track("kg_99","山海","合成乐团",source=MusicSource.KG,songmid="99",hash=hash,durationMs=73000)
         assertEquals("Synthetic Kugou LRC",catalogue.fetchLyrics(track).lines.single().text)
         assertEquals(2,requests)
+    }
+
+    @Test fun triesQqSearchWhenNetEaseDoesNotResolveTranslatorLyrics()=runBlocking {
+        val b64=java.util.Base64.getEncoder().encodeToString("[00:00.50]QQ fallback lyric".toByteArray())
+        val catalogue=MobilePublicCatalogue(MobilePublicTransport{url,body->
+            assertNull(body)
+            when {
+                "/api/search/get?" in url -> """{"code":200,"result":{"songs":[]}}"""
+                "/soso/fcgi-bin/client_search_cp" in url ->
+                    """{"code":0,"data":{"song":{"list":[{"songmid":"QQ1","songname":"纸飞机",
+                        "singer":[{"name":"轻雪合成"}],"interval":72}]}}}"""
+                "fcg_query_lyric_new.fcg" in url -> {
+                    val mid=url.substringAfter("songmid=").substringBefore('&')
+                    if(mid=="Alpha") """{"code":0,"lyric":""}"""
+                    else {
+                        assertEquals("QQ1",mid)
+                        """{"code":0,"lyric":"$b64"}"""
+                    }
+                }
+                else -> error("Unexpected endpoint $url")
+            }
+        })
+        val original=Track("tx_Alpha","纸飞机","轻雪合成",source=MusicSource.TX,songmid="Alpha",durationMs=72000)
+        assertEquals("QQ fallback lyric",catalogue.fetchLyrics(original).lines.single().text)
     }
 
     @Test fun givesOriginalAndActuallyResolvedTracksPriorityAndNeverSearchesPrivateFiles()=runBlocking {

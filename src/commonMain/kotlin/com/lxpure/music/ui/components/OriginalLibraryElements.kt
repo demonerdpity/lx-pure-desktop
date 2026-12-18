@@ -4,6 +4,8 @@ package com.lxpure.music.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -59,11 +61,14 @@ fun TrackListItem(
     modifier: Modifier = Modifier
 ) {
     val lxColors = LocalLxColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .background(if (hovered) lxColors.textPrimary.copy(alpha = 0.05f) else Color.Transparent)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -371,8 +376,13 @@ fun SmallActionPill(
 @Composable
 fun PlaylistLibraryRow(title:String,count:Int,coverUrl:String?,external:Boolean,onClick:()->Unit) {
     val lxColors = LocalLxColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
     Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick=onClick).padding(horizontal=20.dp,vertical=6.dp),
+        modifier = Modifier.fillMaxWidth()
+            .background(if (hovered) lxColors.textPrimary.copy(alpha = 0.05f) else Color.Transparent)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal=20.dp,vertical=6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         AlbumArtwork(coverUrl,title,56.dp,14.dp,isThumbnail=true)

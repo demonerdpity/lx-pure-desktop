@@ -1,7 +1,6 @@
 package com.lxpure.music.core.musicsdk
 
-import com.lxpure.music.core.userapi.DesktopSourceHttp
-import java.net.Proxy
+import com.lxpure.music.core.userapi.desktopSystemProxySelector
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -29,8 +28,18 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
             endpoint.password.isNotEmpty() || endpoint.fragment!=null || url.length>2048 || (body?.length?:0)>8192)return null
         val valid=when(endpoint.host) {
             "u.y.qq.com" -> endpoint.encodedPath=="/cgi-bin/musicu.fcg" && endpoint.query==null && body!=null
-            "c.y.qq.com" -> endpoint.encodedPath=="/soso/fcgi-bin/client_search_cp" && body==null &&
-                endpoint.queryParameterNames==setOf("w","format","p","n")
+            "c.y.qq.com" -> body==null && when(endpoint.encodedPath) {
+                "/soso/fcgi-bin/client_search_cp" -> endpoint.queryParameterNames==setOf("w","format","p","n")
+                "/lyric/fcgi-bin/fcg_query_lyric_new.fcg" -> endpoint.queryParameterNames==setOf("songmid","format","nobase64")
+                else -> false
+            }
+            "search.kuwo.cn" -> endpoint.encodedPath=="/r.s" && body==null &&
+                endpoint.queryParameterNames==setOf("client","all","pn","rn","uid","ver","vipver",
+                    "show_copyright_off","newver","ft","cluster","strategy","encoding","rformat",
+                    "vermerge","mobi","issubtitle")
+            "songsearch.kugou.com" -> endpoint.encodedPath=="/song_search_v2" && body==null &&
+                endpoint.queryParameterNames==setOf("keyword","page","pagesize","userid","clientver",
+                    "platform","filter","iscorrection","privilege_filter","area_code")
             "music.163.com" -> body==null && when(endpoint.encodedPath) {
                 "/api/song/lyric" -> endpoint.queryParameterNames==setOf("id","lv","kv","tv")
                 "/api/search/get" -> endpoint.queryParameterNames==setOf("s","type","limit","offset","total")
@@ -70,8 +79,9 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
             val elapsed=(System.nanoTime()-gate.lastCall)/1_000_000L
             if(elapsed<300L)delay(300L-elapsed)
             gate.lastCall=System.nanoTime()
-            val request=Request.Builder().url(endpoint).header("User-Agent","LXPureDesk/0.4.2")
+            val request=Request.Builder().url(endpoint).header("User-Agent",DESKTOP_BROWSER_UA)
                 .header("Accept","application/json")
+                .apply{refererFor(endpoint.host)?.let{header("Referer",it)}}
                 .apply{if(body==null)get() else post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))}.build()
             try {
                 client.newCall(request).awaitResponse().use{value->
@@ -89,9 +99,17 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
         } }
     }
     private companion object {
-        val client=OkHttpClient.Builder().proxy(Proxy.NO_PROXY).dns(object:Dns {
-            override fun lookup(hostname:String)=DesktopSourceHttp.requirePublicSourceAddresses(Dns.SYSTEM.lookup(hostname))
-        }).connectTimeout(3500,TimeUnit.MILLISECONDS).callTimeout(8500,TimeUnit.MILLISECONDS)
-            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+        const val DESKTOP_BROWSER_UA=
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        fun refererFor(host:String):String?=when {
+            host.endsWith("qq.com") || host.endsWith("gtimg.cn") -> "https://y.qq.com/"
+            host.endsWith("kuwo.cn") -> "https://www.kuwo.cn/"
+            host.endsWith("kugou.com") -> "https://www.kugou.com/"
+            host=="music.163.com" -> "https://music.163.com/"
+            else -> null
+        }
+        val client=OkHttpClient.Builder().proxySelector(desktopSystemProxySelector).dns(Dns.SYSTEM)
+            .connectTimeout(8,TimeUnit.SECONDS).readTimeout(12,TimeUnit.SECONDS).callTimeout(15,TimeUnit.SECONDS)
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(true).build()
     }
 }

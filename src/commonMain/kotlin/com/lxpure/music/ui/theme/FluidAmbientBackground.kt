@@ -18,6 +18,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import com.lxpure.music.core.player.AmbientPalette
+import com.lxpure.music.ui.components.LocalAnimationsActive
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -35,6 +36,7 @@ fun FluidAmbientBackground(
     modifier: Modifier = Modifier
 ) {
     val lxColors = LocalLxColors.current
+    val animationsActive = LocalAnimationsActive.current
     val baseColor = if (immersive) Color(0xFF090B10) else lxColors.background
 
     if (!enabled) {
@@ -62,7 +64,8 @@ fun FluidAmbientBackground(
 
     // Only run continuous drift animation inside the active full-screen player;
     // keep State<Float> unread in composition so only Canvas draw invalidates per frame.
-    val phaseState: State<Float> = if (immersive) {
+    // While hidden to tray or minimized, skip the infinite transition entirely (zero frames).
+    val phaseState: State<Float> = if (immersive && animationsActive) {
         val transition = rememberInfiniteTransition(label = "fluidDrift")
         transition.animateFloat(
             initialValue = 0f,

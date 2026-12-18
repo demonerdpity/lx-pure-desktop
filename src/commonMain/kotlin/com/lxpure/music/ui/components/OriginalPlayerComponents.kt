@@ -14,8 +14,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -103,6 +106,7 @@ import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserPlaylist
 import com.lxpure.music.ui.theme.LocalLxColors
+import com.lxpure.music.ui.theme.LxPurePalette
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -115,10 +119,11 @@ fun MiniEqualizerIndicator(
     color: Color,
     modifier: Modifier = Modifier
 ) {
+    val animationsActive = LocalAnimationsActive.current
     val bar1: Float
     val bar2: Float
     val bar3: Float
-    if (isPlaying) {
+    if (isPlaying && animationsActive) {
         val transition = rememberInfiniteTransition(label = "eq")
         bar1 = transition.animateFloat(
             initialValue = 0.25f,
@@ -197,8 +202,24 @@ fun FloatingMiniPlayer(
         (liveProgress.positionMs.toFloat() / effectiveDuration.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
-    Surface(
-        modifier = modifier
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        if (maxWidth >= 720.dp) {
+            DesktopPlaybackDock(
+                track = track,
+                state = state,
+                liveProgress = liveProgress,
+                effectiveDuration = effectiveDuration,
+                progress = progress,
+                lxColors = lxColors,
+                onExpand = onExpand,
+                onTogglePlayPause = onTogglePlayPause,
+                onNext = onNext,
+                onPrevious = onPrevious,
+                onOpenQueue = onOpenQueue
+            )
+        } else {
+        Surface(
+        modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .pointerInput(swipeTriggerPx, swipeClampPx) {
@@ -419,5 +440,202 @@ fun FloatingMiniPlayer(
                 )
             }
         }
+        }
     }
+    }
+}
+
+@Composable
+private fun DesktopPlaybackDock(
+    track: Track,
+    state: PlayerState,
+    liveProgress: PlaybackProgress,
+    effectiveDuration: Long,
+    progress: Float,
+    lxColors: LxPurePalette,
+    onExpand: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onPrevious: () -> Unit,
+    onOpenQueue: () -> Unit
+) {
+    Column(Modifier.fillMaxWidth().background(lxColors.surface)) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(lxColors.hairline))
+        Box(Modifier.fillMaxWidth().height(2.5.dp).background(lxColors.hairline)) {
+            Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(lxColors.accent))
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().height(72.dp).padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val infoInteraction = remember { MutableInteractionSource() }
+            val infoHovered by infoInteraction.collectIsHoveredAsState()
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (infoHovered) lxColors.hairline else Color.Transparent)
+                    .clickable(interactionSource = infoInteraction, indication = null,
+                        onClickLabel = "展开播放器", onClick = onExpand)
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AlbumArtwork(
+                    url = track.coverUrl,
+                    contentDescription = null,
+                    size = 46.dp,
+                    cornerRadius = 8.dp
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = track.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = lxColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = track.artist,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = lxColors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            val boundaryTint = lxColors.textPrimary.copy(alpha = if (lxColors.isDark) 0.36f else 0.45f)
+            val playIconTint = if (lxColors.isDark) Color(0xFF0B1220) else Color.White
+            val nextA11yLabel = if (state.canSkipNext) "下一首" else "下一首（重新播放当前曲目）"
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DockIconButton(
+                    icon = Icons.Rounded.SkipPrevious,
+                    contentDescription = if (state.canSkipPrevious) "上一首" else "上一首（重新播放当前曲目）",
+                    tint = if (state.canSkipPrevious) lxColors.textPrimary else boundaryTint,
+                    lxColors = lxColors,
+                    onClick = onPrevious
+                )
+
+                val playInteraction = remember { MutableInteractionSource() }
+                val playHovered by playInteraction.collectIsHoveredAsState()
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(interactionSource = playInteraction, indication = null,
+                            role = Role.Button, onClick = onTogglePlayPause)
+                        .semantics {
+                            contentDescription = when {
+                                state.isBuffering -> "正在缓冲，点击暂停"
+                                state.isPlaying -> "暂停"
+                                else -> "播放"
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(lxColors.accent.copy(alpha = if (playHovered) 0.86f else 1f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (state.isBuffering) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = playIconTint
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = playIconTint,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                }
+
+                DockIconButton(
+                    icon = Icons.Rounded.SkipNext,
+                    contentDescription = nextA11yLabel,
+                    tint = if (state.canSkipNext) lxColors.textPrimary else boundaryTint,
+                    lxColors = lxColors,
+                    onClick = onNext
+                )
+
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = formatDuration(liveProgress.positionMs) + " / " + formatDuration(effectiveDuration),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = lxColors.textTertiary,
+                    maxLines = 1
+                )
+            }
+
+            Row(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DockIconButton(
+                    icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                    contentDescription = "播放队列",
+                    tint = lxColors.textSecondary,
+                    lxColors = lxColors,
+                    onClick = onOpenQueue
+                )
+                Spacer(Modifier.width(2.dp))
+                DockIconButton(
+                    icon = Icons.Rounded.KeyboardArrowUp,
+                    contentDescription = "展开播放器",
+                    tint = lxColors.textSecondary,
+                    lxColors = lxColors,
+                    onClick = onExpand
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    lxColors: LxPurePalette,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (hovered) lxColors.hairline else Color.Transparent)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .semantics { this.contentDescription = contentDescription },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(21.dp)
+        )
+    }
+}
+
+private fun formatDuration(ms: Long): String {
+    if (ms <= 0L) return "00:00"
+    val totalSec = ms / 1000
+    return "%02d:%02d".format(totalSec / 60, totalSec % 60)
 }

@@ -1,7 +1,10 @@
 package com.lxpure.desktop
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
@@ -16,11 +19,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -30,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowScope
 import androidx.compose.ui.window.WindowState
 import com.lxpure.music.ui.theme.LocalLxColors
+import com.lxpure.music.ui.theme.LxPurePalette
 import java.awt.Cursor
 import com.sun.jna.Native
 import com.sun.jna.Platform
@@ -137,39 +144,59 @@ internal fun isDesktopWindowMinimized(frame:Frame):Boolean {
     dragArea:@Composable (Modifier,@Composable ()->Unit)->Unit={ modifier,content->Box(modifier){content()} }
 ) {
     val colors=LocalLxColors.current
-    Row(Modifier.fillMaxWidth().height(46.dp).background(colors.background).padding(start=14.dp,end=6.dp),
-        verticalAlignment=Alignment.CenterVertically) {
-        dragArea(Modifier.weight(1f).fillMaxHeight()) {
-            Row(Modifier.fillMaxSize(),
-                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.size(24.dp).clip(RoundedCornerShape(8.dp)).background(colors.accent.copy(alpha=.16f)),
-                    contentAlignment=Alignment.Center) {
-                    Icon(Icons.Rounded.MusicNote,null,Modifier.size(15.dp),tint=colors.accent)
+    Column(Modifier.fillMaxWidth().background(colors.surface)) {
+        Row(Modifier.fillMaxWidth().height(40.dp).padding(start=14.dp),
+            verticalAlignment=Alignment.CenterVertically) {
+            dragArea(Modifier.weight(1f).fillMaxHeight()) {
+                Row(Modifier.fillMaxSize(),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(24.dp).clip(RoundedCornerShape(8.dp)).background(colors.accent.copy(alpha=.16f)),
+                        contentAlignment=Alignment.Center) {
+                        Icon(Icons.Rounded.MusicNote,null,Modifier.size(15.dp),tint=colors.accent)
+                    }
+                    Text("轻雪音乐",color=colors.textPrimary,style=MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.weight(1f))
                 }
-                Text("轻雪音乐",color=colors.textPrimary,style=MaterialTheme.typography.labelLarge)
-                Spacer(Modifier.weight(1f))
+            }
+            Box {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    WindowControlButton(minimize,colors) { tint ->
+                        Icon(Icons.Rounded.Remove,"最小化",Modifier.size(17.dp),tint=tint)
+                    }
+                    WindowControlButton(maximize,colors) { tint ->
+                        Icon(if(maximized)Icons.Rounded.FilterNone else Icons.Rounded.CropSquare,
+                            if(maximized)"还原窗口" else "最大化",Modifier.size(16.dp),tint=tint)
+                    }
+                    WindowControlButton(onClose,colors,close=true) { tint ->
+                        Icon(Icons.Rounded.Close,"关闭窗口",Modifier.size(18.dp),tint=tint)
+                    }
+                }
+                DropdownMenu(menuVisible,{onMenu(false)}) {
+                    DropdownMenuItem(text={Text(if(maximized)"还原窗口" else "最大化")},onClick={onMenu(false);maximize()})
+                    DropdownMenuItem(text={Text("最小化")},onClick={onMenu(false);minimize()})
+                    DropdownMenuItem(text={Text("关闭窗口")},onClick={onMenu(false);onClose()})
+                }
             }
         }
-        Box {
-            Row(verticalAlignment=Alignment.CenterVertically) {
-                IconButton(minimize,Modifier.size(40.dp)) {
-                    Icon(Icons.Rounded.Remove,"最小化",Modifier.size(17.dp),tint=colors.textSecondary)
-                }
-                IconButton(maximize,Modifier.size(40.dp)) {
-                    Icon(if(maximized)Icons.Rounded.FilterNone else Icons.Rounded.CropSquare,
-                        if(maximized)"还原窗口" else "最大化",Modifier.size(16.dp),tint=colors.textSecondary)
-                }
-                IconButton(onClose,Modifier.size(40.dp)) {
-                    Icon(Icons.Rounded.Close,"关闭窗口",Modifier.size(18.dp),tint=colors.textSecondary)
-                }
-            }
-            DropdownMenu(menuVisible,{onMenu(false)}) {
-                DropdownMenuItem(text={Text(if(maximized)"还原窗口" else "最大化")},onClick={onMenu(false);maximize()})
-                DropdownMenuItem(text={Text("最小化")},onClick={onMenu(false);minimize()})
-                DropdownMenuItem(text={Text("关闭窗口")},onClick={onMenu(false);onClose()})
-            }
-        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
     }
+}
+
+@Composable private fun WindowControlButton(
+    onClick:()->Unit,colors:LxPurePalette,close:Boolean=false,
+    content:@Composable (Color)->Unit
+) {
+    val interaction=remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val tint=if(close && hovered) Color.White else colors.textSecondary
+    val background=when {
+        close && hovered->colors.danger
+        hovered->if(colors.isDark) Color.White.copy(alpha=.08f) else colors.textPrimary.copy(alpha=.06f)
+        else->Color.Transparent
+    }
+    Box(Modifier.size(width=44.dp,height=40.dp).background(background)
+        .clickable(interactionSource=interaction,indication=null,role=Role.Button,onClick=onClick),
+        contentAlignment=Alignment.Center) { content(tint) }
 }
 
 /** One gesture owns the caption: no nested tap detector can consume the drag.
