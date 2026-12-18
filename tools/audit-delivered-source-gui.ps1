@@ -99,8 +99,11 @@ try {
     Click-Captured 416 233
     Start-Sleep -Seconds 10
     Save-AuditFrame $slug
-    [Windows.Forms.SendKeys]::SendWait('{ESC}')
-    Start-Sleep -Milliseconds 500
+    # Reviewed all three identical confirmation layouts in run 50206533464.
+    # This is the middle "先保存为停用" button, not the activate action to its right.
+    Click-Captured 355 253
+    Start-Sleep -Milliseconds 650
+    Save-AuditFrame "$slug-saved"
   }
 } finally {
   Set-Clipboard -Value ''
