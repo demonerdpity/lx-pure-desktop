@@ -1,0 +1,50 @@
+name: Internal outer Setup acceptance without test launcher
+on:
+  push:
+    branches: ['ci/outer-setup-acceptance']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-2025
+    timeout-minutes: 26
+    if: github.repository == 'demonerdpity/lx-pure-desktop' && github.ref == 'refs/heads/ci/outer-setup-acceptance'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Build pinned native code
+        run: ./tools/build-native-windows.ps1
+        shell: pwsh
+      - name: Remove test command dispatch in this disposable package and build normal app
+        shell: pwsh
+        run: |
+          $path='src/desktopMain/kotlin/com/lxpure/desktop/Main.kt'
+          $source=Get-Content -LiteralPath $path -Raw
+          $main='fun main(args: Array<String>) {'
+          $startup='    val gaplessBench='
+          $first=$source.IndexOf($main)
+          $next=$source.IndexOf($startup,$first,[StringComparison]::Ordinal)
+          if($first -lt 0 -or $next -lt 0){throw 'The expected test-only command-dispatch range changed'}
+          $head=$source.Substring(0,$first)+$main+[Environment]::NewLine
+          $sealed=$head+'    require(args.isEmpty()) { "Unsupported arguments." }'+[Environment]::NewLine+
+              '    val bench: Pair<Path,Path>? = null'+[Environment]::NewLine+$source.Substring($next)
+          if($sealed.Contains('args.firstOrNull') -or $sealed.Contains('verifyInstalledVisibleCover(')){throw 'Test launcher not sealed'}
+          Set-Content -LiteralPath $path -Value $sealed -Encoding utf8NoBOM -NoNewline
+          $wix='C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          if(Test-Path $wix) {$env:PATH="$wix;$env:PATH"}
+          gradle --no-daemon --console=plain createDistributable
+          if($LASTEXITCODE) {exit $LASTEXITCODE}
+          & ./tools/windows-preview-jpackage/package-options.ps1
+      - name: Prove real outer Setup path and optional shortcut, without uploading the binary
+        shell: pwsh
+        run: ./tools/verify-outer-setup-acceptance.ps1 -Setup 'build/compose/binaries/main/exe/LXPureDeskKotlin-0.4.7.exe'
