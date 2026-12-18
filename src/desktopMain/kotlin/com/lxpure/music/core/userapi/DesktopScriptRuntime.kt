@@ -49,7 +49,9 @@ internal data class DesktopScript(
 internal fun interface ScriptRequest { fun request(source: DesktopScript, url: String, options: JsonObject): JsonObject }
 
 internal enum class DesktopSourceFailure(val hint:String) {
-    AUTHORIZATION("脚本请求或返回的播放地址未获授权。请到自定义音源管理核对该脚本的 HTTPS 域名权限。"),
+    AUTHORIZATION("取流阶段：音源 API 的 HTTPS 域名未授权。请核对该音源的脚本联网权限。"),
+    MEDIA_PERMISSION("音频阶段：新域名未获得本次播放授权。"),
+    MEDIA_UNSAFE("音频阶段：返回地址不符合公网 HTTPS 要求，或当前代理无法确认新域名的公网连接。"),
     TIMEOUT("音源请求超时，未能确认这首歌是否可用。"),
     NETWORK("音源网络请求失败，未能确认这首歌是否可用。"),
     SERVICE_DENIED("音源服务拒绝了请求，未能确认这首歌是否可用。"),
@@ -232,7 +234,7 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
             waitFor("desktop-init-drained",System.nanoTime()+100_000_000L,phase=ScriptPhase.OptionalAfterInit)
             return listed
         }
-        fun musicUrl(track: Track, quality: AudioQuality, budgetMs:Long=4_000L): URI? {
+        fun musicUrl(track: Track, quality: AudioQuality, budgetMs:Long=4_000L, readMediaOrigin:Boolean=false): URI? {
             if(supported().isEmpty()) {diagnose(DesktopSourceFailure.SCRIPT);return null}
             val deadline=System.nanoTime()+budgetMs*1_000_000L
             val key = UUID.randomUUID().toString()
@@ -253,22 +255,34 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
             if(reply["status"].atom()!="true") return null.also { diagnose(DesktopSourceFailure.SCRIPT) }
             val url=reply["result"].obj()?.get("data").obj()?.get("url").atom()
                 ?:return null.also{diagnose(DesktopSourceFailure.UNSUPPORTED)}
-            return permittedSourceUri(url,source.hosts).also { if(it==null) diagnose(DesktopSourceFailure.AUTHORIZATION) }
+            permittedSourceUri(url,source.hosts)?.let{return it}
+            if(readMediaOrigin) {
+                val target=runCatching{ URI(url) }.getOrNull()
+                val name=target?.host?.lowercase(Locale.ROOT)
+                if(target!=null && name!=null && target.rawQuery==null)
+                    permittedSourceUri(url,setOf(name))?.let{return it}
+                diagnose(DesktopSourceFailure.MEDIA_UNSAFE)
+            } else diagnose(DesktopSourceFailure.AUTHORIZATION)
+            return null
         }
     }
 }
-internal data class ScriptCandidate(val source: DesktopScript, val track: Track, val quality: AudioQuality, val uri: URI)
+internal data class ScriptCandidate(val source: DesktopScript, val track: Track, val quality: AudioQuality, val uri: URI, val oneTimeAudioHost:String?=null) {
+    val mediaHosts:Set<String> get()=if(oneTimeAudioHost==null)source.hosts else setOf(oneTimeAudioHost)
+}
 /**
  * Same LX request IDs/payload and descending quality order as Android. Desktop intentionally probes
  * scripts in priority order at a given quality rather than racing many HTTP requests while gaming.
  * Like mobile, discovers authorized equivalent tracks only after primary and attached matches fail.
  */
+private object DesktopMediaGrantStop:RuntimeException(null,null,false,false)
 internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) {
     suspend fun <T : Any> firstPlayable(
         track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
         preferredSourceId:String? = null, discoverAlternates: suspend (Set<String>)->List<Track> = {emptyList()},
         skipCandidate:(DesktopScript,Track)->Boolean={_,_->false},
         onFailure:(DesktopSourceFailure)->Unit={},
+        approveNewMediaOrigin:(suspend (DesktopScript,URI)->Boolean)?=null,
         accept: suspend (ScriptCandidate) -> T?
     ): T? = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
@@ -294,20 +308,33 @@ internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) 
                         val available = declared[candidate.source.code] ?: return@use null
                         if (quality.lxType !in available && !(available.isEmpty() && quality == AudioQuality.Q128K)) return@use null
                         if(skipCandidate(source,candidate))return@use null
-                        musicUrl(candidate,quality,remaining().coerceIn(100L,4_000L))
+                        musicUrl(candidate,quality,remaining().coerceIn(100L,4_000L),approveNewMediaOrigin!=null)
                     }
                 } catch (stop: CancellationException) {
                     throw stop
                 } catch (_: Exception) {
                     failed.add(source.id); onFailure(DesktopSourceFailure.SCRIPT);null
                 } ?: continue
-                accept(ScriptCandidate(source, candidate, quality, result))?.let { return it }
+                val mediaHost=result.host.lowercase(Locale.ROOT)
+                val added=mediaHost !in source.hosts
+                if(added) {
+                    if(approveNewMediaOrigin==null)continue
+                    if(!DesktopSourceHttp.verifyOneTimeMediaOrigin(result)) {
+                        onFailure(DesktopSourceFailure.MEDIA_UNSAFE);continue
+                    }
+                    // A denial is final for this attempt; do not repeatedly prompt or connect.
+                    if(!approveNewMediaOrigin(source,result)) {
+                        onFailure(DesktopSourceFailure.MEDIA_PERMISSION);throw DesktopMediaGrantStop
+                    }
+                }
+                accept(ScriptCandidate(source,candidate,quality,result,mediaHost.takeIf{added}))?.let { return it }
+                if(added) {onFailure(DesktopSourceFailure.MEDIA);throw DesktopMediaGrantStop}
                 onFailure(DesktopSourceFailure.MEDIA)
             }
             return null
         }
 
-        resolve(candidates)?.let {return@withContext it}
+        try {resolve(candidates)?.let {return@withContext it}} catch(_:DesktopMediaGrantStop) {return@withContext null}
         val supported=platforms.intersect(setOf("wy","tx","kw","kg"))
         val remainingPlatforms=(supported-candidates.map {it.source.code}.toSet()).ifEmpty {supported}
         val budget=remaining().coerceAtMost(3500)
@@ -317,6 +344,6 @@ internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) 
                 candidate.source.code in remainingPlatforms &&
                 com.lxpure.music.core.musicsdk.LxTrackMatch.isTrackMatch(track,candidate) }
             .distinctBy(Track::source).take(3)
-        resolve(alternate)
+        try {resolve(alternate)} catch(_:DesktopMediaGrantStop) {null}
     }
 }

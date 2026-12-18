@@ -66,6 +66,28 @@ internal object DesktopSourceHttp : ScriptRequest {
         return base.newBuilder().proxy(selected).dns(Dns.SYSTEM).build()
     }
 
+    internal fun verifyOneTimeMediaOrigin(target:URI):Boolean=runCatching {
+        val host=target.host.lowercase(Locale.ROOT)
+        check(target.rawQuery==null && permittedSourceUri(target.toASCIIString(),setOf(host))!=null)
+        if(com.sun.jna.Platform.isWindows()) {
+            val selected=windowsManualSourceProxy(target) ?:
+                ProxySelector.getDefault()?.select(URI("https",target.host,null,null))?.firstOrNull() ?: Proxy.NO_PROXY
+            // CONNECT by name hides the target IP from this app. Never move a new,
+            // one-time origin onto direct networking to get around a configured proxy.
+            check(selected.type()==Proxy.Type.DIRECT)
+        }
+        requirePublicSourceAddresses(Dns.SYSTEM.lookup(host))
+        true
+    }.getOrDefault(false)
+
+    private fun sourceAudioClient(base:OkHttpClient,target:URI,candidate:ScriptCandidate):OkHttpClient {
+        if(candidate.oneTimeAudioHost==null)return approvedWindowsSourceClient(base,target,candidate.mediaHosts)
+        check(target.host.equals(candidate.oneTimeAudioHost,true) && verifyOneTimeMediaOrigin(target))
+        // This base keeps public-only DNS for the actual direct socket, no cookies,
+        // auth, redirect, or connection retry. A media grant is never a script grant.
+        return base
+    }
+
     private const val MAX_BODY = 135_000L
     private const val MAX_AUDIO_BYTES = 180_000_000L
     private fun client(timeout:Long,connect:Long=minOf(1_500,timeout),read:Long=minOf(4_500,timeout)) =
@@ -305,11 +327,11 @@ internal object DesktopSourceHttp : ScriptRequest {
     /** Explicit source test: inspect a bounded byte prefix without staging or playing audio. */
     suspend fun probeAudioCandidate(candidate:ScriptCandidate):Boolean =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val target=permittedSourceUri(candidate.uri.toASCIIString(),candidate.source.hosts)?:return@withContext false
+            val target=permittedSourceUri(candidate.uri.toASCIIString(),candidate.mediaHosts)?:return@withContext false
             val req=Request.Builder().url(target.toString().toHttpUrl()).get()
                 .header("Range","bytes=0-511").header("Accept-Encoding","identity").build()
             try {
-                approvedWindowsSourceClient(seekableHttp,target,candidate.source.hosts).newCall(req).awaitExternalProbe().use { reply ->
+                sourceAudioClient(seekableHttp,target,candidate).newCall(req).awaitExternalProbe().use { reply ->
                     if(reply.code !in setOf(200,206) || reply.header("Content-Encoding")?.lowercase() !in setOf(null,"identity"))
                         return@use false
                     if(reply.code==206 && reply.header("Content-Range")?.startsWith("bytes 0-")!=true)return@use false
@@ -333,12 +355,12 @@ internal object DesktopSourceHttp : ScriptRequest {
 
     private suspend fun sourceRange(candidate:ScriptCandidate,cache:DesktopAudioRangeCache?):DesktopAudioRanges? =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val uri=permittedSourceUri(candidate.uri.toASCIIString(),candidate.source.hosts)?:return@withContext null
-            val client=try {approvedWindowsSourceClient(seekableHttp,uri,candidate.source.hosts)}
+            val uri=permittedSourceUri(candidate.uri.toASCIIString(),candidate.mediaHosts)?:return@withContext null
+            val client=try {sourceAudioClient(seekableHttp,uri,candidate)}
                 catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
                 catch(_:Exception){return@withContext null}
-            DesktopAudioRanges.probe(client,uri.toString().toHttpUrl(),cache,
-                candidate.source.contentId+":"+candidate.quality.lxType)
+            DesktopAudioRanges.probe(client,uri.toString().toHttpUrl(),cache.takeIf{candidate.oneTimeAudioHost==null},
+                candidate.source.contentId+":"+candidate.quality.lxType+"\u0000"+candidate.oneTimeAudioHost.orEmpty())
         }
 
     suspend fun rangeApprovedAudio(input:URI,hosts:Set<String>,cache:DesktopAudioRangeCache?=null,
@@ -350,8 +372,8 @@ internal object DesktopSourceHttp : ScriptRequest {
     /** Private bounded staging. Selecting another song cancels the HTTP call and any partial file. */
     suspend fun stage(candidate:ScriptCandidate,directory:Path,onBytes:((Long,Long?)->Unit)?=null):Path? =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val uri=permittedSourceUri(candidate.uri.toASCIIString(),candidate.source.hosts)?:return@withContext null
-            val client=try {approvedWindowsSourceClient(mediaHttp,uri,candidate.source.hosts)}
+            val uri=permittedSourceUri(candidate.uri.toASCIIString(),candidate.mediaHosts)?:return@withContext null
+            val client=try {sourceAudioClient(mediaHttp,uri,candidate)}
                 catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
                 catch(_:Exception){return@withContext null}
             val request=Request.Builder().url(uri.toString().toHttpUrl()).get().build()

@@ -39,6 +39,9 @@ import kotlin.coroutines.resumeWithException
 import kotlin.io.path.name
 import kotlin.io.path.nameWithoutExtension
 
+internal data class DesktopMediaApproval(val id:String,val host:String,val sourceName:String)
+private data class InflightMediaApproval(val prompt:DesktopMediaApproval,val answer:kotlinx.coroutines.CompletableDeferred<Boolean>)
+
 internal class DesktopSession(
     silent: Boolean = false,
     private val scripts: () -> List<DesktopScript> = { emptyList() },
@@ -69,6 +72,24 @@ internal class DesktopSession(
     private var engine=NativeSoundEngine(silentEngine)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val guard = Mutex()
+    private val pendingMedia=AtomicReference<InflightMediaApproval?>()
+    private val _mediaApproval=MutableStateFlow<DesktopMediaApproval?>(null)
+    val mediaApproval=_mediaApproval.asStateFlow()
+    fun answerMediaApproval(id:String,allow:Boolean) {
+        pendingMedia.get()?.takeIf{it.prompt.id==id}?.answer?.complete(allow)
+    }
+    private suspend fun askForAudioOrigin(source:DesktopScript,uri:java.net.URI):Boolean {
+        val ask=InflightMediaApproval(DesktopMediaApproval(java.util.UUID.randomUUID().toString(),
+            uri.host.lowercase(java.util.Locale.ROOT),source.name.filterNot(Char::isISOControl).take(70)),
+            kotlinx.coroutines.CompletableDeferred())
+        check(pendingMedia.compareAndSet(null,ask))
+        _mediaApproval.value=ask.prompt
+        return try {kotlinx.coroutines.withTimeoutOrNull(45_000L){ask.answer.await()}==true}
+        finally {
+            pendingMedia.compareAndSet(ask,null)
+            _mediaApproval.compareAndSet(ask.prompt,null)
+        }
+    }
     private val transition=AtomicReference<Job?>()
     private val manualTransition=AtomicReference<Job?>()
     private val waitingForInternet=AtomicReference<Job?>()
@@ -1154,10 +1175,13 @@ internal class DesktopSession(
             val sourceFailures=linkedSetOf<com.lxpure.music.core.userapi.DesktopSourceFailure>()
             val resolved=fallback.firstPlayable(song.copy(alternates=linked),selection.quality,active,
                 onFailure={sourceFailures.add(it)},
+                approveNewMediaOrigin=if(play) ::askForAudioOrigin else null,
                 allowAlternates=crossPlatform,preferredSourceId=prefer,
                 discoverAlternates={codes->dynamicLookup(song,codes)}) { candidate ->
                 acceptBoundedSource(candidate,play,resume,if(active.size>1)sourceCandidateTimeoutMs else 30_000L)
-            } ?: error(com.lxpure.music.core.userapi.DesktopSourceFailure.entries.firstOrNull{it in sourceFailures}?.hint
+            } ?: error((listOf(com.lxpure.music.core.userapi.DesktopSourceFailure.MEDIA_PERMISSION,
+                com.lxpure.music.core.userapi.DesktopSourceFailure.MEDIA_UNSAFE) +
+                com.lxpure.music.core.userapi.DesktopSourceFailure.entries).firstOrNull{it in sourceFailures}?.hint
                 ?:com.lxpure.music.core.userapi.DesktopSourceFailure.UNSUPPORTED.hint)
             playable=true
             activeResolved=resolved.candidate.track
