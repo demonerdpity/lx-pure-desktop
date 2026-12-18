@@ -259,7 +259,10 @@ internal object DesktopSourceHttp : ScriptRequest {
             val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10)
             repeat(4) {
                 check(seen.add(url))
-                val client=publicTransport?.takeIf { eligiblePublicArtwork(url,official) }?:documentHttp
+                val base=publicTransport?.takeIf { eligiblePublicArtwork(url,official) }?:documentHttp
+                // The app already validated this exact cover host; honor the OS proxy just
+                // as approved source audio does. Each redirect is independently validated.
+                val client=approvedWindowsSourceClient(base,url,approved)
                 val req=Request.Builder().url(url.toASCIIString().toHttpUrl()).get().build()
                 val call=client.newCall(req)
                 call.timeout().deadlineNanoTime(deadline)
