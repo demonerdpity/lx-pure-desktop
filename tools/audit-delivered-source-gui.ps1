@@ -19,7 +19,9 @@ public struct Rect { public int left,top,right,bottom; }
 [DllImport("user32.dll")] public static extern void mouse_event(int flags,int x,int y,int data,int extra);
 }
 '@
-$proc=Start-Process $app -PassThru
+$errFile=Join-Path (Resolve-Path build).Path 'isolated-ui-stderr.txt'
+$outFile=Join-Path (Resolve-Path build).Path 'isolated-ui-stdout.txt'
+$proc=Start-Process $app -WorkingDirectory (Split-Path -Parent $app) -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru
 $root=[Windows.Automation.AutomationElement]::RootElement
 $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$proc.Id)
 function Get-Ui([string]$label) {
@@ -45,7 +47,15 @@ try {
     Start-Sleep -Milliseconds 250
   }
   $hwnd=$proc.MainWindowHandle
-  if($hwnd -eq 0){throw "App launched but did not expose a native window"}
+  if($hwnd -eq 0){
+    Write-Host "Launcher pid=$($proc.Id) exited=$($proc.HasExited) session=$([Diagnostics.Process]::GetCurrentProcess().SessionId)"
+    if($proc.HasExited){Write-Host "Original GUI launcher exit code $($proc.ExitCode)"}
+    foreach($file in @($errFile,$outFile)){if(Test-Path $file){Get-Content -LiteralPath $file -Tail 35}}
+    Get-Process -Name LXPureDeskKotlin,javaw -ErrorAction SilentlyContinue | ForEach-Object {
+      Write-Host "Audit process name=$($_.ProcessName) Id=$($_.Id) Handle=$($_.MainWindowHandle) Session=$($_.SessionId)"
+    }
+    throw "App launched but did not expose a native window"
+  }
   [void][MouseAudit]::SetForegroundWindow($hwnd)
   Start-Sleep -Milliseconds 450
   if([MouseAudit]::GetForegroundWindow() -ne $hwnd){throw "Cannot safely capture unfocused app"}
