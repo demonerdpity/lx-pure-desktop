@@ -10,6 +10,7 @@ public static class MouseAudit {
 public struct Rect { public int left,top,right,bottom; }
 [DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr hwnd,out Rect rect);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr hWnd,System.IntPtr after,int x,int y,int cx,int cy,uint flags);
 [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
 [DllImport("user32.dll")] public static extern void mouse_event(int flags,int x,int y,int data,int extra);
@@ -140,7 +141,15 @@ try {
   Save-AuditFrame 'integrated-netease-public-search'
   Click-Captured 33 134
   Start-Sleep -Milliseconds 750
+  $initialWidth=$r.right-$r.left
+  if(-not [MouseAudit]::SetWindowPos($hwnd,[IntPtr]::Zero,8,10,960,650,4)){throw 'Could not fit exact installed app window onto the isolated screen'}
+  Start-Sleep -Milliseconds 650
+  if(-not [MouseAudit]::GetWindowRect($hwnd,[ref]$r)){throw 'No visible settings bounds'}
   Save-AuditFrame 'integrated-settings-before-platform-scope'
+  $currentWidth=$r.right-$r.left
+  Click-Captured 145 ([int](195*$initialWidth/$currentWidth))
+  Start-Sleep -Milliseconds 850
+  Save-AuditFrame 'integrated-settings-after-platform-scope'
 } finally {
   Set-Clipboard -Value ''
   if(-not $proc.HasExited){Stop-Process -Id $proc.Id -Force}
