@@ -68,6 +68,8 @@ try {
   $r=[MouseAudit+Rect]::new()
   if(-not [MouseAudit]::GetWindowRect($hwnd,[ref]$r)){throw "No measured application window"}
   Write-Host "APP_RECT $($r.left),$($r.top),$($r.right),$($r.bottom)"
+  function Save-AuditFrame([string]$stage) {
+  Write-Host "CAPTURE_STAGE $stage"
   $bmp=[Drawing.Bitmap]::new($r.right-$r.left,$r.bottom-$r.top)
   $gfx=[Drawing.Graphics]::FromImage($bmp)
   try {
@@ -80,8 +82,15 @@ try {
       for($x=0;$x -lt $data.Length;$x+=1000){Write-Host ('AUDIT_JPEG '+$data.Substring($x,[Math]::Min(1000,$data.Length-$x)))}
     }finally{$jpg.Dispose();$scaled.Dispose()}
   }finally{$gfx.Dispose();$bmp.Dispose()}
-  Click-Ui '设置'
-  Click-Ui '自定义音源管理*'
+  }
+  function Click-Captured([int]$x,[int]$y) {
+    [void][MouseAudit]::SetCursorPos(($r.left+[int]($x*($r.right-$r.left)/600)),($r.top+[int]($y*($r.right-$r.left)/600)))
+    [MouseAudit]::mouse_event(2,0,0,0,0);[MouseAudit]::mouse_event(4,0,0,0,0)
+    Start-Sleep -Milliseconds 500
+  }
+  # Coordinates from the previous genuine installed window capture, scaled to current bounds.
+  Click-Captured 38 161
+  Save-AuditFrame 'source-manager'
   foreach($slug in @('xinghai','suyin','changqing')){
     Click-Ui '在线链接*'
     Click-Ui 'HTTPS 音源链接*'
