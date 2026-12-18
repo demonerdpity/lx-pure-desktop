@@ -213,6 +213,16 @@ try {
   Write-Host 'Pressing actual Play on the public same-recording candidate, only the one enabled source and no cross-platform fallback'
   Click-Captured 177 140
   Save-AuditFrame 'suyin-actual-play-entry'
+  # The recorded normal full player displayed its primary white Play triangle
+  # at this measured position; use the actual button, not just the search row.
+  $full=Read-AuditBitmap
+  try {
+    $button=$full.GetPixel(452,233)
+    if($button.R -lt 220 -or $button.G -lt 220 -or $button.B -lt 220){
+        throw 'The recognizable full-player primary Play button was not visible'}
+  } finally {$full.Dispose()}
+  Click-Captured 465 233
+  Save-AuditFrame 'suyin-actual-primary-play-button'
   Start-Sleep -Seconds 4
   Save-AuditFrame 'suyin-actual-play-after-4s'
   Start-Sleep -Seconds 10
