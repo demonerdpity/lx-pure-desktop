@@ -147,6 +147,16 @@ internal object DesktopSourceHttp : ScriptRequest {
             val value=raw.content()?.takeIf {it.length<=2_048 && it.none(Char::isISOControl)}?:continue
             val key=name.lowercase(Locale.ROOT)
             if(key=="user-agent")continue // A script cannot turn desktop into a privileged mobile client.
+            if(key=="x-client") {
+                // Origin has already been approved for this specific script. Keep the
+                // unmodified public metadata that its own LX preload actually yields.
+                // Never forward a mobile identity, secret, or caller-supplied header to another path/origin.
+                if(method=="GET" && target.host.equals("yy.kxwa.top",true) && target.rawPath=="/lx/api/token.php" &&
+                    value.matches(Regex("""XingHaiMusicSource/v[0-9]{1,3}(\.[0-9]{1,3}){2} \(unknown\)"""))) {
+                    request.header("X-Client",value)
+                }
+                continue
+            }
             if(key in permittedHeaders || (key=="x-token" && options["verifiedSourceToken"].content()=="true"))
                 request.header(name,value)
         }
