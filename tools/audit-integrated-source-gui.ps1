@@ -95,14 +95,29 @@ try {
     Click-Captured 416 233
     Start-Sleep -Seconds 10
     Save-AuditFrame $slug
-    # Do not activate an unverified external script by approving its suggested
-    # network permissions. The following click saves the exact file disabled.
-    Click-Captured 355 253
+    if($slug -eq 'suyin') {
+      # Only this documented public directory is in scope, not the other declared hosts.
+      Click-Captured 228 214
+      [Windows.Forms.SendKeys]::SendWait('^a')
+      Set-Clipboard -Value 'oiapi.net'
+      [Windows.Forms.SendKeys]::SendWait('^v')
+      [Windows.Forms.SendKeys]::SendWait('^a')
+      Set-Clipboard -Value 'NOT-COPIED-FROM-TEXTBOX'
+      [Windows.Forms.SendKeys]::SendWait('^c')
+      if((Get-Clipboard -Raw).Trim() -ne 'oiapi.net'){throw 'Only the explicitly verified catalog domain can be enabled'}
+      Click-Captured 411 253
+    } else {
+      # These two originals stay disabled until an authorized playback path is independently known.
+      Click-Captured 355 253
+    }
     Start-Sleep -Milliseconds 850
     Save-AuditFrame ("saved-"+$slug)
     Click-Captured 371 201
   }
   Save-AuditFrame 'integrated-source-list'
+  [Windows.Forms.SendKeys]::SendWait('^k')
+  Start-Sleep -Milliseconds 650
+  Save-AuditFrame 'integrated-documented-search-entry'
 } finally {
   Set-Clipboard -Value ''
   if(-not $proc.HasExited){Stop-Process -Id $proc.Id -Force}
