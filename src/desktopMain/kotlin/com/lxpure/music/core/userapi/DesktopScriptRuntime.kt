@@ -76,7 +76,44 @@ internal fun permittedSourceUri(raw: String, hosts: Set<String>): URI? {
     return parsed
 }
 
-internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
+internal class DesktopScriptRuntime(
+    private val bridge: ScriptRequest? = null, private val reuseReady:Boolean=false
+) {
+    private data class Held(val source:DesktopScript,val pointer:Pointer,val session:SourceSession,val epoch:Long)
+    // QuickJS has a thread-local stack bound. All reused native calls, including
+    // cleanup, execute on the one owner thread. Only one source is kept alive.
+    private val owner = lazy { java.util.concurrent.ScheduledThreadPoolExecutor(1) { task ->
+        Thread(task,"lx-source-owner").apply { isDaemon=true }
+    }.apply { removeOnCancelPolicy=true; executeExistingDelayedTasksAfterShutdownPolicy=false } }
+    private val epoch=java.util.concurrent.atomic.AtomicLong()
+    private val ended=java.util.concurrent.atomic.AtomicBoolean()
+    private var held:Held?=null
+    private var expiry:java.util.concurrent.ScheduledFuture<*>?=null
+
+    private fun dropHeld() {
+        expiry?.cancel(false)
+        expiry=null
+        val old=held
+        held=null
+        old?.let {api.lxq_close(it.pointer)}
+    }
+
+    fun invalidateReady() {
+        val next=epoch.incrementAndGet()
+        if(owner.isInitialized()) runCatching { owner.value.execute {
+            if((held?.epoch?:Long.MAX_VALUE)<next)dropHeld()
+        } }
+    }
+
+    fun closeReady() {
+        if(!ended.compareAndSet(false,true))return
+        epoch.incrementAndGet()
+        if(owner.isInitialized()) {
+            owner.value.execute(::dropHeld)
+            owner.value.shutdown()
+        }
+    }
+
     private val api: NativeScriptApi by lazy {
         val library = System.mapLibraryName("lxsandbox")
         val packaged = System.getProperty("compose.application.resources.dir")?.let { Path.of(it).resolve(library) }
@@ -112,24 +149,76 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
     }
 
     private data class RuntimeEvent(val action: String, val body: JsonElement)
-    internal fun <T> use(source: DesktopScript, diagnose:(DesktopSourceFailure)->Unit={},
-        action: SourceSession.() -> T): T {
+    private fun open(source:DesktopScript):Pointer {
         val code = LxScriptParser.normalizeScript(source.code)
         require('\u0000' !in code && code.toByteArray().size <= LxScriptParser.MAX_SINGLE_SCRIPT_BYTES)
         val tags = LxScriptParser.parse(code, source.name)
         val metadata = JsonArray(listOf(tags.id, tags.name, tags.description, tags.version, tags.author, tags.homepage)
             .map { JsonPrimitive(it.take(900)) })
         val key = UUID.randomUUID().toString().replace("-", "")
-        val runtime = api.lxq_open(preload, metadata.toString(), code, key, utility)
+        return api.lxq_open(preload, metadata.toString(), code, key, utility)
             ?: error("音源脚本未能初始化")
-        return try { SourceSession(runtime, source, diagnose).action() } finally { api.lxq_close(runtime) }
+    }
+
+    internal fun <T> use(source:DesktopScript, diagnose:(DesktopSourceFailure)->Unit={},
+        action:SourceSession.()->T):T {
+        if(!reuseReady) {
+            val pointer=open(source)
+            return try { SourceSession(pointer,source,diagnose).action() } finally { api.lxq_close(pointer) }
+        }
+        val requestedEpoch=epoch.get()
+        check(!ended.get())
+        val exact=source.copy(hosts=source.hosts.toSet())
+        val pending=owner.value.submit<T> {
+            check(!ended.get() && epoch.get()==requestedEpoch)
+            expiry?.cancel(false)
+            expiry=null
+            val existing=held
+            val active=if(existing!=null && existing.source==exact && existing.epoch==requestedEpoch) {
+                existing.also { it.session.beginReuse(diagnose) }
+            } else {
+                dropHeld()
+                val pointer=open(exact)
+                Held(exact,pointer,SourceSession(pointer,exact,diagnose){
+                    !ended.get() && epoch.get()==requestedEpoch
+                },requestedEpoch).also {held=it}
+            }
+            try {
+                val result=active.session.action()
+                check(!ended.get() && epoch.get()==requestedEpoch)
+                if(!active.session.canRetain)dropHeld()
+                else expiry=owner.value.schedule({dropHeld()},90,java.util.concurrent.TimeUnit.SECONDS)
+                result
+            } catch(error:Throwable) {
+                dropHeld()
+                throw error
+            }
+        }
+        return try {pending.get()} catch(error:java.util.concurrent.ExecutionException) {
+            throw(error.cause?:error)
+        } catch(error:InterruptedException) {
+            pending.cancel(false)
+            invalidateReady()
+            Thread.currentThread().interrupt()
+            throw CancellationException("音源已取消",error)
+        }
     }
 
     private enum class ScriptPhase { Startup, OptionalAfterInit, Song }
 
     // A runtime is opened, used, and closed on one IO worker. No calls are made concurrently.
     internal inner class SourceSession(private val pointer: Pointer, private val source: DesktopScript,
-        private val diagnose:(DesktopSourceFailure)->Unit) {
+        private var diagnose:(DesktopSourceFailure)->Unit,private val authorized:()->Boolean={true}) {
+        private var healthy=true
+        val canRetain:Boolean get()=healthy && capabilities?.isNotEmpty()==true
+        fun beginReuse(next:(DesktopSourceFailure)->Unit) {
+            diagnose=next
+            // No pending timers or post-response/update events may become the next song's HTTP.
+            timers.clear()
+            waitFor("desktop-request-drained",System.nanoTime()+100_000_000L,phase=ScriptPhase.OptionalAfterInit)
+            timers.clear()
+            httpRemaining=3
+        }
         private val timers = mutableMapOf<Long, Long>()
         private var httpRemaining = 3
         private var startupHttpRemaining = 2
@@ -141,6 +230,7 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
         private fun waitFor(action:String,deadline:Long,key:String?=null,phase:ScriptPhase=ScriptPhase.Song):JsonObject? {
             var events = 0
             while (System.nanoTime() < deadline && events < 128) {
+                if(!authorized())throw CancellationException("音源配置已更改")
                 if (api.lxq_pump(pointer) < 0) return null
                 while (events < 128) {
                     val name = api.lxq_event_action(pointer)?.getString(0, "UTF-8") ?: break
@@ -161,6 +251,7 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
                         }
                         "timer_clear" -> event.body.items().firstOrNull().atom()?.toLongOrNull()?.let(timers::remove)
                         "request" -> {
+                            if(!authorized())throw CancellationException("音源配置已更改")
                             val body = event.body.obj() ?: continue
                             val requestKey = body["requestKey"].atom()?.takeIf { it.length <= 128 } ?: continue
                             val url = body["url"].atom().orEmpty()
@@ -220,7 +311,7 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
         }
         fun supported(): Map<String, List<String>> {
             capabilities?.let {return it}
-            val init=waitFor("init",System.nanoTime()+1_500_000_000L,phase=ScriptPhase.Startup)
+            val init=waitFor("init",System.nanoTime()+5_000_000_000L,phase=ScriptPhase.Startup)
             if(init?.get("status").atom()!="true") return emptyMap<String,List<String>>().also{capabilities=it}
             val listed=init?.get("info").obj()?.get("sources").obj().orEmpty().mapNotNull { (platform,item)->
                 val support = item.obj() ?: return@mapNotNull null
@@ -236,6 +327,7 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
         }
         fun musicUrl(track: Track, quality: AudioQuality, budgetMs:Long=4_000L, readMediaOrigin:Boolean=false): URI? {
             if(supported().isEmpty()) {diagnose(DesktopSourceFailure.SCRIPT);return null}
+            healthy=false
             val deadline=System.nanoTime()+budgetMs*1_000_000L
             val key = UUID.randomUUID().toString()
             call("request", buildJsonObject {
@@ -255,13 +347,13 @@ internal class DesktopScriptRuntime(private val bridge: ScriptRequest? = null) {
             if(reply["status"].atom()!="true") return null.also { diagnose(DesktopSourceFailure.SCRIPT) }
             val url=reply["result"].obj()?.get("data").obj()?.get("url").atom()
                 ?:return null.also{diagnose(DesktopSourceFailure.UNSUPPORTED)}
-            permittedSourceUri(url,source.hosts)?.let{return it}
+            permittedSourceUri(url,source.hosts)?.let{healthy=true;return it}
             val target=runCatching{ URI(url) }.getOrNull()
             val name=target?.host?.lowercase(Locale.ROOT)
             val newMedia=if(target!=null && name!=null && target.rawQuery==null)
                 permittedSourceUri(url,setOf(name)) else null
             if(newMedia==null) diagnose(DesktopSourceFailure.MEDIA_UNSAFE)
-            else if(readMediaOrigin)return newMedia
+            else if(readMediaOrigin){healthy=true;return newMedia}
             else diagnose(DesktopSourceFailure.MEDIA_PERMISSION)
             return null
         }
@@ -277,6 +369,8 @@ internal data class ScriptCandidate(val source: DesktopScript, val track: Track,
  */
 private object DesktopMediaGrantStop:RuntimeException(null,null,false,false)
 internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) {
+    fun invalidateReady()=runtime.invalidateReady()
+    fun closeReady()=runtime.closeReady()
     suspend fun <T : Any> firstPlayable(
         track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
         preferredSourceId:String? = null, discoverAlternates: suspend (Set<String>)->List<Track> = {emptyList()},
