@@ -90,7 +90,7 @@ try {
   }
   # Coordinates from the previous genuine installed window capture, scaled to current bounds.
   Click-Captured 38 161
-  foreach($slug in @('xinghai','suyin','changqing')){
+  foreach($slug in @('suyin')){
     Click-Captured 174 102
     Click-Captured 240 192
     Set-Clipboard -Value "https://gh-proxy.org/raw.githubusercontent.com/pdone/lx-music-source/main/$slug/latest.js"
@@ -99,13 +99,22 @@ try {
     Click-Captured 416 233
     Start-Sleep -Seconds 10
     Save-AuditFrame $slug
-    # Reviewed all three identical confirmation layouts in run 50206533464.
-    # This is the middle "先保存为停用" button, not the activate action to its right.
-    Click-Captured 355 253
-    Start-Sleep -Milliseconds 650
-    Save-AuditFrame "$slug-saved"
-    # Dismiss the displayed "知道了" save receipt before the next import.
-    Click-Captured 371 201
+    # Same real modal as in run 50206533464. Only the documented public
+    # OIAPI provider is in scope; never keep the secondary suggested domain.
+    Click-Captured 228 214
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Set-Clipboard -Value 'oiapi.net'
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Set-Clipboard -Value 'NOT-COPIED-FROM-TEXTBOX'
+    [Windows.Forms.SendKeys]::SendWait('^c')
+    if((Get-Clipboard -Raw).Trim() -ne 'oiapi.net'){throw 'No explicit single approved domain verified; activation not clicked.'}
+    Save-AuditFrame 'suyin-one-domain-before-enable'
+    Click-Captured 411 253
+    Start-Sleep -Milliseconds 1200
+    Save-AuditFrame 'suyin-one-domain-after-enable'
+    # Empty library. Neither Play nor the automatic copyrighted-catalogue
+    # speed probe is selected. No actual sound or service credentials.
   }
 } finally {
   Set-Clipboard -Value ''
