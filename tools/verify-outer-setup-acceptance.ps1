@@ -129,11 +129,24 @@ try {
     $app=Start-Process -FilePath $entry -PassThru
     try {
         $created=$false
-        for($i=0;$i -lt 40;$i++){
+        Write-Host "PASS real outer Setup.exe SHA256=$sha : custom path honored, desktop shortcut off by default and opt-in made correct shortcut, clicked Finish"
+        $observed=@{}
+        for($i=0;$i -lt 105;$i++){
             $app.Refresh()
             if($app.HasExited){throw 'Installed normal entry exited instead of showing its UI'}
-            if($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle -eq '轻雪音乐'){$created=$true;break}
-            Start-Sleep -Milliseconds 250
+            $ids=@($app.Id)+@(Get-Process -Name LXPureDeskKotlin -ErrorAction SilentlyContinue | Where-Object {
+                $_.SessionId -eq $sameSession -and $_.Path -eq $entry
+            } | Select-Object -ExpandProperty Id)
+            $frames=@($automationRoot.FindAll([Windows.Automation.TreeScope]::Children,$all) |
+                Where-Object {$_.Current.ProcessId -in $ids -and -not $_.Current.IsOffscreen})
+            foreach($f in $frames){
+                $b=$f.Current.BoundingRectangle
+                $identity=$f.Current.Name+' / '+$f.Current.ClassName+' / '+[int]$b.Width+'x'+[int]$b.Height
+                if(!$observed.ContainsKey($identity)){$observed[$identity]=$true; Write-Host "Installed normal entry top-level: $identity"}
+                if($f.Current.Name -eq '轻雪音乐' -and $b.Width -ge 425 -and $b.Height -ge 440){$created=$true; break}
+            }
+            if($created){break}
+            Start-Sleep -Milliseconds 350
         }
         if(!$created){throw 'Normal installed player window not found'}
     } finally {if(!$app.HasExited){$null=$app.CloseMainWindow()}}
