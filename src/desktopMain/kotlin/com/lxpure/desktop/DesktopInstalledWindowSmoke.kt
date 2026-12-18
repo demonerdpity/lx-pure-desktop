@@ -40,7 +40,7 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
         exitProcess(71)
     },"lx-preview-window-proof-watchdog").apply {isDaemon=true;start()}
     application {
-        val state=rememberWindowState(width=900.dp,height=580.dp)
+        val state=rememberWindowState(width=520.dp,height=440.dp)
         val placement=remember {DesktopWindowPlacement()}
         Window(onCloseRequest={
             Files.writeString(output,"FAIL installed window: closed unexpectedly during "+stage.get())
@@ -80,6 +80,34 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
                     withTimeout(4500){while(frame.location==before.location)delay(30)}
                     check(frame.size==before.size) {"Dragging the title resized the window."}
                     phase("resizing actual Windows corner by mouse without moving top-left")
+                    val resizedCandidate=Rectangle(frame.bounds)
+                    phase("repeating short title drags without changing window size or maximizing")
+                    repeat(4) { index ->
+                        val starting=Rectangle(frame.bounds)
+                        val direction=if(index % 2==0) -1 else 1
+                        drag(starting.x+starting.width/3,starting.y+22,direction*12,0)
+                        withTimeout(2500){while(frame.location==starting.location)delay(25)}
+                        check(!placement.maximized && frame.size==resizedCandidate.size) {"A short drag changed window size or maximized."}
+                    }
+                    phase("single mouse double-click maximizes, a separate double-click restores")
+                    val beforeDoubleClick=Rectangle(frame.bounds)
+                    suspend fun doubleClick(bounds:Rectangle) = withContext(Dispatchers.IO) {
+                        val mouse=Robot()
+                        mouse.mouseMove(bounds.x+bounds.width/3,bounds.y+22)
+                        repeat(2) {
+                            mouse.mousePress(InputEvent.BUTTON1_DOWN_MASK)
+                            Thread.sleep(35)
+                            mouse.mouseRelease(InputEvent.BUTTON1_DOWN_MASK)
+                            Thread.sleep(75)
+                        }
+                        mouse.waitForIdle()
+                    }
+                    doubleClick(beforeDoubleClick)
+                    withTimeout(4000){while(!placement.maximized)delay(25)}
+                    delay(600)
+                    doubleClick(frame.bounds)
+                    withTimeout(4000){while(placement.maximized || frame.bounds!=beforeDoubleClick)delay(25)}
+                    phase("resizing actual Windows corner by mouse without moving top-left")
                     val beforeResize=Rectangle(frame.bounds)
                     val shrinkX=if(beforeResize.maxX+48>monitor.maxX) -44 else 44
                     val shrinkY=if(beforeResize.maxY+34>monitor.maxY) -32 else 32
@@ -101,8 +129,9 @@ internal fun verifyInstalledDesktopWindow(output:Path) {
                     phase("restoring from minimize")
                     minimizeDesktopWindow(frame,state,false)
                     withTimeout(6500){while(isDesktopWindowMinimized(frame)||!frame.isShowing)delay(40)}
+                    val scale=frame.graphicsConfiguration.defaultTransform.scaleX
                     stage.set("exiting after successful window checks")
-                    Files.writeString(output,"PASS installed $DESKTOP_PREVIEW_VERSION undecorated window, real mouse caption drag and corner resize, maximize/restore and minimize/restore")
+                    Files.writeString(output,"PASS installed $DESKTOP_PREVIEW_VERSION undecorated window, continuous and short mouse caption drag, independent double-click maximize/restore, corner resize and minimize/restore; AWT scale=$scale")
                 } catch(error:Exception) {
                     Files.writeString(output,"FAIL installed window during "+stage.get()+": "+(error.message?:error::class.simpleName))
                 } finally {exitApplication()}
