@@ -61,3 +61,7 @@ jobs:
           if(!$test.Contains('refs/heads/ci/outer-setup-acceptance')){throw 'Unexpected acceptance guard'}
           Set-Content -LiteralPath build/outer-acceptance.ps1 -Value ($test.Replace('refs/heads/ci/outer-setup-acceptance','refs/heads/ci/isolated-runtime-reuse')) -NoNewline -Encoding utf8NoBOM
           ./build/outer-acceptance.ps1 -Setup 'build/compose/binaries/main/exe/LXPureDeskKotlin-0.4.7.exe'
+
+      - name: Reach the three exact source links from the same installed normal app
+        shell: pwsh
+        run: ./tools/audit-integrated-source-gui.ps1
