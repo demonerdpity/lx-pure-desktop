@@ -79,7 +79,7 @@ try {
     try{
       $scaled.Save($jpg,[Drawing.Imaging.ImageFormat]::Jpeg)
       $data=[Convert]::ToBase64String($jpg.ToArray())
-      for($x=0;$x -lt $data.Length;$x+=1000){Write-Host ('AUDIT_JPEG '+$data.Substring($x,[Math]::Min(1000,$data.Length-$x)))}
+      for($x=0;$x -lt $data.Length;$x+=1000){Write-Host ('AUDIT_JPEG '+$stage+' '+$data.Substring($x,[Math]::Min(1000,$data.Length-$x)))}
     }finally{$jpg.Dispose();$scaled.Dispose()}
   }finally{$gfx.Dispose();$bmp.Dispose()}
   }
@@ -90,8 +90,18 @@ try {
   }
   # Coordinates from the previous genuine installed window capture, scaled to current bounds.
   Click-Captured 38 161
-  Click-Captured 174 102
-  Save-AuditFrame 'online-link-dialog'
+  foreach($slug in @('xinghai','suyin','changqing')){
+    Click-Captured 174 102
+    Click-Captured 240 192
+    Set-Clipboard -Value "https://gh-proxy.org/raw.githubusercontent.com/pdone/lx-music-source/main/$slug/latest.js"
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    Start-Sleep -Milliseconds 400
+    Click-Captured 416 233
+    Start-Sleep -Seconds 10
+    Save-AuditFrame $slug
+    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Start-Sleep -Milliseconds 500
+  }
 } finally {
   Set-Clipboard -Value ''
   if(-not $proc.HasExited){Stop-Process -Id $proc.Id -Force}
