@@ -104,6 +104,8 @@ try {
     Click-Captured 355 253
     Start-Sleep -Milliseconds 650
     Save-AuditFrame "$slug-saved"
+    # Dismiss the displayed "知道了" save receipt before the next import.
+    Click-Captured 371 201
   }
 } finally {
   Set-Clipboard -Value ''
