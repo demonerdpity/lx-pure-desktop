@@ -72,6 +72,50 @@ class DesktopScriptRuntimeTest {
         assertEquals(listOf("$url?step=song"),calls)
     }
 
+    @Test fun slowReadySourceIsReusedAcrossSongsAndInvalidatedAfterPermissionChange() = runBlocking {
+        val calls=mutableListOf<String>()
+        val threads=linkedSetOf<Long>()
+        val source=DesktopScript("慢初始化隔离验证","""
+            /** @name 慢初始化隔离验证 */
+            const link='$url';
+            lx.on(lx.EVENT_NAMES.request, function(o) {
+                return new Promise(function(ok,fail){
+                    lx.request(link+'?song='+o.info.musicInfo.songmid,{},function(err){
+                        if(err)fail(err);else ok(link);
+                    });
+                });
+            });
+            setTimeout(function() {
+                lx.request(link+'?boot=1',{},function(err){
+                    if(!err)lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:'music',actions:['musicUrl'],qualitys:['flac']}}});
+                });
+            },1850);
+        """.trimIndent(), hosts)
+        val bridge=ScriptRequest { _,address,_ ->
+            calls.add(address)
+            threads.add(Thread.currentThread().id)
+            buildJsonObject {
+                put("statusCode",200);put("statusMessage","OK");put("binary",false);put("body","ok")
+                put("headers",buildJsonObject {});put("finalUrl",address)
+            }
+        }
+        val resolver=DesktopSourceFallback(DesktopScriptRuntime(bridge,reuseReady=true))
+        try {
+            val started=System.nanoTime()
+            assertEquals(url,resolver.firstPlayable(track,AudioQuality.FLAC,listOf(source)){it}?.uri.toString())
+            assertTrue((System.nanoTime()-started)/1_000_000L>=1_650L)
+            val next=track.copy(id="wy-second",songmid="second-0123")
+            assertEquals(url,resolver.firstPlayable(next,AudioQuality.FLAC,listOf(source)){it}?.uri.toString())
+            assertEquals(listOf("$url?boot=1","$url?song=fixture-0123","$url?song=second-0123"),calls)
+            assertEquals(1,threads.size)
+            resolver.invalidateReady()
+            assertNull(resolver.firstPlayable(next,AudioQuality.FLAC,listOf(source.copy(hosts=emptySet()))){it})
+            assertEquals(3,calls.size)
+            assertEquals(url,resolver.firstPlayable(next,AudioQuality.FLAC,listOf(source)){it}?.uri.toString())
+            assertEquals(2,calls.count { it.endsWith("?boot=1") })
+        } finally {resolver.closeReady()}
+    }
+
     @Test fun firstScriptErrorFallsBackThroughOriginalPreload() = runBlocking {
         val one = js("一号","throw Error('unavailable');")
         val two = js("二号","return '$url';")
