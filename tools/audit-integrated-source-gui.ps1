@@ -112,12 +112,28 @@ try {
     }
     Start-Sleep -Milliseconds 850
     Save-AuditFrame ("saved-"+$slug)
-    Click-Captured 371 201
+    if($slug -eq 'suyin'){Click-Captured 345 200}else{Click-Captured 371 201}
   }
   Save-AuditFrame 'integrated-source-list'
-  [Windows.Forms.SendKeys]::SendWait('^k')
+  Click-Captured 35 73
   Start-Sleep -Milliseconds 650
   Save-AuditFrame 'integrated-documented-search-entry'
+  $publicTitle='Monkeys Spinning Monkeys'
+  $searchFocused=$false
+  foreach($y in @(74,87,104,59)){
+    Click-Captured 246 $y
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Set-Clipboard -Value $publicTitle
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Set-Clipboard -Value 'NOT-COPIED-FROM-SEARCH-INPUT'
+    [Windows.Forms.SendKeys]::SendWait('^c')
+    if((Get-Clipboard -Raw).Trim() -eq $publicTitle){$searchFocused=$true;break}
+  }
+  if(!$searchFocused){throw 'The actual search box could not be independently verified'}
+  [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  Start-Sleep -Seconds 7
+  Save-AuditFrame 'integrated-documented-search-results'
 } finally {
   Set-Clipboard -Value ''
   if(-not $proc.HasExited){Stop-Process -Id $proc.Id -Force}
