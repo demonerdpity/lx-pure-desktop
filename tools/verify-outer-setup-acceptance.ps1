@@ -5,6 +5,24 @@ if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted
     throw 'Dedicated isolated Windows test only'
 }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LxOuterNative {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder name,int len);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint flags,uint millis,out UIntPtr result);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")] static extern IntPtr SetMessageTimeout(IntPtr h,uint msg,IntPtr wp,string text,uint flags,uint millis,out UIntPtr result);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder text,int len);
+    public static string Class(int id) { var b=new StringBuilder(100); if(id!=0) GetClassName(new IntPtr(id),b,b.Capacity); return b.ToString(); }
+    public static int Control(int id,uint msg) { UIntPtr r; if(SendMessageTimeout(new IntPtr(id),msg,IntPtr.Zero,IntPtr.Zero,2,2500,out r)==IntPtr.Zero) return -1; return (int)r.ToUInt32(); }
+    public static bool SetText(int id,string text) { UIntPtr r; return SetMessageTimeout(new IntPtr(id),12,IntPtr.Zero,text,2,2500,out r)!=IntPtr.Zero && r.ToUInt32()!=0; }
+    public static string Text(int id) {var b=new StringBuilder(520);GetWindowText(new IntPtr(id),b,b.Capacity);return b.ToString();}
+    public static void Activate(int id) {SetForegroundWindow(new IntPtr(id));}
+}
+'@
+
 $Setup=(Resolve-Path -LiteralPath $Setup).Path
 $sha=(Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash
 $dest=Join-Path $env:LOCALAPPDATA 'LX Outer Wizard Chosen Path'
@@ -29,7 +47,8 @@ function Invoke-Button($a) {
     if($a.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$p)){
         $p.Invoke();return $true
     }
-    return $false
+    $handle=$a.Current.NativeWindowHandle
+    return ([LxOuterNative]::Class($handle) -eq 'Button' -and [LxOuterNative]::Control($handle,245) -ge 0)
 }
 try {
     while($watch.Elapsed.TotalSeconds -lt 105) {
@@ -42,37 +61,50 @@ try {
         }) | Select-Object -Last 1
         if(!$top){if($clickedFinish -and (Test-Path $entry)){break}; Start-Sleep -Milliseconds 250; continue}
         $items=@($top.FindAll([Windows.Automation.TreeScope]::Descendants,$all) | Where-Object {$_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
-        $pick=@($items | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Button})
-        $signature=($items | ForEach-Object {$_.Current.ControlType.ProgrammaticName+':'+$_.Current.Name}) -join ' | '
+        $pick=@($items | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -or [LxOuterNative]::Class($_.Current.NativeWindowHandle) -eq 'Button'})
+        $signature=($items | ForEach-Object {$_.Current.ControlType.ProgrammaticName+'/'+[LxOuterNative]::Class($_.Current.NativeWindowHandle)+':'+$_.Current.Name}) -join ' | '
         if($signature -ne $last){Write-Host ('Exact product dialog controls: '+$signature);$last=$signature}
+        [LxOuterNative]::Activate($top.Current.NativeWindowHandle)
         $pBtn=$pick | Where-Object {($_.Current.Name -replace '&','').Trim() -match '^Change(\.{3}|…)?$'} | Select-Object -First 1
         $pathContext=($signature -match 'folder|install to|destination')
         if($pBtn){$seenPath=$true}
-        $edit=$items | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit} | Select-Object -Last 1
+        $edit=$items | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -or [LxOuterNative]::Class($_.Current.NativeWindowHandle) -eq 'Edit'} | Select-Object -Last 1
         $ok=$pick | Where-Object {($_.Current.Name -replace '&','').Trim() -eq 'OK'} | Select-Object -First 1
         if($edit -and $ok -and $seenPath -and !$setPath) {
             $val=$null
             if($edit.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$val) -and !$val.Current.IsReadOnly) {
                 $val.SetValue($dest)
                 if($val.Current.Value -ne $dest){throw 'Window did not retain the chosen folder'}
-                if(!(Invoke-Button $ok)){throw 'Cannot confirm installer folder through real UI'}
-                $setPath=$true; Start-Sleep -Milliseconds 450; continue
+            } else {
+                $editHandle=$edit.Current.NativeWindowHandle
+                if([LxOuterNative]::Class($editHandle) -ne 'Edit' -or ![LxOuterNative]::SetText($editHandle,$dest)){
+                    throw 'Could not set the native folder path edit control'
+                }
             }
+            if(!(Invoke-Button $ok)){throw 'Cannot confirm installer folder through real UI'}
+            $setPath=$true; Start-Sleep -Milliseconds 450; continue
         }
         if($seenPath -and !$setPath -and $pBtn) {
             if(!(Invoke-Button $pBtn)){throw 'Cannot open the outer installer folder chooser'}
             Start-Sleep -Milliseconds 450;continue
         }
         $shortcut=$items | Where-Object {
-            $_.Current.ControlType -eq [Windows.Automation.ControlType]::CheckBox -and $_.Current.Name -match 'desktop'
+            ($_.Current.ControlType -eq [Windows.Automation.ControlType]::CheckBox -or [LxOuterNative]::Class($_.Current.NativeWindowHandle) -eq 'Button') -and $_.Current.Name -match 'desktop'
         } | Select-Object -First 1
         if($shortcut -and !$toggled) {
             $tp=$null
-            if(!$shortcut.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$tp)){throw 'Setup checkbox is not toggleable'}
-            $sawOff=$tp.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off
-            if(!$sawOff){throw 'Desktop shortcut is selected by default'}
-            $tp.Toggle()
-            if($tp.Current.ToggleState -ne [Windows.Automation.ToggleState]::On){throw 'Desktop shortcut did not accept opt-in'}
+            if($shortcut.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$tp)){
+                $sawOff=$tp.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off
+                if(!$sawOff){throw 'Desktop shortcut is selected by default'}
+                $tp.Toggle()
+                if($tp.Current.ToggleState -ne [Windows.Automation.ToggleState]::On){throw 'Desktop shortcut did not accept opt-in'}
+            } else {
+                $button=$shortcut.Current.NativeWindowHandle
+                $sawOff=[LxOuterNative]::Control($button,240) -eq 0
+                if(!$sawOff -or !(Invoke-Button $shortcut) -or [LxOuterNative]::Control($button,240) -ne 1){
+                    throw 'The native checkbox default and opt-in were not observed'
+                }
+            }
             $toggled=$true
         }
         $next=$pick | Where-Object {
