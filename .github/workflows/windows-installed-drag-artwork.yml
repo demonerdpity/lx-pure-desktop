@@ -37,6 +37,7 @@ jobs:
           if($LASTEXITCODE) {exit $LASTEXITCODE}
           & ./tools/windows-preview-jpackage/package-options.ps1
       - name: Verify allowed, denied and stale consent on installed player
+        id: installed
         shell: pwsh
         run: |
           $env:LX_CI_SYNTHETIC='1'
@@ -66,17 +67,52 @@ jobs:
           Write-Host $out
           if($test.ExitCode -ne 0 -or $out -notlike 'PASS installed 0.4.7*continuous and short*'){throw 'Pointer proof not verified'}
 
-      - name: Verify the installed player visibly draws an authorized online album cover
+      - name: Verify the installed player visibly draws an authorized online album cover through Windows proxy
+        if: "!cancelled() && steps.installed.outcome == 'success'"
         shell: pwsh
         run: |
           $env:LX_CI_SYNTHETIC='1'
           $launcher=@("$env:LOCALAPPDATA\LXPureDeskKotlin\LXPureDeskKotlin.exe","$env:LOCALAPPDATA\Programs\LXPureDeskKotlin\LXPureDeskKotlin.exe") | Where-Object {Test-Path $_} | Select-Object -First 1
           if(-not $launcher){throw 'Missing installed launcher'}
-          $proof=Join-Path (Resolve-Path build).Path 'installed-cover-proof.txt'
+          $dir=(Resolve-Path build).Path
+          $proof=Join-Path $dir 'installed-cover-proof.txt'
+          $stage=Join-Path $dir 'cover-phase.txt'
+          $log=Join-Path $dir 'cover-proxy.jsonl'
+          $port=Join-Path $dir 'cover-proxy-port.txt'
+          $deny=Join-Path $dir 'cover-deny.txt'
+          Set-Content -LiteralPath $stage -Value 'TEST installed cover'
+          $relay=Start-Process node.exe -ArgumentList @('tools/fixtures/source-playback-connect.cjs',('"{0}"' -f $port),('"{0}"' -f $stage),('"{0}"' -f $log),('"{0}"' -f $deny)) -PassThru
           $cover="https://raw.githubusercontent.com/demonerdpity/lx-pure-desktop/$env:GITHUB_SHA/tools/fixtures/public-online/synth-cover.webp"
-          $test=Start-Process $launcher -ArgumentList @('--ci-verify-visible-cover',$cover,('"{0}"' -f $proof)) -PassThru
-          if(-not $test.WaitForExit(45000)){Stop-Process -Id $test.Id -Force;throw 'Installed cover test timed out'}
-          $out=Get-Content $proof -Raw
-          Write-Host $out
-          if($test.ExitCode -ne 0 -or $out -notlike 'PASS installed full song page:*'){throw 'Visible cover proof not verified'}
-          Get-FileHash -Algorithm SHA256 build/visible-cover-screen.png
+          $key='HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          $backup=Get-ItemProperty -LiteralPath $key
+          $names=@('ProxyEnable','ProxyServer','ProxyOverride','AutoConfigURL')
+          try {
+            for($i=0;$i -lt 32 -and -not (Test-Path $port);$i++){Start-Sleep -Milliseconds 250}
+            $listen=[int](Get-Content -LiteralPath $port)
+            Remove-ItemProperty -LiteralPath $key -Name AutoConfigURL -ErrorAction SilentlyContinue
+            [void](New-ItemProperty -LiteralPath $key ProxyEnable -Value 1 -PropertyType DWord -Force)
+            [void](New-ItemProperty -LiteralPath $key ProxyServer -Value "127.0.0.1:$listen" -PropertyType String -Force)
+            [void](New-ItemProperty -LiteralPath $key ProxyOverride -Value '' -PropertyType String -Force)
+            foreach($mode in @('deny','allow')){
+              Remove-Item -LiteralPath $proof,$log -ErrorAction SilentlyContinue
+              if($mode -eq 'deny'){Set-Content -LiteralPath $deny -Value '403'} else {Remove-Item -LiteralPath $deny}
+              $test=Start-Process $launcher -ArgumentList @('--ci-verify-visible-cover',$cover,('"{0}"' -f $proof)) -PassThru
+              if(-not $test.WaitForExit(45000)){Stop-Process -Id $test.Id -Force;throw 'Installed cover test timed out'}
+              $out=Get-Content $proof -Raw
+              $events=@(Get-Content -LiteralPath $log | ForEach-Object {$_ | ConvertFrom-Json})
+              if($events.Count -eq 0 -or @($events | Where-Object {$_.destination -ne 'raw.githubusercontent.com:443'}).Count){throw 'The expected scoped Windows proxy request was not observed'}
+              Write-Host "$mode via $($events.Count) approved CONNECT request(s): $out"
+              if($mode -eq 'deny'){
+                if($out -notlike 'FAIL installed cover:*Timed out waiting*'){throw 'The installed cover path did not honor proxy refusal'}
+              } else {
+                if($test.ExitCode -ne 0 -or $out -notlike 'PASS installed full song page:*'){throw 'Visible cover proof not verified'}
+                Get-FileHash -Algorithm SHA256 build/visible-cover-screen.png
+              }
+            }
+          } finally {
+            if(-not $relay.HasExited){$relay.Kill()}
+            foreach($name in $names){
+              if($null -eq $backup.PSObject.Properties[$name]){Remove-ItemProperty -LiteralPath $key -Name $name -ErrorAction SilentlyContinue}
+              else {[void](Set-ItemProperty -LiteralPath $key -Name $name -Value $backup.$name)}
+            }
+          }
