@@ -159,7 +159,20 @@ private val KaraokeJson = Json { ignoreUnknownKeys = true; encodeDefaults = true
 private const val OFFLINE_STEM_NOTICE = "离线实时伴奏模式（配置自建 K 歌服务可解锁 AI 纯净伴奏）"
 private const val OFFLINE_MODE_HINT =
     "当前为本地离线伴奏，人声分离有限；在「设置 → K 歌服务」填入云端地址与 Token 后即可启用 AI 精准人声分离与人声音符"
+private const val BLUETOOTH_MONITOR_HINT = "蓝牙设备延迟较高，耳返仅建议有线/USB 耳机使用"
 private val KaraokeInk = Color(0xFF0E1015)
+
+internal fun isBluetoothOutput(name: String): Boolean {
+    val lower = name.lowercase()
+    return listOf(
+        "bluetooth", "airpods", "buds", "tws",
+        "hands-free", "a2dp", "wh-1000", "wf-1000", "蓝牙",
+    ).any { it in lower }
+}
+
+private fun applyMonitor(session: NativeKaraokeSession?, enabled: Boolean, gain: Float, wet: Float) {
+    session?.setMonitor(if (enabled) gain else 0f, wet)
+}
 
 @Composable
 private fun whiteSliderColors() = SliderDefaults.colors(
@@ -200,6 +213,33 @@ internal fun DesktopKaraokeScreen(
     var selectedPlaybackIndex by remember { mutableIntStateOf(-1) }
     var selectedCaptureIndex by remember { mutableIntStateOf(-1) }
     var showDeviceMenu by remember { mutableStateOf(false) }
+    val initialMonitorConfig = remember {
+        runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
+    }
+    var monitorEnabled by remember { mutableStateOf(initialMonitorConfig.monitorEnabled) }
+    var monitorGain by remember {
+        mutableFloatStateOf(initialMonitorConfig.monitorGain.coerceIn(0f, 1.2f))
+    }
+    var monitorReverbWet by remember {
+        mutableFloatStateOf(initialMonitorConfig.monitorReverbWet.coerceIn(0f, 0.6f))
+    }
+    var monitorHint by remember { mutableStateOf<String?>(null) }
+    val persistMonitorConfig: (Boolean, Float, Float) -> Unit = { enabled, gain, wet ->
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val latest = store.loadConfig()
+                    store.saveConfig(
+                        latest.copy(
+                            monitorEnabled = enabled,
+                            monitorGain = gain,
+                            monitorReverbWet = wet,
+                        )
+                    )
+                }
+            }
+        }
+    }
     val deviceName = playbackDevices
         .firstOrNull { selectedPlaybackIndex >= 0 && it.index == selectedPlaybackIndex }
         ?.name?.trim()?.takeIf { it.isNotEmpty() }
@@ -355,6 +395,13 @@ internal fun DesktopKaraokeScreen(
         }
     }
 
+    LaunchedEffect(monitorHint) {
+        if (monitorHint != null) {
+            delay(3_000L)
+            monitorHint = null
+        }
+    }
+
     // 历史记录：本地优先，已配置服务端时异步拉取增量成绩与延迟档案
     LaunchedEffect(songKey, historyTick) {
         val cfg = withContext(Dispatchers.IO) {
@@ -485,6 +532,12 @@ internal fun DesktopKaraokeScreen(
             return@LaunchedEffect
         }
         guard.session = session
+        val bluetoothOutput = isBluetoothOutput(deviceName)
+        if (bluetoothOutput && monitorEnabled) {
+            monitorEnabled = false
+            monitorHint = BLUETOOTH_MONITOR_HINT
+        }
+        applyMonitor(session, monitorEnabled && !bluetoothOutput, monitorGain, monitorReverbWet)
         session.setGains(1.0f, origVocalVol)
         session.play()
         singingPlaying = true
@@ -1559,6 +1612,19 @@ internal fun DesktopKaraokeScreen(
                                     selected = false,
                                     onClick = { lyricOffsetMs = (lyricOffsetMs + 500).coerceIn(-5_000, 5_000) },
                                 )
+                                KaraokePresetPill(
+                                    text = if (monitorEnabled) "耳返 开" else "耳返 关",
+                                    selected = monitorEnabled,
+                                    onClick = {
+                                        val next = !monitorEnabled
+                                        monitorEnabled = next
+                                        if (next && isBluetoothOutput(deviceName)) {
+                                            monitorHint = BLUETOOTH_MONITOR_HINT
+                                        }
+                                        applyMonitor(guard.session, next, monitorGain, monitorReverbWet)
+                                        persistMonitorConfig(next, monitorGain, monitorReverbWet)
+                                    },
+                                )
                                 Spacer(Modifier.weight(1f))
                                 Box(
                                     modifier = Modifier
@@ -1644,6 +1710,57 @@ internal fun DesktopKaraokeScreen(
                                     },
                                     enabled = !actionBusy,
                                 ) { Text("完成") }
+                            }
+                            if (monitorEnabled) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "耳返音量",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White.copy(alpha = 0.78f),
+                                    )
+                                    Slider(
+                                        value = monitorGain,
+                                        onValueChange = { value ->
+                                            monitorGain = value
+                                            applyMonitor(guard.session, true, value, monitorReverbWet)
+                                        },
+                                        onValueChangeFinished = {
+                                            persistMonitorConfig(monitorEnabled, monitorGain, monitorReverbWet)
+                                        },
+                                        valueRange = 0f..1.2f,
+                                        colors = whiteSliderColors(),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = "${(monitorGain * 100).roundToInt()}%",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White,
+                                        fontFamily = FontFamily.Monospace,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(48.dp),
+                                    )
+                                    KaraokePresetPill(
+                                        text = if (monitorReverbWet > 0.001f) "微混响" else "干声",
+                                        selected = monitorReverbWet > 0.001f,
+                                        onClick = {
+                                            val nextWet = if (monitorReverbWet > 0.001f) 0f else 0.18f
+                                            monitorReverbWet = nextWet
+                                            applyMonitor(guard.session, monitorEnabled, monitorGain, nextWet)
+                                            persistMonitorConfig(monitorEnabled, monitorGain, nextWet)
+                                        },
+                                    )
+                                }
+                            }
+                            monitorHint?.let { hint ->
+                                Text(
+                                    text = hint,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.66f),
+                                )
                             }
                         }
                     }
@@ -2129,8 +2246,33 @@ internal fun DesktopKaraokeScreen(
                 selectedPlaybackIndex = selectedPlaybackIndex,
                 selectedCaptureIndex = selectedCaptureIndex,
                 defaultOutputName = defaultDeviceName,
-                onSelectPlayback = { selectedPlaybackIndex = it },
-                onSelectCapture = { selectedCaptureIndex = it },
+                onSelectPlayback = { index ->
+                    selectedPlaybackIndex = index
+                    if (stage == KaraokeStage.SINGING) {
+                        val targetName = playbackDevices
+                            .firstOrNull { index >= 0 && it.index == index }
+                            ?.name?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: defaultDeviceName
+                        val targetBluetooth = isBluetoothOutput(targetName)
+                        val nextEnabled = monitorEnabled && !targetBluetooth
+                        if (targetBluetooth && monitorEnabled) {
+                            monitorEnabled = false
+                            monitorHint = BLUETOOTH_MONITOR_HINT
+                        }
+                        applyMonitor(guard.session, nextEnabled, monitorGain, monitorReverbWet)
+                    }
+                },
+                onSelectCapture = { index ->
+                    selectedCaptureIndex = index
+                    if (stage == KaraokeStage.SINGING) {
+                        applyMonitor(
+                            guard.session,
+                            monitorEnabled && !isBluetoothOutput(deviceName),
+                            monitorGain,
+                            monitorReverbWet,
+                        )
+                    }
+                },
                 onDismiss = { showDeviceMenu = false },
             )
         }

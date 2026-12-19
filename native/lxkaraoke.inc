@@ -19,6 +19,7 @@
 #define LX_KARAOKE_CHANNELS 2
 #define LX_KARAOKE_CHUNK_FRAMES 512
 #define LX_KARAOKE_MIC_RING 32768
+#define LX_KARAOKE_MON_RING 8192 /* power of 2, ~185 ms at 44.1 kHz */
 #define LX_KARAOKE_COMB_FRAMES 1323 /* ~30 ms at 44.1 kHz */
 
 /* ---- file helpers (UTF-8 paths, 64-bit offsets) ---- */
@@ -204,6 +205,8 @@ typedef struct lx_karaoke {
     MA_ATOMIC(4, ma_uint32) acc_gain_bits;
     MA_ATOMIC(4, ma_uint32) voc_gain_bits;
     MA_ATOMIC(4, ma_uint32) reverb_wet_bits;
+    MA_ATOMIC(4, ma_uint32) mon_gain_bits;
+    MA_ATOMIC(4, ma_uint32) mon_wet_bits;
     MA_ATOMIC(4, ma_int32) rec_offset_frames;
 
     /* Only the playback callback touches these file positions. */
@@ -217,6 +220,15 @@ typedef struct lx_karaoke {
     MA_ATOMIC(4, ma_uint32) mic_written;
     MA_ATOMIC(4, ma_uint32) mic_popped;
     float mic_ring[LX_KARAOKE_MIC_RING];
+
+    /* Low-latency live monitor ring: capture writes, playback reads. */
+    MA_ATOMIC(4, ma_uint32) mon_written;
+    MA_ATOMIC(4, ma_uint32) mon_read;
+    MA_ATOMIC(4, ma_uint32) mon_reset_flag;
+    float mon_ring[LX_KARAOKE_MON_RING];
+    float mon_hp_x;
+    float mon_hp_y;
+    float mon_last;
 } lx_karaoke;
 
 static ma_uint32 lx_karaoke_float_bits(float value) {
@@ -244,6 +256,16 @@ static void lx_karaoke_store_wet(ma_uint32* slot, float wet) {
     if (!isfinite(wet) || wet < 0.0f) wet = 0.0f;
     if (wet > 1.0f) wet = 1.0f;
     ma_atomic_store_32(slot, lx_karaoke_float_bits(wet));
+}
+
+/* Flush the monitor backlog and clear the reverb/HPF state. Only safe while
+   the playback callback is not concurrently running. */
+static void lx_karaoke_reset_monitor(lx_karaoke* p) {
+    ma_atomic_store_32(&p->mon_read, ma_atomic_load_32(&p->mon_written));
+    p->mon_hp_x = 0.0f;
+    p->mon_hp_y = 0.0f;
+    p->mon_last = 0.0f;
+    memset(p->comb, 0, sizeof(p->comb));
 }
 
 static int64_t lx_karaoke_frames_to_ms(ma_uint64 frames) {
@@ -336,6 +358,23 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
         const float headroom = gsum > 1.05f ? (1.05f / gsum) : 1.0f;
         const float acc_mix_gain = acc_gain * headroom;
         const float voc_mix_gain = voc_gain * headroom;
+        const float mon_gain = lx_karaoke_load_gain(&p->mon_gain_bits);
+        const float mon_wet = lx_karaoke_load_gain(&p->mon_wet_bits);
+        if (ma_atomic_exchange_32(&p->mon_reset_flag, 0) != 0) lx_karaoke_reset_monitor(p);
+        const int mon_on = mon_gain > 0.0001f;
+        ma_uint32 mw = 0;
+        ma_uint32 mr = 0;
+        if (mon_on) {
+            mw = ma_atomic_load_32(&p->mon_written);
+            mr = ma_atomic_load_32(&p->mon_read);
+            const ma_uint32 avail = mw - mr;
+            if (avail > frame_count + 660) mr = mw - (frame_count + 220);
+        } else {
+            ma_atomic_store_32(&p->mon_read, ma_atomic_load_32(&p->mon_written));
+            p->mon_hp_x = 0.0f;
+            p->mon_hp_y = 0.0f;
+            p->mon_last = 0.0f;
+        }
         ma_uint32 done = 0;
         while (done < frame_count) {
             ma_uint32 chunk = frame_count - done;
@@ -343,12 +382,40 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
             const ma_uint64 cursor = start + done;
             lx_karaoke_read_stereo(p->acc, &p->acc_pos, cursor, acc_buf, chunk);
             lx_karaoke_read_stereo(p->voc, &p->voc_pos, cursor, voc_buf, chunk);
-            for (ma_uint32 i = 0; i < chunk * LX_KARAOKE_CHANNELS; i++) {
-                const float mixed = acc_buf[i] * acc_mix_gain + voc_buf[i] * voc_mix_gain;
-                out[done * LX_KARAOKE_CHANNELS + i] = lx_karaoke_soft_clip(mixed);
+            if (mon_on) {
+                for (ma_uint32 i = 0; i < chunk; i++) {
+                    float x;
+                    if (mr != mw) {
+                        x = p->mon_ring[mr & (LX_KARAOKE_MON_RING - 1)];
+                        mr++;
+                        p->mon_last = x;
+                    } else {
+                        p->mon_last *= 0.85f;
+                        x = p->mon_last;
+                    }
+                    const float hp = 0.987f * (p->mon_hp_y + x - p->mon_hp_x);
+                    p->mon_hp_x = x;
+                    p->mon_hp_y = hp;
+                    const float dry = hp * mon_gain;
+                    const float delayed = p->comb[p->comb_index];
+                    p->comb[p->comb_index] = dry + delayed * 0.35f;
+                    p->comb_index++;
+                    if (p->comb_index >= LX_KARAOKE_COMB_FRAMES) p->comb_index = 0;
+                    const float mon = dry * (1.0f - mon_wet) + (dry + delayed) * mon_wet;
+                    out[(done + i) * 2 + 0] = lx_karaoke_soft_clip(
+                        acc_buf[i * 2 + 0] * acc_mix_gain + voc_buf[i * 2 + 0] * voc_mix_gain + mon);
+                    out[(done + i) * 2 + 1] = lx_karaoke_soft_clip(
+                        acc_buf[i * 2 + 1] * acc_mix_gain + voc_buf[i * 2 + 1] * voc_mix_gain + mon);
+                }
+            } else {
+                for (ma_uint32 i = 0; i < chunk * LX_KARAOKE_CHANNELS; i++) {
+                    const float mixed = acc_buf[i] * acc_mix_gain + voc_buf[i] * voc_mix_gain;
+                    out[done * LX_KARAOKE_CHANNELS + i] = lx_karaoke_soft_clip(mixed);
+                }
             }
             done += chunk;
         }
+        if (mon_on) ma_atomic_store_32(&p->mon_read, mr);
     }
 
     /* Do not clobber a concurrent seek; it wins and the next callback starts there. */
@@ -385,6 +452,13 @@ static void lx_karaoke_capture_callback(ma_device* device, void* output, const v
     lx_karaoke* p = (lx_karaoke*)device->pUserData;
     const float* samples = (const float*)input;
     if (!p || !samples || frame_count == 0) return;
+    /* Feed the live monitor before any file I/O so disk flushes cannot stall it. */
+    ma_uint32 mon_w = ma_atomic_load_32(&p->mon_written);
+    for (ma_uint32 i = 0; i < frame_count; i++) {
+        p->mon_ring[mon_w & (LX_KARAOKE_MON_RING - 1)] = samples[i];
+        mon_w++;
+    }
+    ma_atomic_store_32(&p->mon_written, mon_w);
     if (p->mic_out) {
         lx_karaoke_apply_mic_seek(p);
         fwrite(samples, sizeof(float), frame_count, p->mic_out);
@@ -429,6 +503,7 @@ static ma_result lx_karaoke_init_playback(lx_karaoke* p, int playback_index) {
     config.playback.channels = LX_KARAOKE_CHANNELS;
     config.sampleRate = LX_KARAOKE_RATE;
     config.periodSizeInMilliseconds = 10;
+    config.performanceProfile = ma_performance_profile_low_latency;
     config.dataCallback = lx_karaoke_playback_callback;
     config.pUserData = p;
     config.playback.pDeviceID = lx_karaoke_pick_device_id(&p->playback_context, 0, playback_index);
@@ -451,6 +526,7 @@ static ma_result lx_karaoke_init_capture(lx_karaoke* p, const char* rec_out_pcm_
     config.capture.channels = 1;
     config.sampleRate = LX_KARAOKE_RATE;
     config.periodSizeInMilliseconds = 10;
+    config.performanceProfile = ma_performance_profile_low_latency;
     config.dataCallback = lx_karaoke_capture_callback;
     config.pUserData = p;
     config.capture.pDeviceID = lx_karaoke_pick_device_id(&p->capture_context, 1, capture_index);
@@ -495,11 +571,16 @@ static void lx_karaoke_init_defaults(lx_karaoke* p, int mode, int silent) {
     lx_karaoke_store_gain(&p->acc_gain_bits, 1.0f);
     lx_karaoke_store_gain(&p->voc_gain_bits, 1.0f);
     lx_karaoke_store_wet(&p->reverb_wet_bits, 0.0f);
+    lx_karaoke_store_gain(&p->mon_gain_bits, 0.0f);
+    lx_karaoke_store_wet(&p->mon_wet_bits, 0.18f);
     ma_atomic_store_i32(&p->rec_offset_frames, 0);
     ma_atomic_store_64(&p->frame_cursor, 0);
     ma_atomic_store_64(&p->mic_seek_frame, UINT64_MAX);
     ma_atomic_store_32(&p->mic_written, 0);
     ma_atomic_store_32(&p->mic_popped, 0);
+    ma_atomic_store_32(&p->mon_written, 0);
+    ma_atomic_store_32(&p->mon_read, 0);
+    ma_atomic_store_32(&p->mon_reset_flag, 0);
 }
 
 /* ---- exported API ---- */
@@ -620,6 +701,7 @@ LX_EXPORT void* lx_karaoke_open_review(const char* acc_pcm_path, const char* rec
 LX_EXPORT int lx_karaoke_play(void* handle) {
     lx_karaoke* p = (lx_karaoke*)handle;
     if (!p || !p->playback_ready) return MA_INVALID_ARGS;
+    lx_karaoke_reset_monitor(p);
     ma_result result = ma_device_start(&p->playback);
     if (result != MA_SUCCESS) return (int)result;
     if (p->capture_ready) {
@@ -635,7 +717,9 @@ LX_EXPORT int lx_karaoke_pause(void* handle) {
         ma_device_stop(&p->capture);
         if (p->mic_out) fflush(p->mic_out);
     }
-    return (int)ma_device_stop(&p->playback);
+    const ma_result result = ma_device_stop(&p->playback);
+    lx_karaoke_reset_monitor(p);
+    return (int)result;
 }
 
 LX_EXPORT int lx_karaoke_seek_ms(void* handle, int64_t ms) {
@@ -648,6 +732,7 @@ LX_EXPORT int lx_karaoke_seek_ms(void* handle, int64_t ms) {
     }
     ma_atomic_store_64(&p->frame_cursor, frame);
     ma_atomic_store_64(&p->mic_seek_frame, frame);
+    ma_atomic_store_32(&p->mon_reset_flag, 1);
     return 0;
 }
 
@@ -674,6 +759,19 @@ LX_EXPORT void lx_karaoke_set_gains(void* handle, float acc_gain, float voc_gain
     if (!p) return;
     lx_karaoke_store_gain(&p->acc_gain_bits, acc_gain);
     lx_karaoke_store_gain(&p->voc_gain_bits, voc_gain);
+}
+
+LX_EXPORT void lx_karaoke_set_monitor(void* handle, float gain, float reverb_wet) {
+    lx_karaoke* p = (lx_karaoke*)handle;
+    if (!p) return;
+    if (!isfinite(gain) || gain < 0.0f) gain = 0.0f;
+    if (gain > 1.5f) gain = 1.5f;
+    ma_atomic_store_32(&p->mon_gain_bits, lx_karaoke_float_bits(gain));
+    if (!isfinite(reverb_wet) || reverb_wet < 0.0f) reverb_wet = 0.0f;
+    if (reverb_wet > 0.6f) reverb_wet = 0.6f;
+    lx_karaoke_store_wet(&p->mon_wet_bits, reverb_wet);
+    if (gain <= 0.0001f)
+        ma_atomic_store_32(&p->mon_reset_flag, 1);
 }
 
 LX_EXPORT void lx_karaoke_set_review_mix(void* handle, float acc_gain, float rec_gain, int offset_ms, float reverb_wet) {

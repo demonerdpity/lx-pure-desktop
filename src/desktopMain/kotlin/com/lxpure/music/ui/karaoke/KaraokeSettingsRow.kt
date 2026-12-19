@@ -129,6 +129,9 @@ internal fun KaraokeSettingsRow(
         apiToken = trimmedToken,
         useLocalAiCompute = useLocalAi,
         autoUploadLocalStems = useLocalAi && candidateConfigured && autoUploadLocal,
+        monitorEnabled = config.monitorEnabled,
+        monitorGain = config.monitorGain,
+        monitorReverbWet = config.monitorReverbWet,
     )
     AlertDialog(
         onDismissRequest = { if (!busy) open = false },
@@ -227,7 +230,11 @@ internal fun KaraokeSettingsRow(
                                 if (!busy) {
                                     saving = true
                                     scope.launch {
-                                        val cleared = KaraokeServerConfig()
+                                        val cleared = KaraokeServerConfig(
+                                            monitorEnabled = config.monitorEnabled,
+                                            monitorGain = config.monitorGain,
+                                            monitorReverbWet = config.monitorReverbWet,
+                                        )
                                         withContext(Dispatchers.IO) { store.saveConfig(cleared) }
                                         config = cleared
                                         address = ""

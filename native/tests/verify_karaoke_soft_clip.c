@@ -363,6 +363,169 @@ static void test_playback_callback_paths(void) {
     remove(rec_path);
 }
 
+static void test_live_monitor(void) {
+    enum { FRAMES = 512, PUSH = 5000 };
+    const double pi = 3.14159265358979323846;
+    float sine[PUSH];
+    for (int i = 0; i < PUSH; i++) {
+        sine[i] = (float)(0.4 * sin(2.0 * pi * 440.0 * (double)i / 44100.0));
+    }
+    float zeros[FRAMES * 2];
+    memset(zeros, 0, sizeof(zeros));
+
+    char acc_path[MAX_PATH];
+    char voc_path[MAX_PATH];
+    char rec_path[MAX_PATH];
+    if (!make_temp_path("lxa", acc_path, sizeof(acc_path)) ||
+        !make_temp_path("lxv", voc_path, sizeof(voc_path)) ||
+        !make_temp_path("lxm", rec_path, sizeof(rec_path))) {
+        CHECK(0, "failed to create temporary monitor PCM paths");
+        return;
+    }
+    if (!write_pcm(acc_path, zeros, FRAMES * 2) ||
+        !write_pcm(voc_path, zeros, FRAMES * 2)) {
+        CHECK(0, "failed to write temporary monitor PCM files");
+        remove(acc_path);
+        remove(voc_path);
+        remove(rec_path);
+        return;
+    }
+
+    ma_device device;
+    memset(&device, 0, sizeof(device));
+
+    /* Default monitor off: no mic bleed into playback, dry recording is bit-exact. */
+    {
+        lx_karaoke p;
+        memset(&p, 0, sizeof(p));
+        lx_karaoke_init_defaults(&p, 0, 0);
+        device.pUserData = &p;
+        CHECK(bits_of(lx_karaoke_load_gain(&p.mon_gain_bits)) == bits_of(0.0f),
+            "monitor default gain should be 0");
+        p.acc = lx_karaoke_open_file(acc_path, 0);
+        p.voc = lx_karaoke_open_file(voc_path, 0);
+        CHECK(p.acc && p.voc, "failed to open monitor performance PCM files");
+        if (p.acc && p.voc) {
+            p.mic_out = lx_karaoke_open_file(rec_path, 1);
+            CHECK(p.mic_out != NULL, "failed to open dry monitor recording file");
+            lx_karaoke_capture_callback(&device, NULL, sine, FRAMES);
+            if (p.mic_out) {
+                fflush(p.mic_out);
+                fclose(p.mic_out);
+                p.mic_out = NULL;
+            }
+            float recorded[FRAMES];
+            int read_ok = 0;
+            FILE* file = NULL;
+            if (fopen_s(&file, rec_path, "rb") == 0 && file) {
+                read_ok = fread(recorded, sizeof(float), FRAMES, file) == FRAMES;
+                fclose(file);
+            }
+            CHECK(read_ok, "failed to read dry monitor recording");
+            if (read_ok) {
+                CHECK(memcmp(recorded, sine, sizeof(recorded)) == 0,
+                    "dry recording altered by capture");
+            }
+            float out[FRAMES * 2];
+            for (int i = 0; i < FRAMES * 2; i++) out[i] = 9.0f;
+            lx_karaoke_playback_callback(&device, out, NULL, FRAMES);
+            float max_abs = 0.0f;
+            for (int i = 0; i < FRAMES * 2; i++) {
+                if (fabsf(out[i]) > max_abs) max_abs = fabsf(out[i]);
+            }
+            CHECK(max_abs == 0.0f, "monitor off leaked mic into output: max_abs %.9g",
+                (double)max_abs);
+            const ma_uint32 mw = ma_atomic_load_32(&p.mon_written);
+            const ma_uint32 mr = ma_atomic_load_32(&p.mon_read);
+            CHECK(mw == (ma_uint32)FRAMES, "monitor ring captured %u frames, expected %d", mw, FRAMES);
+            CHECK(mr == mw, "monitor off did not flush backlog: mw=%u mr=%u", mw, mr);
+        }
+        if (p.acc) fclose(p.acc);
+        if (p.voc) fclose(p.voc);
+    }
+
+    /* Monitor on: dry recording unchanged, 5000-frame backlog capped, sine energy present. */
+    {
+        lx_karaoke p;
+        memset(&p, 0, sizeof(p));
+        lx_karaoke_init_defaults(&p, 0, 0);
+        device.pUserData = &p;
+        p.acc = lx_karaoke_open_file(acc_path, 0);
+        p.voc = lx_karaoke_open_file(voc_path, 0);
+        CHECK(p.acc && p.voc, "failed to open monitor-enabled PCM files");
+        if (p.acc && p.voc) {
+            lx_karaoke_set_monitor(&p, 0.8f, 0.6f);
+            p.mic_out = lx_karaoke_open_file(rec_path, 1);
+            CHECK(p.mic_out != NULL, "failed to open monitor-enabled dry recording file");
+            lx_karaoke_capture_callback(&device, NULL, sine, PUSH);
+            if (p.mic_out) {
+                fflush(p.mic_out);
+                fclose(p.mic_out);
+                p.mic_out = NULL;
+            }
+            CHECK(ma_atomic_load_32(&p.mon_written) == (ma_uint32)PUSH,
+                "monitor ring should hold %d pushed frames", PUSH);
+            float recorded[PUSH];
+            int read_ok = 0;
+            FILE* file = NULL;
+            if (fopen_s(&file, rec_path, "rb") == 0 && file) {
+                read_ok = fread(recorded, sizeof(float), PUSH, file) == PUSH;
+                fclose(file);
+            }
+            CHECK(read_ok, "failed to read monitor-enabled dry recording");
+            if (read_ok) {
+                CHECK(memcmp(recorded, sine, sizeof(recorded)) == 0,
+                    "monitor gain/reverb altered dry recording");
+            }
+
+            lx_karaoke_set_monitor(&p, 0.8f, 0.0f);
+            float out[FRAMES * 2];
+            memset(out, 0, sizeof(out));
+            lx_karaoke_playback_callback(&device, out, NULL, FRAMES);
+            const ma_uint32 mw = ma_atomic_load_32(&p.mon_written);
+            const ma_uint32 mr = ma_atomic_load_32(&p.mon_read);
+            CHECK((ma_uint32)(mw - mr) <= (ma_uint32)FRAMES + 220u,
+                "monitor latency cap failed: backlog %u > %u", mw - mr, FRAMES + 220);
+            CHECK(mw - mr == 220u, "monitor cap should leave 220-sample cushion, got %u", mw - mr);
+
+            /* The cap leaves the newest FRAMES+220 samples; playback consumes the first FRAMES. */
+            const ma_uint32 start = PUSH - (FRAMES + 220);
+            float hp_x = 0.0f;
+            float hp_y = 0.0f;
+            float max_error = 0.0f;
+            double ref_energy = 0.0;
+            double out_energy = 0.0;
+            double in_energy = 0.0;
+            for (int i = 0; i < FRAMES; i++) {
+                const float x = sine[start + i];
+                const float hp = 0.987f * (hp_y + x - hp_x);
+                hp_x = x;
+                hp_y = hp;
+                const float want = lx_karaoke_soft_clip(hp * 0.8f);
+                CHECK(out[i * 2 + 0] == out[i * 2 + 1], "monitor stereo channels differ at %d", i);
+                const float error = fabsf(out[i * 2 + 0] - want);
+                if (error > max_error) max_error = error;
+                ref_energy += (double)want * (double)want;
+                out_energy += (double)out[i * 2 + 0] * (double)out[i * 2 + 0];
+                in_energy += (double)x * (double)x;
+            }
+            CHECK(max_error <= 1e-6f, "monitor output not clean: max error %.9g", (double)max_error);
+            CHECK(ref_energy > 0.0 && fabs(out_energy - ref_energy) <= 1e-4 * ref_energy,
+                "monitor channel energy mismatch: %.6f vs %.6f", out_energy, ref_energy);
+            const double rms_ratio = sqrt(out_energy / (in_energy > 0.0 ? in_energy : 1.0));
+            printf("  live monitor: rms_ratio=%.4f ref_energy=%.6f out_energy=%.6f max_err=%.3e\n",
+                rms_ratio, ref_energy, out_energy, (double)max_error);
+            CHECK(rms_ratio > 0.74 && rms_ratio < 0.82,
+                "monitor energy ratio out of range: %.4f", rms_ratio);
+        }
+        if (p.acc) fclose(p.acc);
+        if (p.voc) fclose(p.voc);
+    }
+    remove(acc_path);
+    remove(voc_path);
+    remove(rec_path);
+}
+
 int main(void) {
     test_identity();
     test_knee_continuity();
@@ -371,6 +534,7 @@ int main(void) {
     test_kotlin_parity();
     test_integer_period_sine_thd();
     test_playback_callback_paths();
+    test_live_monitor();
     printf("verify_karaoke_soft_clip: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -21,6 +21,9 @@ data class KaraokeServerConfig(
     val apiToken: String = "",
     val useLocalAiCompute: Boolean = false,
     val autoUploadLocalStems: Boolean = false,
+    val monitorEnabled: Boolean = false,
+    val monitorGain: Float = 0.75f,
+    val monitorReverbWet: Float = 0.18f,
 ) {
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && apiToken.isNotBlank()
