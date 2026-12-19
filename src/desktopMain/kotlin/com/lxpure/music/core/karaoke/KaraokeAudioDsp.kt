@@ -326,6 +326,10 @@ fun mixKaraokeToWav(
     val pcmOutBuffer = ByteBuffer.wrap(pcmOutBytes).order(ByteOrder.LITTLE_ENDIAN)
     val vocalIn = FloatArray(PCM_CHUNK_FRAMES)
     val vocalWet = FloatArray(PCM_CHUNK_FRAMES)
+    val gainSum = mix.accGain + mix.vocalGain
+    val headroom = if (gainSum > 1.15f) 1.15f / gainSum else 1f
+    val accGain = mix.accGain * headroom
+    val vocalGain = mix.vocalGain * headroom
 
     FileInputStream(accStereoF32Pcm.toFile()).buffered(64 * 1024).use { accInput ->
         MonoF32Reader(recMonoF32Pcm).use { recReader ->
@@ -374,9 +378,9 @@ fun mixKaraokeToWav(
                     accBuffer.clear()
                     pcmOutBuffer.clear()
                     for (i in 0 until frames) {
-                        val accLeft = accBuffer.float * mix.accGain
-                        val accRight = accBuffer.float * mix.accGain
-                        val vocal = vocalWet[i] * mix.vocalGain
+                        val accLeft = accBuffer.float * accGain
+                        val accRight = accBuffer.float * accGain
+                        val vocal = vocalWet[i] * vocalGain
                         val left = softClip(accLeft + vocal)
                         val right = softClip(accRight + vocal)
                         pcmOutBuffer.putShort((left * 32767f).roundToInt().coerceIn(-32768, 32767).toShort())

@@ -1,13 +1,19 @@
 package com.lxpure.music.core.karaoke
 
+import java.net.JarURLConnection
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.Comparator
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+private const val CREPE_MODEL_RESOURCE = "/models/crepe_tiny.onnx"
+private const val CREPE_MODEL_MIN_BYTES = 1_000_000L
 
 /** Persists karaoke server config, local record history, latency profiles and stem caches. */
 class KaraokeLocalStore(private val rootDir: Path) {
@@ -166,6 +172,40 @@ class KaraokeLocalStore(private val rootDir: Path) {
     fun modelsDir(): Path = ensureDir(rootDir.resolve("models"))
 
     fun localAiModelPath(): Path = modelsDir().resolve("UVR-MDX-NET-Inst_HQ_3.onnx")
+
+    fun crepeModelPath(): Path = modelsDir().resolve("crepe_tiny.onnx")
+
+    /** Copies the bundled CREPE tiny model next to the separation model when missing or stale. */
+    fun ensureBundledCrepeModel(): Path? {
+        val target = crepeModelPath()
+        val part = target.resolveSibling(target.fileName.toString() + ".part")
+        return try {
+            val resource = KaraokeLocalStore::class.java.getResource(CREPE_MODEL_RESOURCE) ?: return null
+            val expectedSize = when (resource.protocol) {
+                "file" -> Files.size(Path.of(resource.toURI()))
+                else -> (resource.openConnection() as? JarURLConnection)?.jarEntry?.size ?: -1L
+            }
+            if (expectedSize < CREPE_MODEL_MIN_BYTES) return null
+            if (Files.isRegularFile(target) && Files.size(target) == expectedSize) return target
+            Files.createDirectories(target.parent)
+            resource.openStream().use { input ->
+                Files.newOutputStream(part).use { output -> input.copyTo(output) }
+            }
+            if (Files.size(part) != expectedSize) {
+                Files.deleteIfExists(part)
+                return null
+            }
+            try {
+                Files.move(part, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(part, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+            target
+        } catch (_: Exception) {
+            runCatching { Files.deleteIfExists(part) }
+            null
+        }
+    }
 
     fun stemCachePath(stemKey: String): Path =
         rootDir.resolve("stems-cache").resolve(sanitizeKey(stemKey))

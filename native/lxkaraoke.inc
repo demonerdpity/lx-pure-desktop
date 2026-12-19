@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "lx_karaoke_soft_clip.inc"
 #ifdef _WIN32
 #include <io.h>
 #include <wchar.h>
@@ -250,11 +251,6 @@ static int64_t lx_karaoke_frames_to_ms(ma_uint64 frames) {
     return (int64_t)(frames * 1000 / LX_KARAOKE_RATE);
 }
 
-static float lx_karaoke_soft_clip(float sample) {
-    if (!isfinite(sample)) return 0.0f;
-    return tanhf(sample);
-}
-
 /* ---- streaming readers (playback callback only) ---- */
 static void lx_karaoke_read_stereo(FILE* file, ma_uint64* file_pos, ma_uint64 cursor, float* out, ma_uint32 frames) {
     memset(out, 0, (size_t)frames * LX_KARAOKE_CHANNELS * sizeof(float));
@@ -310,6 +306,10 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
     if (p->mode == 1) {
         const float wet = lx_karaoke_load_gain(&p->reverb_wet_bits);
         const ma_int64 offset_frames = (ma_int64)ma_atomic_load_i32(&p->rec_offset_frames);
+        const float gsum = acc_gain + voc_gain;
+        const float headroom = gsum > 1.15f ? (1.15f / gsum) : 1.0f;
+        const float acc_mix_gain = acc_gain * headroom;
+        const float rec_gain = voc_gain * headroom;
         float rec_buf[LX_KARAOKE_CHUNK_FRAMES];
         ma_uint32 done = 0;
         while (done < frame_count) {
@@ -320,18 +320,22 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
             lx_karaoke_read_mono_shifted(p->rec, &p->rec_pos, p->rec_frames,
                 (ma_int64)cursor - offset_frames, rec_buf, chunk);
             for (ma_uint32 i = 0; i < chunk; i++) {
-                const float vocal = rec_buf[i] * voc_gain;
+                const float vocal = rec_buf[i] * rec_gain;
                 const float delayed = p->comb[p->comb_index];
                 p->comb[p->comb_index] = vocal + delayed * 0.4f;
                 p->comb_index++;
                 if (p->comb_index >= LX_KARAOKE_COMB_FRAMES) p->comb_index = 0;
                 const float mixed_vocal = vocal * (1.0f - wet) + (vocal + delayed) * wet;
-                out[(done + i) * 2 + 0] = lx_karaoke_soft_clip(acc_buf[i * 2 + 0] * acc_gain + mixed_vocal);
-                out[(done + i) * 2 + 1] = lx_karaoke_soft_clip(acc_buf[i * 2 + 1] * acc_gain + mixed_vocal);
+                out[(done + i) * 2 + 0] = lx_karaoke_soft_clip(acc_buf[i * 2 + 0] * acc_mix_gain + mixed_vocal);
+                out[(done + i) * 2 + 1] = lx_karaoke_soft_clip(acc_buf[i * 2 + 1] * acc_mix_gain + mixed_vocal);
             }
             done += chunk;
         }
     } else {
+        const float gsum = acc_gain + voc_gain;
+        const float headroom = gsum > 1.05f ? (1.05f / gsum) : 1.0f;
+        const float acc_mix_gain = acc_gain * headroom;
+        const float voc_mix_gain = voc_gain * headroom;
         ma_uint32 done = 0;
         while (done < frame_count) {
             ma_uint32 chunk = frame_count - done;
@@ -340,7 +344,7 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
             lx_karaoke_read_stereo(p->acc, &p->acc_pos, cursor, acc_buf, chunk);
             lx_karaoke_read_stereo(p->voc, &p->voc_pos, cursor, voc_buf, chunk);
             for (ma_uint32 i = 0; i < chunk * LX_KARAOKE_CHANNELS; i++) {
-                const float mixed = acc_buf[i] * acc_gain + voc_buf[i] * voc_gain;
+                const float mixed = acc_buf[i] * acc_mix_gain + voc_buf[i] * voc_mix_gain;
                 out[done * LX_KARAOKE_CHANNELS + i] = lx_karaoke_soft_clip(mixed);
             }
             done += chunk;

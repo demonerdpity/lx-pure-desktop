@@ -91,6 +91,25 @@ class YinPitchDetector(
     }
 }
 
+private val MIDI_NOTE_NAMES = arrayOf(
+    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+)
+
+/** 将有效有限 MIDI 映射到 0..127 的半音整数；NaN/Infinity/越界/空值返回 null。 */
+internal fun midiSemitoneOrNull(midi: Float?): Int? {
+    if (midi == null || !midi.isFinite() || midi < 0f || midi > 127f) return null
+    return round(midi).toInt()
+}
+
+/**
+ * MIDI 音名（A4=440=MIDI 69，C4=MIDI 60）。升号统一使用 U+266F "♯"。
+ * 仅命名有限且位于 0..127 的 MIDI；空值/NaN/Infinity/越界返回 null，不静默回退为 C。
+ */
+fun midiNoteName(midi: Float?): String? {
+    val semitone = midiSemitoneOrNull(midi) ?: return null
+    return MIDI_NOTE_NAMES[semitone % 12] + (semitone / 12 - 1)
+}
+
 enum class PitchVerdict { PERFECT, GOOD, MISS }
 
 data class PitchHitResult(
@@ -231,6 +250,8 @@ internal fun segmentPitchFramesToBars(
     rawMidis: List<Float?>,
     rawRms: List<Float>,
     hopMs: Int = 20,
+    medianRadius: Int = 3,
+    minBarMs: Long = 140L,
 ): List<PitchBar> {
     if (rawMidis.isEmpty()) return emptyList()
 
@@ -261,7 +282,7 @@ internal fun segmentPitchFramesToBars(
     val smoothed = ArrayList<Float?>(corrected.size)
     for (i in corrected.indices) {
         val window = ArrayList<Float>(7)
-        for (offset in -3..3) {
+        for (offset in -medianRadius..medianRadius) {
             corrected.getOrNull(i + offset)?.let { window += it }
         }
         if (window.size >= 4) {
@@ -344,7 +365,7 @@ internal fun segmentPitchFramesToBars(
     return merged.mapNotNull { segment ->
         val startMs = segment[1].toLong() * hopMs
         val endMs = segment[2].toLong() * hopMs
-        if (endMs - startMs < 140L) null else PitchBar(startMs = startMs, endMs = endMs, midi = segment[0].toFloat())
+        if (endMs - startMs < minBarMs) null else PitchBar(startMs = startMs, endMs = endMs, midi = segment[0].toFloat())
     }
 }
 

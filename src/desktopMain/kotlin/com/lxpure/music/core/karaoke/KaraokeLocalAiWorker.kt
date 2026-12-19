@@ -5,10 +5,12 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import com.lxpure.music.core.userapi.desktopSystemProxySelector
 import java.io.FileDescriptor
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.PrintStream
 import java.nio.ByteBuffer
+import java.nio.FloatBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
@@ -21,9 +23,14 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.log2
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.tanh
 import kotlin.system.exitProcess
 import kotlinx.coroutines.CancellationException
@@ -48,6 +55,16 @@ private const val LIMIT_THRESHOLD = 0.88
 private const val LIMIT_CEILING = 0.95
 private const val STEREO_F32_FRAME_BYTES = 8
 private const val FLUSH_BLOCK_FRAMES = 4096
+
+private const val CREPE_SAMPLE_RATE = 16000
+private const val CREPE_FRAME_SIZE = 1024
+private const val CREPE_BINS = 360
+private const val CREPE_BATCH_SIZE = 256
+private const val CREPE_MIN_FRAME_RMS = 0.012f
+private const val CREPE_VOICING_THRESHOLD = 0.52f
+private const val CREPE_MIN_HZ = 65.0
+private const val CREPE_MAX_HZ = 1100.0
+private const val CREPE_BIN_OFFSET = 1997.3794084376191
 
 /**
  * Mixed-radix Cooley-Tukey FFT for N = 6144 = 3 x 2048:
@@ -203,6 +220,49 @@ internal fun ifft6144(real: DoubleArray, imag: DoubleArray) {
     sharedFft6144Plan.get().inverse(real, imag)
 }
 
+internal interface MdxSpectralModel {
+    fun infer(input: FloatArray, consume: (FloatBuffer) -> Unit)
+}
+
+/**
+ * 覆盖 [0, totalSamples) 全部样本所需的最大帧下标 + 1。
+ * 帧 k 的窗支撑为 [k*hop - nFft/2, k*hop + nFft/2]（k>=0），
+ * 最后一个与信号相交的帧满足 k*hop - pad < totalSamples，
+ * 因此帧数 = ceil((totalSamples + pad) / hop)。
+ */
+internal fun mdxTotalFrames(
+    totalSamples: Long,
+    nFft: Int = MDX_N_FFT,
+    hop: Int = MDX_HOP,
+): Long {
+    if (totalSamples <= 0L || nFft <= 0 || hop <= 0) return 0L
+    val pad = nFft / 2
+    return (totalSamples + pad + hop - 1L) / hop
+}
+
+internal class OrtMdxSpectralModel(
+    private val environment: OrtEnvironment,
+    private val session: OrtSession,
+    private val inputName: String,
+    private val dimF: Int = MDX_DIM_F,
+    private val dimT: Int = MDX_DIM_T,
+) : MdxSpectralModel {
+    override fun infer(input: FloatArray, consume: (FloatBuffer) -> Unit) {
+        OnnxTensor.createTensor(
+            environment,
+            FloatBuffer.wrap(input),
+            longArrayOf(1, 4, dimF.toLong(), dimT.toLong()),
+        ).use { inputTensor ->
+            session.run(mapOf(inputName to inputTensor)).use { outputs ->
+                val outValue = outputs.get(0)
+                    ?: throw IllegalStateException("本机 AI 模型未返回输出")
+                val outTensor = outValue as OnnxTensor
+                consume(outTensor.floatBuffer)
+            }
+        }
+    }
+}
+
 /**
  * Runs `UVR-MDX-NET-Inst_HQ_3.onnx` separation on interleaved stereo float32 PCM.
  * The model predicts the instrumental stem; vocals are computed as mix - acc.
@@ -221,19 +281,12 @@ internal fun runLocalMdxSeparation(
     val totalSamples = Files.size(origPcmFile) / STEREO_F32_FRAME_BYTES
     accOutFile.toAbsolutePath().parent?.let { Files.createDirectories(it) }
     vocOutFile.toAbsolutePath().parent?.let { Files.createDirectories(it) }
-
-    val pad = MDX_N_FFT / 2
-    val hop = MDX_HOP
-    val dimT = MDX_DIM_T
-    val overlapFrames = min(MDX_OVERLAP_FRAMES, dimT / 4)
-    val step = maxOf(1, dimT - overlapFrames)
-    val fadeLen = ((overlapFrames - 1) * hop + MDX_N_FFT - 2 * MDX_EDGE_TRIM).coerceAtLeast(1)
-    val maxSpan = (dimT - 1) * hop + MDX_N_FFT
-    val totalFrames = 1L + totalSamples / hop
-
-    val window = DoubleArray(MDX_N_FFT) { 0.5 - 0.5 * cos(2.0 * PI * it / MDX_N_FFT) }
-    val windowSq = DoubleArray(MDX_N_FFT) { window[it] * window[it] }
-    val fft = Fft6144Plan()
+    if (totalSamples <= 0L) {
+        FileOutputStream(accOutFile.toFile()).close()
+        FileOutputStream(vocOutFile.toFile()).close()
+        onProgress(90)
+        return
+    }
 
     val env = OrtEnvironment.getEnvironment()
     val options = OrtSession.SessionOptions()
@@ -249,209 +302,192 @@ internal fun runLocalMdxSeparation(
     }
     try {
         val inputName = session.inputNames.first()
-        val tensorData = FloatArray(4 * MDX_DIM_F * MDX_DIM_T)
-        val frameRe = DoubleArray(MDX_N_FFT)
-        val frameIm = DoubleArray(MDX_N_FFT)
-        val fullRe = DoubleArray(MDX_N_FFT)
-        val fullIm = DoubleArray(MDX_N_FFT)
-        val left = FloatArray(maxSpan)
-        val right = FloatArray(maxSpan)
-        val localL = DoubleArray(maxSpan)
-        val localR = DoubleArray(maxSpan)
-        val norm = DoubleArray(maxSpan)
-        val pendingL = DoubleArray(maxSpan)
-        val pendingR = DoubleArray(maxSpan)
-        val pendingW = DoubleArray(maxSpan)
-        var pendingCount = 0
-        var pendingAbsStart = 0L
+        val model = OrtMdxSpectralModel(env, session, inputName)
+        runMdxSeparationPipeline(
+            origPcmFile = origPcmFile,
+            accOutFile = accOutFile,
+            vocOutFile = vocOutFile,
+            totalSamples = totalSamples,
+            model = model,
+            onProgress = onProgress,
+        )
+    } finally {
+        runCatching { session.close() }
+    }
+}
 
-        val readBytes = ByteArray(maxSpan * STEREO_F32_FRAME_BYTES)
-        val readBuffer = ByteBuffer.wrap(readBytes).order(ByteOrder.LITTLE_ENDIAN)
-        val flushOrigBytes = ByteArray(FLUSH_BLOCK_FRAMES * STEREO_F32_FRAME_BYTES)
-        val flushOrigBuffer = ByteBuffer.wrap(flushOrigBytes).order(ByteOrder.LITTLE_ENDIAN)
-        val flushAccBytes = ByteArray(FLUSH_BLOCK_FRAMES * STEREO_F32_FRAME_BYTES)
-        val flushAccBuffer = ByteBuffer.wrap(flushAccBytes).order(ByteOrder.LITTLE_ENDIAN)
-        val flushVocBytes = ByteArray(FLUSH_BLOCK_FRAMES * STEREO_F32_FRAME_BYTES)
-        val flushVocBuffer = ByteBuffer.wrap(flushVocBytes).order(ByteOrder.LITTLE_ENDIAN)
+internal fun runMdxSeparationPipeline(
+    origPcmFile: Path,
+    accOutFile: Path,
+    vocOutFile: Path,
+    totalSamples: Long,
+    model: MdxSpectralModel,
+    compensate: Float = MDX_COMPENSATE,
+    onProgress: (Int) -> Unit,
+) {
+    accOutFile.toAbsolutePath().parent?.let { Files.createDirectories(it) }
+    vocOutFile.toAbsolutePath().parent?.let { Files.createDirectories(it) }
+    if (totalSamples <= 0L) {
+        FileOutputStream(accOutFile.toFile()).close()
+        FileOutputStream(vocOutFile.toFile()).close()
+        onProgress(90)
+        return
+    }
+    val pad = MDX_N_FFT / 2
+    val hop = MDX_HOP
+    val dimT = MDX_DIM_T
+    val overlapFrames = min(MDX_OVERLAP_FRAMES, dimT / 4)
+    val step = maxOf(1, dimT - overlapFrames)
+    val fadeLen = ((overlapFrames - 1) * hop + MDX_N_FFT - 2 * MDX_EDGE_TRIM).coerceAtLeast(1)
+    val maxSpan = (dimT - 1) * hop + MDX_N_FFT
+    val totalFrames = mdxTotalFrames(totalSamples)
 
-        FileChannel.open(origPcmFile, StandardOpenOption.READ).use { origChannel ->
-            FileOutputStream(accOutFile.toFile()).buffered(64 * 1024).use { accOut ->
-                FileOutputStream(vocOutFile.toFile()).buffered(64 * 1024).use { vocOut ->
-                    var f0 = 0L
-                    var first = true
-                    while (true) {
-                        val fc = min(dimT.toLong(), totalFrames - f0).toInt().coerceAtLeast(1)
-                        val last = f0 + fc >= totalFrames
-                        val spanLen = (fc - 1) * hop + MDX_N_FFT
-                        val origLo = f0 * hop - pad
+    val window = DoubleArray(MDX_N_FFT) { 0.5 - 0.5 * cos(2.0 * PI * it / MDX_N_FFT) }
+    val windowSq = DoubleArray(MDX_N_FFT) { window[it] * window[it] }
+    val fft = Fft6144Plan()
 
-                        java.util.Arrays.fill(left, 0, spanLen, 0f)
-                        java.util.Arrays.fill(right, 0, spanLen, 0f)
-                        val srcLo = maxOf(0L, origLo)
-                        val srcHi = minOf(totalSamples, origLo + spanLen)
-                        if (srcHi > srcLo) {
-                            val framesToRead = (srcHi - srcLo).toInt()
-                            val wantBytes = framesToRead * STEREO_F32_FRAME_BYTES
-                            readBuffer.clear()
-                            readBuffer.limit(wantBytes)
-                            var pos = srcLo * STEREO_F32_FRAME_BYTES
-                            while (readBuffer.hasRemaining()) {
-                                val read = origChannel.read(readBuffer, pos)
-                                if (read < 0) break
-                                pos += read
+    val tensorData = FloatArray(4 * MDX_DIM_F * MDX_DIM_T)
+    val frameRe = DoubleArray(MDX_N_FFT)
+    val frameIm = DoubleArray(MDX_N_FFT)
+    val fullRe = DoubleArray(MDX_N_FFT)
+    val fullIm = DoubleArray(MDX_N_FFT)
+    val left = FloatArray(maxSpan)
+    val right = FloatArray(maxSpan)
+    val localL = DoubleArray(maxSpan)
+    val localR = DoubleArray(maxSpan)
+    val norm = DoubleArray(maxSpan)
+    val pendingL = DoubleArray(maxSpan)
+    val pendingR = DoubleArray(maxSpan)
+    val pendingW = DoubleArray(maxSpan)
+    var pendingCount = 0
+    var pendingAbsStart = 0L
+
+    val readBytes = ByteArray(maxSpan * STEREO_F32_FRAME_BYTES)
+    val readBuffer = ByteBuffer.wrap(readBytes).order(ByteOrder.LITTLE_ENDIAN)
+    val flushOrigBytes = ByteArray(FLUSH_BLOCK_FRAMES * STEREO_F32_FRAME_BYTES)
+    val flushOrigBuffer = ByteBuffer.wrap(flushOrigBytes).order(ByteOrder.LITTLE_ENDIAN)
+    val flushAccBytes = ByteArray(FLUSH_BLOCK_FRAMES * STEREO_F32_FRAME_BYTES)
+    val flushAccBuffer = ByteBuffer.wrap(flushAccBytes).order(ByteOrder.LITTLE_ENDIAN)
+    val flushVocBytes = ByteArray(FLUSH_BLOCK_FRAMES * STEREO_F32_FRAME_BYTES)
+    val flushVocBuffer = ByteBuffer.wrap(flushVocBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+    FileChannel.open(origPcmFile, StandardOpenOption.READ).use { origChannel ->
+        FileOutputStream(accOutFile.toFile()).buffered(64 * 1024).use { accOut ->
+            FileOutputStream(vocOutFile.toFile()).buffered(64 * 1024).use { vocOut ->
+                var f0 = 0L
+                var first = true
+                while (true) {
+                    val fc = min(dimT.toLong(), totalFrames - f0).toInt().coerceAtLeast(1)
+                    val last = f0 + fc >= totalFrames
+                    val spanLen = (fc - 1) * hop + MDX_N_FFT
+                    val origLo = f0 * hop - pad
+
+                    java.util.Arrays.fill(left, 0, spanLen, 0f)
+                    java.util.Arrays.fill(right, 0, spanLen, 0f)
+                    val srcLo = maxOf(0L, origLo)
+                    val srcHi = minOf(totalSamples, origLo + spanLen)
+                    if (srcHi > srcLo) {
+                        val framesToRead = (srcHi - srcLo).toInt()
+                        val wantBytes = framesToRead * STEREO_F32_FRAME_BYTES
+                        readBuffer.clear()
+                        readBuffer.limit(wantBytes)
+                        var pos = srcLo * STEREO_F32_FRAME_BYTES
+                        while (readBuffer.hasRemaining()) {
+                            val read = origChannel.read(readBuffer, pos)
+                            if (read < 0) break
+                            pos += read
+                        }
+                        val gotFrames = readBuffer.position() / STEREO_F32_FRAME_BYTES
+                        readBuffer.position(0)
+                        readBuffer.limit(gotFrames * STEREO_F32_FRAME_BYTES)
+                        val dstOffset = (srcLo - origLo).toInt()
+                        for (i in 0 until gotFrames) {
+                            left[dstOffset + i] = readBuffer.float
+                            right[dstOffset + i] = readBuffer.float
+                        }
+                    }
+
+                    java.util.Arrays.fill(tensorData, 0f)
+                    for (t in 0 until fc) {
+                        val base = t * hop
+                        for (ch in 0..1) {
+                            val src = if (ch == 0) left else right
+                            for (n in 0 until MDX_N_FFT) {
+                                frameRe[n] = src[base + n] * window[n]
+                                frameIm[n] = 0.0
                             }
-                            val gotFrames = readBuffer.position() / STEREO_F32_FRAME_BYTES
-                            readBuffer.position(0)
-                            readBuffer.limit(gotFrames * STEREO_F32_FRAME_BYTES)
-                            val dstOffset = (srcLo - origLo).toInt()
-                            for (i in 0 until gotFrames) {
-                                left[dstOffset + i] = readBuffer.float
-                                right[dstOffset + i] = readBuffer.float
+                            fft.forward(frameRe, frameIm)
+                            val realBase = (ch * 2) * MDX_DIM_F * MDX_DIM_T
+                            val imagBase = (ch * 2 + 1) * MDX_DIM_F * MDX_DIM_T
+                            for (k in 0 until MDX_DIM_F) {
+                                tensorData[realBase + k * MDX_DIM_T + t] = frameRe[k].toFloat()
+                                tensorData[imagBase + k * MDX_DIM_T + t] = frameIm[k].toFloat()
                             }
                         }
+                    }
+                    java.util.Arrays.fill(localL, 0, spanLen, 0.0)
+                    java.util.Arrays.fill(localR, 0, spanLen, 0.0)
+                    java.util.Arrays.fill(norm, 0, spanLen, 0.0)
 
-                        java.util.Arrays.fill(tensorData, 0f)
+                    model.infer(tensorData) { outBuffer ->
+                        for (t in 0 until fc) {
+                            val base = t * hop
+                            for (n in 0 until MDX_N_FFT) norm[base + n] += windowSq[n]
+                        }
                         for (t in 0 until fc) {
                             val base = t * hop
                             for (ch in 0..1) {
-                                val src = if (ch == 0) left else right
-                                for (n in 0 until MDX_N_FFT) {
-                                    frameRe[n] = src[base + n] * window[n]
-                                    frameIm[n] = 0.0
-                                }
-                                fft.forward(frameRe, frameIm)
+                                java.util.Arrays.fill(fullRe, 0.0)
+                                java.util.Arrays.fill(fullIm, 0.0)
                                 val realBase = (ch * 2) * MDX_DIM_F * MDX_DIM_T
                                 val imagBase = (ch * 2 + 1) * MDX_DIM_F * MDX_DIM_T
                                 for (k in 0 until MDX_DIM_F) {
-                                    tensorData[realBase + k * MDX_DIM_T + t] = frameRe[k].toFloat()
-                                    tensorData[imagBase + k * MDX_DIM_T + t] = frameIm[k].toFloat()
-                                }
-                            }
-                        }
-                        java.util.Arrays.fill(localL, 0, spanLen, 0.0)
-                        java.util.Arrays.fill(localR, 0, spanLen, 0.0)
-                        java.util.Arrays.fill(norm, 0, spanLen, 0.0)
-
-                        OnnxTensor.createTensor(
-                            env,
-                            java.nio.FloatBuffer.wrap(tensorData),
-                            longArrayOf(1, 4, MDX_DIM_F.toLong(), MDX_DIM_T.toLong()),
-                        ).use { inputTensor ->
-                            session.run(mapOf(inputName to inputTensor)).use { outputs ->
-                                val outValue = outputs.get(0)
-                                    ?: throw IllegalStateException("本机 AI 模型未返回输出")
-                                val outTensor = outValue as OnnxTensor
-                                val outBuffer = outTensor.floatBuffer
-                                for (t in 0 until fc) {
-                                    val base = t * hop
-                                    for (n in 0 until MDX_N_FFT) norm[base + n] += windowSq[n]
-                                }
-                                for (t in 0 until fc) {
-                                    val base = t * hop
-                                    for (ch in 0..1) {
-                                        java.util.Arrays.fill(fullRe, 0.0)
-                                        java.util.Arrays.fill(fullIm, 0.0)
-                                        val realBase = (ch * 2) * MDX_DIM_F * MDX_DIM_T
-                                        val imagBase = (ch * 2 + 1) * MDX_DIM_F * MDX_DIM_T
-                                        for (k in 0 until MDX_DIM_F) {
-                                            val vr = outBuffer.get(realBase + k * MDX_DIM_T + t) * MDX_COMPENSATE
-                                            val vi = outBuffer.get(imagBase + k * MDX_DIM_T + t) * MDX_COMPENSATE
-                                            fullRe[k] = vr.toDouble()
-                                            fullIm[k] = vi.toDouble()
-                                            if (k > 0) {
-                                                fullRe[MDX_N_FFT - k] = vr.toDouble()
-                                                fullIm[MDX_N_FFT - k] = -vi.toDouble()
-                                            }
-                                        }
-                                        fft.inverse(fullRe, fullIm)
-                                        val dst = if (ch == 0) localL else localR
-                                        for (n in 0 until MDX_N_FFT) {
-                                            dst[base + n] += fullRe[n] * window[n]
-                                        }
+                                    val vr = outBuffer.get(realBase + k * MDX_DIM_T + t) * compensate
+                                    val vi = outBuffer.get(imagBase + k * MDX_DIM_T + t) * compensate
+                                    fullRe[k] = vr.toDouble()
+                                    fullIm[k] = vi.toDouble()
+                                    if (k > 0) {
+                                        fullRe[MDX_N_FFT - k] = vr.toDouble()
+                                        fullIm[MDX_N_FFT - k] = -vi.toDouble()
                                     }
                                 }
+                                fft.inverse(fullRe, fullIm)
+                                val dst = if (ch == 0) localL else localR
+                                for (n in 0 until MDX_N_FFT) {
+                                    dst[base + n] += fullRe[n] * window[n]
+                                }
                             }
                         }
-                        var steadyNorm = 0.0
-                        for (i in 0 until spanLen) {
-                            if (norm[i] > steadyNorm) steadyNorm = norm[i]
-                        }
-                        if (steadyNorm <= 0.0) steadyNorm = 1.0
-                        for (i in 0 until spanLen) {
-                            val divisor = if (norm[i] >= steadyNorm * 0.5) norm[i] else maxOf(steadyNorm, 1e-8)
-                            localL[i] /= divisor
-                            localR[i] /= divisor
-                        }
+                    }
+                    var steadyNorm = 0.0
+                    for (i in 0 until spanLen) {
+                        if (norm[i] > steadyNorm) steadyNorm = norm[i]
+                    }
+                    if (steadyNorm <= 0.0) steadyNorm = 1.0
+                    for (i in 0 until spanLen) {
+                        val divisor = if (norm[i] >= steadyNorm * 0.5) norm[i] else maxOf(steadyNorm, 1e-8)
+                        localL[i] /= divisor
+                        localR[i] /= divisor
+                    }
 
-                        val trimStart = if (first) 0 else MDX_EDGE_TRIM
-                        val trimEnd = if (last) 0 else MDX_EDGE_TRIM
-                        val localLo = maxOf(0L, -origLo, trimStart.toLong()).toInt()
-                        val localHi = minOf(
-                            spanLen.toLong(),
-                            totalSamples - origLo,
-                            (spanLen - trimEnd).toLong(),
-                        )
-                            .coerceAtLeast(0L)
-                            .toInt()
-                        val chunkAbsStart = origLo + localLo
-                        val chunkAbsEnd = origLo + localHi
-                        if (chunkAbsEnd > chunkAbsStart) {
-                            if (pendingCount > 0 && chunkAbsStart > pendingAbsStart) {
-                                val flushCount = minOf(
-                                    chunkAbsStart - pendingAbsStart,
-                                    pendingCount.toLong(),
-                                ).toInt()
-                                flushPendingOutputs(
-                                    origChannel,
-                                    accOut,
-                                    vocOut,
-                                    pendingL,
-                                    pendingR,
-                                    pendingW,
-                                    pendingAbsStart,
-                                    flushCount,
-                                    flushOrigBuffer,
-                                    flushAccBuffer,
-                                    flushVocBuffer,
-                                    flushAccBytes,
-                                    flushVocBytes,
-                                )
-                                val remain = pendingCount - flushCount
-                                if (remain > 0) {
-                                    System.arraycopy(pendingL, flushCount, pendingL, 0, remain)
-                                    System.arraycopy(pendingR, flushCount, pendingR, 0, remain)
-                                    System.arraycopy(pendingW, flushCount, pendingW, 0, remain)
-                                }
-                                pendingCount = remain
-                                pendingAbsStart += flushCount
-                            }
-                            if (pendingCount == 0) pendingAbsStart = chunkAbsStart
-                            val newNeeded = (chunkAbsEnd - pendingAbsStart).toInt()
-                            if (newNeeded > pendingCount) {
-                                java.util.Arrays.fill(pendingL, pendingCount, newNeeded, 0.0)
-                                java.util.Arrays.fill(pendingR, pendingCount, newNeeded, 0.0)
-                                java.util.Arrays.fill(pendingW, pendingCount, newNeeded, 0.0)
-                                pendingCount = newNeeded
-                            }
-                            val validEnd = spanLen - trimEnd
-                            val fadeOutStart = validEnd - fadeLen
-                            for (i in localLo until localHi) {
-                                var weight = 1.0
-                                if (!first && i < trimStart + fadeLen) {
-                                    val j = i - trimStart
-                                    weight *= 0.5 - 0.5 * cos(PI * (j + 0.5) / fadeLen)
-                                }
-                                if (!last && i >= fadeOutStart) {
-                                    val j = i - fadeOutStart
-                                    weight *= 0.5 + 0.5 * cos(PI * (j + 0.5) / fadeLen)
-                                }
-                                val p = i - localLo
-                                pendingL[p] += localL[i] * weight
-                                pendingR[p] += localR[i] * weight
-                                pendingW[p] += weight
-                            }
-                        }
-                        if (last && pendingCount > 0) {
+                    val trimStart = if (first) 0 else MDX_EDGE_TRIM
+                    val trimEnd = if (last) 0 else MDX_EDGE_TRIM
+                    val localLo = maxOf(0L, -origLo, trimStart.toLong()).toInt()
+                    val localHi = minOf(
+                        spanLen.toLong(),
+                        totalSamples - origLo,
+                        (spanLen - trimEnd).toLong(),
+                    )
+                        .coerceAtLeast(0L)
+                        .toInt()
+                    val chunkAbsStart = origLo + localLo
+                    val chunkAbsEnd = origLo + localHi
+                    if (chunkAbsEnd > chunkAbsStart) {
+                        if (pendingCount > 0 && chunkAbsStart > pendingAbsStart) {
+                            val flushCount = minOf(
+                                chunkAbsStart - pendingAbsStart,
+                                pendingCount.toLong(),
+                            ).toInt()
                             flushPendingOutputs(
                                 origChannel,
                                 accOut,
@@ -460,27 +496,75 @@ internal fun runLocalMdxSeparation(
                                 pendingR,
                                 pendingW,
                                 pendingAbsStart,
-                                pendingCount,
+                                flushCount,
                                 flushOrigBuffer,
                                 flushAccBuffer,
                                 flushVocBuffer,
                                 flushAccBytes,
                                 flushVocBytes,
                             )
-                            pendingCount = 0
+                            val remain = pendingCount - flushCount
+                            if (remain > 0) {
+                                System.arraycopy(pendingL, flushCount, pendingL, 0, remain)
+                                System.arraycopy(pendingR, flushCount, pendingR, 0, remain)
+                                System.arraycopy(pendingW, flushCount, pendingW, 0, remain)
+                            }
+                            pendingCount = remain
+                            pendingAbsStart += flushCount
                         }
-
-                        val fraction = if (last) 1.0 else min(1.0, (f0 + fc) / totalFrames.toDouble())
-                        onProgress((fraction * 90.0).roundToInt().coerceIn(0, 90))
-                        first = false
-                        if (last) break
-                        f0 += step
+                        if (pendingCount == 0) pendingAbsStart = chunkAbsStart
+                        val newNeeded = (chunkAbsEnd - pendingAbsStart).toInt()
+                        if (newNeeded > pendingCount) {
+                            java.util.Arrays.fill(pendingL, pendingCount, newNeeded, 0.0)
+                            java.util.Arrays.fill(pendingR, pendingCount, newNeeded, 0.0)
+                            java.util.Arrays.fill(pendingW, pendingCount, newNeeded, 0.0)
+                            pendingCount = newNeeded
+                        }
+                        val validEnd = spanLen - trimEnd
+                        val fadeOutStart = validEnd - fadeLen
+                        for (i in localLo until localHi) {
+                            var weight = 1.0
+                            if (!first && i < trimStart + fadeLen) {
+                                val j = i - trimStart
+                                weight *= 0.5 - 0.5 * cos(PI * (j + 0.5) / fadeLen)
+                            }
+                            if (!last && i >= fadeOutStart) {
+                                val j = i - fadeOutStart
+                                weight *= 0.5 + 0.5 * cos(PI * (j + 0.5) / fadeLen)
+                            }
+                            val p = i - localLo
+                            pendingL[p] += localL[i] * weight
+                            pendingR[p] += localR[i] * weight
+                            pendingW[p] += weight
+                        }
                     }
+                    if (last && pendingCount > 0) {
+                        flushPendingOutputs(
+                            origChannel,
+                            accOut,
+                            vocOut,
+                            pendingL,
+                            pendingR,
+                            pendingW,
+                            pendingAbsStart,
+                            pendingCount,
+                            flushOrigBuffer,
+                            flushAccBuffer,
+                            flushVocBuffer,
+                            flushAccBytes,
+                            flushVocBytes,
+                        )
+                        pendingCount = 0
+                    }
+
+                    val fraction = if (last) 1.0 else min(1.0, (f0 + fc) / totalFrames.toDouble())
+                    onProgress((fraction * 90.0).roundToInt().coerceIn(0, 90))
+                    first = false
+                    if (last) break
+                    f0 += step
                 }
             }
         }
-    } finally {
-        runCatching { session.close() }
     }
 }
 
@@ -543,6 +627,342 @@ private fun softLimit(sample: Double): Float {
     return (if (sample < 0.0) -limited else limited).toFloat()
 }
 
+// ---------------- CREPE tiny pitch track v3 ----------------
+
+private fun downmixAndResampleTo16k(vocPcmPath: Path, sampleRate: Int): FloatArray {
+    val totalFrames = Files.size(vocPcmPath) / STEREO_F32_FRAME_BYTES
+    if (totalFrames <= 0L) return FloatArray(0)
+    val mono = FloatArray(totalFrames.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+    val readBytes = ByteArray(FLUSH_BLOCK_FRAMES * STEREO_F32_FRAME_BYTES)
+    val readBuffer = ByteBuffer.wrap(readBytes).order(ByteOrder.LITTLE_ENDIAN)
+    var written = 0
+    FileInputStream(vocPcmPath.toFile()).buffered(64 * 1024).use { input ->
+        while (written < mono.size) {
+            val wantFrames = min(FLUSH_BLOCK_FRAMES, mono.size - written)
+            val wantBytes = wantFrames * STEREO_F32_FRAME_BYTES
+            var total = 0
+            while (total < wantBytes) {
+                val read = input.read(readBytes, total, wantBytes - total)
+                if (read < 0) break
+                total += read
+            }
+            val frames = total / STEREO_F32_FRAME_BYTES
+            if (frames <= 0) break
+            readBuffer.clear()
+            for (i in 0 until frames) {
+                val left = readBuffer.float
+                val right = readBuffer.float
+                mono[written + i] = (left + right) * 0.5f
+            }
+            written += frames
+            if (total < wantBytes) break
+        }
+    }
+    if (written <= 0) return FloatArray(0)
+
+    val taps = 31
+    val half = taps / 2
+    val cutoff = 0.45 * CREPE_SAMPLE_RATE / sampleRate
+    val kernel = DoubleArray(taps) { index ->
+        val n = index - half
+        val sinc = if (n == 0) 2.0 * cutoff else sin(2.0 * PI * cutoff * n) / (PI * n)
+        val window = 0.5 - 0.5 * cos(2.0 * PI * index / (taps - 1))
+        sinc * window
+    }
+    val kernelSum = kernel.sum()
+    if (kernelSum != 0.0) {
+        for (i in kernel.indices) kernel[i] /= kernelSum
+    }
+    val filtered = FloatArray(written)
+    for (i in 0 until written) {
+        var sum = 0.0
+        for (k in 0 until taps) {
+            val source = i + k - half
+            if (source in 0 until written) sum += mono[source] * kernel[k]
+        }
+        filtered[i] = sum.toFloat()
+    }
+
+    val ratio = sampleRate.toDouble() / CREPE_SAMPLE_RATE
+    val outCount = if (written <= 1) written else ((written - 1) / ratio).toInt() + 1
+    val down = FloatArray(outCount)
+    for (j in 0 until outCount) {
+        val position = j * ratio
+        val index = position.toInt()
+        if (index >= written) break
+        val fraction = (position - index).toFloat()
+        val first = filtered[index]
+        val second = if (index + 1 < written) filtered[index + 1] else first
+        down[j] = first + (second - first) * fraction
+    }
+    return down
+}
+
+private fun fillCrepeInputFrame(
+    mono: FloatArray,
+    frameIndex: Int,
+    hopSamples: Int,
+    halfFrame: Int,
+    out: FloatArray,
+    offset: Int,
+) {
+    val start = frameIndex * hopSamples - halfFrame
+    var mean = 0.0
+    for (n in 0 until CREPE_FRAME_SIZE) {
+        val index = start + n
+        val value = if (index in mono.indices) mono[index] else 0f
+        out[offset + n] = value
+        mean += value
+    }
+    val meanValue = (mean / CREPE_FRAME_SIZE).toFloat()
+    var variance = 0.0
+    for (n in 0 until CREPE_FRAME_SIZE) {
+        val centered = out[offset + n] - meanValue
+        out[offset + n] = centered
+        variance += centered * centered
+    }
+    val std = sqrt(variance / CREPE_FRAME_SIZE).toFloat().coerceAtLeast(1e-6f)
+    for (n in 0 until CREPE_FRAME_SIZE) {
+        out[offset + n] = out[offset + n] / std
+    }
+}
+
+private fun viterbiSaliencePath(
+    rows: Array<FloatArray?>,
+    startFrame: Int,
+    endFrame: Int,
+    validStart: Int,
+    validEnd: Int,
+): IntArray {
+    val states = validEnd - validStart + 1
+    val frameCount = endFrame - startFrame
+    val backPointers = IntArray(frameCount * states)
+    var previous = DoubleArray(states)
+    var current = DoubleArray(states)
+    val firstRow = rows[startFrame] ?: return IntArray(frameCount)
+    for (state in 0 until states) {
+        previous[state] = ln(firstRow[validStart + state].toDouble() + 1e-6)
+    }
+    val prefixMax = DoubleArray(states)
+    val prefixArg = IntArray(states)
+    val suffixMax = DoubleArray(states)
+    val suffixArg = IntArray(states)
+    for (frame in 1 until frameCount) {
+        val row = rows[startFrame + frame] ?: continue
+        prefixMax[0] = previous[0]
+        prefixArg[0] = 0
+        for (state in 1 until states) {
+            if (previous[state] > prefixMax[state - 1]) {
+                prefixMax[state] = previous[state]
+                prefixArg[state] = state
+            } else {
+                prefixMax[state] = prefixMax[state - 1]
+                prefixArg[state] = prefixArg[state - 1]
+            }
+        }
+        suffixMax[states - 1] = previous[states - 1]
+        suffixArg[states - 1] = states - 1
+        for (state in states - 2 downTo 0) {
+            if (previous[state] > suffixMax[state + 1]) {
+                suffixMax[state] = previous[state]
+                suffixArg[state] = state
+            } else {
+                suffixMax[state] = suffixMax[state + 1]
+                suffixArg[state] = suffixArg[state + 1]
+            }
+        }
+        val pointerOffset = frame * states
+        for (state in 0 until states) {
+            val low = maxOf(0, state - 12)
+            val high = minOf(states - 1, state + 12)
+            var bestScore = Double.NEGATIVE_INFINITY
+            var bestPrevious = state
+            for (candidate in low..high) {
+                if (previous[candidate] > bestScore) {
+                    bestScore = previous[candidate]
+                    bestPrevious = candidate
+                }
+            }
+            if (low > 0 && prefixMax[low - 1] - 4.0 > bestScore) {
+                bestScore = prefixMax[low - 1] - 4.0
+                bestPrevious = prefixArg[low - 1]
+            }
+            if (high < states - 1 && suffixMax[high + 1] - 4.0 > bestScore) {
+                bestScore = suffixMax[high + 1] - 4.0
+                bestPrevious = suffixArg[high + 1]
+            }
+            current[state] = ln(row[validStart + state].toDouble() + 1e-6) + bestScore
+            backPointers[pointerOffset + state] = bestPrevious
+        }
+        val swap = previous
+        previous = current
+        current = swap
+    }
+    var best = 0
+    for (state in 1 until states) {
+        if (previous[state] > previous[best]) best = state
+    }
+    val path = IntArray(frameCount)
+    path[frameCount - 1] = best
+    for (frame in frameCount - 1 downTo 1) {
+        best = backPointers[frame * states + best]
+        path[frame - 1] = best
+    }
+    return path
+}
+
+/** Extracts a pitch track v3 from a stereo f32 vocal stem with CREPE tiny ONNX. */
+internal fun extractCrepePitchTrack(
+    vocPcmPath: Path,
+    crepeModelPath: Path,
+    sampleRate: Int = 44100,
+    hopMs: Int = 20,
+    threads: Int = 2,
+): PitchTrack {
+    val mono16k = downmixAndResampleTo16k(vocPcmPath, sampleRate)
+    val hopSamples = max(1, CREPE_SAMPLE_RATE * hopMs / 1000)
+    if (mono16k.isEmpty()) {
+        return PitchTrack(version = 3, sampleRate = sampleRate, hopMs = hopMs, bars = emptyList())
+    }
+    val halfFrame = CREPE_FRAME_SIZE / 2
+    val frameCount = ((mono16k.size.toLong() + halfFrame + hopSamples - 1) / hopSamples).toInt()
+    val rawRms = FloatArray(frameCount)
+    val candidateFrames = ArrayList<Int>()
+    for (frame in 0 until frameCount) {
+        val start = frame * hopSamples - halfFrame
+        val from = maxOf(0, -start)
+        val to = minOf(CREPE_FRAME_SIZE, mono16k.size - start)
+        var energy = 0.0
+        for (n in from until to) {
+            val value = mono16k[start + n].toDouble()
+            energy += value * value
+        }
+        val rms = sqrt(energy / CREPE_FRAME_SIZE).toFloat()
+        rawRms[frame] = rms
+        if (rms >= CREPE_MIN_FRAME_RMS) candidateFrames += frame
+    }
+
+    val rawMidi = arrayOfNulls<Float>(frameCount)
+    val candidateRms = FloatArray(candidateFrames.size) { rawRms[candidateFrames[it]] }
+    candidateRms.sort()
+    val medianCandidateRms = if (candidateRms.isEmpty()) {
+        0f
+    } else if (candidateRms.size % 2 == 1) {
+        candidateRms[candidateRms.size / 2]
+    } else {
+        (candidateRms[candidateRms.size / 2 - 1] + candidateRms[candidateRms.size / 2]) * 0.5f
+    }
+    val rmsGate = maxOf(CREPE_MIN_FRAME_RMS, medianCandidateRms * 0.10f)
+
+    if (candidateFrames.isNotEmpty()) {
+        val binHz = DoubleArray(CREPE_BINS) { bin ->
+            10.0 * 2.0.pow((20.0 * bin + CREPE_BIN_OFFSET) / 1200.0)
+        }
+        val validStart = (0 until CREPE_BINS).first { binHz[it] >= CREPE_MIN_HZ }
+        val validEnd = (0 until CREPE_BINS).last { binHz[it] <= CREPE_MAX_HZ }
+        val salienceByFrame = arrayOfNulls<FloatArray>(frameCount)
+        val voiced = BooleanArray(frameCount)
+
+        val env = OrtEnvironment.getEnvironment()
+        val options = OrtSession.SessionOptions()
+        val session = try {
+            options.setIntraOpNumThreads(threads.coerceIn(1, 2))
+            options.setInterOpNumThreads(1)
+            options.setCPUArenaAllocator(false)
+            options.setMemoryPatternOptimization(false)
+            env.createSession(crepeModelPath.toAbsolutePath().toString(), options)
+        } finally {
+            runCatching { options.close() }
+        }
+        try {
+            val inputData = FloatArray(CREPE_BATCH_SIZE * CREPE_FRAME_SIZE)
+            for (batchStart in candidateFrames.indices step CREPE_BATCH_SIZE) {
+                val count = min(CREPE_BATCH_SIZE, candidateFrames.size - batchStart)
+                for (rowIndex in 0 until count) {
+                    fillCrepeInputFrame(
+                        mono16k,
+                        candidateFrames[batchStart + rowIndex],
+                        hopSamples,
+                        halfFrame,
+                        inputData,
+                        rowIndex * CREPE_FRAME_SIZE,
+                    )
+                }
+                OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(inputData, 0, count * CREPE_FRAME_SIZE),
+                    longArrayOf(count.toLong(), CREPE_FRAME_SIZE.toLong()),
+                ).use { inputTensor ->
+                    session.run(mapOf("frames" to inputTensor)).use { outputs ->
+                        val salienceTensor =
+                            (outputs.get("salience").orElse(null) ?: outputs.get(0)) as OnnxTensor
+                        val salienceBuffer = salienceTensor.floatBuffer
+                        for (rowIndex in 0 until count) {
+                            val row = FloatArray(CREPE_BINS)
+                            var peakSalience = 0f
+                            val base = rowIndex * CREPE_BINS
+                            for (bin in 0 until CREPE_BINS) {
+                                val raw = if (bin in validStart..validEnd) {
+                                    salienceBuffer.get(base + bin)
+                                } else {
+                                    0f
+                                }
+                                val value = if (raw.isFinite() && raw > 0f) raw else 0f
+                                row[bin] = value
+                                if (value > peakSalience) peakSalience = value
+                            }
+                            val frame = candidateFrames[batchStart + rowIndex]
+                            if (peakSalience >= CREPE_VOICING_THRESHOLD && rawRms[frame] >= rmsGate) {
+                                voiced[frame] = true
+                                salienceByFrame[frame] = row
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            runCatching { session.close() }
+        }
+
+        var frameIndex = 0
+        while (frameIndex < frameCount) {
+            if (!voiced[frameIndex]) {
+                frameIndex++
+                continue
+            }
+            var runEnd = frameIndex
+            while (runEnd < frameCount && voiced[runEnd]) runEnd++
+            val path = viterbiSaliencePath(salienceByFrame, frameIndex, runEnd, validStart, validEnd)
+            for (frame in frameIndex until runEnd) {
+                val row = salienceByFrame[frame] ?: continue
+                val chosenBin = validStart + path[frame - frameIndex]
+                val low = maxOf(validStart, chosenBin - 4)
+                val high = minOf(validEnd, chosenBin + 4)
+                var weightedBin = 0.0
+                var totalWeight = 0.0
+                for (bin in low..high) {
+                    val weight = row[bin].toDouble()
+                    weightedBin += bin * weight
+                    totalWeight += weight
+                }
+                val continuousBin = if (totalWeight > 0.0) weightedBin / totalWeight else chosenBin.toDouble()
+                val hz = 10.0 * 2.0.pow((20.0 * continuousBin + CREPE_BIN_OFFSET) / 1200.0)
+                rawMidi[frame] = (69.0 + 12.0 * log2(hz / 440.0)).toFloat()
+            }
+            frameIndex = runEnd
+        }
+    }
+
+    val bars = segmentPitchFramesToBars(
+        rawMidis = rawMidi.toList(),
+        rawRms = rawRms.toList(),
+        hopMs = hopMs,
+        medianRadius = 2,
+        minBarMs = 120L,
+    )
+    return PitchTrack(version = 3, sampleRate = sampleRate, hopMs = hopMs, bars = bars)
+}
+
 // ---------------- Independent subprocess entry point ----------------
 
 private val workerJson = Json {
@@ -582,7 +1002,17 @@ internal fun runKaraokeAiWorkerCli(args: Array<String>) {
         runLocalMdxSeparation(origPcm, accOut, vocOut, modelPath, threads) { percent ->
             emitProgress(percent.coerceIn(0, 90), "AI 人声分离中…")
         }
-        val pitchTrack = extractLocalPitchTrack(vocOut, channels = 2)
+        val crepeModel = modelPath.parent?.resolve("crepe_tiny.onnx")
+        val pitchTrack = if (crepeModel != null && Files.isRegularFile(crepeModel)) {
+            runCatching {
+                extractCrepePitchTrack(vocOut, crepeModel)
+            }.getOrElse { error ->
+                stderr.println("WARN CREPE 音高提取失败，回退 YIN：${error.message ?: error.javaClass.simpleName}")
+                extractLocalPitchTrack(vocOut, channels = 2)
+            }
+        } else {
+            extractLocalPitchTrack(vocOut, channels = 2)
+        }
         Files.writeString(pitchJsonOut, workerJson.encodeToString(pitchTrack), Charsets.UTF_8)
         emitProgress(100, "就绪")
         exitProcess(0)

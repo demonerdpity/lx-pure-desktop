@@ -499,6 +499,7 @@ class KaraokePrepManager(
                 NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm)
             }
             emitter.update("本机 AI 人声分离中…", 0.36f)
+            withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() }
             KaraokeLocalAiRunner.separateInSubprocess(
                 origPcm = origPcm,
                 accOut = accPcm,
@@ -983,6 +984,7 @@ class KaraokePrepManager(
                 ?: error("无法获取本曲音频文件")
             withContext(Dispatchers.IO) { NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm) }
             onProgress("本机 AI 人声分离中…", 0.35f)
+            withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() }
             KaraokeLocalAiRunner.separateInSubprocess(
                 origPcm = origPcm,
                 accOut = accPcm,
@@ -1262,9 +1264,9 @@ class KaraokePrepManager(
         }
 
     /**
-     * Upgrades cached legacy v1 pitch tracks: prefers a fresh v2 `pitch.json`
-     * from the server when configured, otherwise smooths the local v1 bars and
-     * writes the upgraded JSON back to the cache.
+     * Upgrades cached legacy pitch tracks to v3: prefers a fresh v3 `pitch.json`
+     * from the server when configured, otherwise re-extracts locally from `voc.pcm`
+     * with CREPE tiny (falling back to YIN), then smooths any leftover v1 bars.
      */
     private suspend fun upgradeLegacyPitchTrackIfNeeded(
         pitchTrack: PitchTrack,
@@ -1272,7 +1274,7 @@ class KaraokePrepManager(
         config: KaraokeServerConfig,
         stemKey: String,
     ): PitchTrack {
-        if (pitchTrack.version >= 2) return pitchTrack
+        if (pitchTrack.version >= 3) return pitchTrack
         var base = pitchTrack
         if (config.isConfigured) {
             val refreshed = withContext(Dispatchers.IO) {
@@ -1282,9 +1284,31 @@ class KaraokePrepManager(
                 }.getOrNull()
             }
             if (refreshed != null) {
-                if (refreshed.version >= 2) return refreshed
+                if (refreshed.version >= 3) return refreshed
                 base = refreshed
             }
+        }
+        val vocPcm = pitchJson.parent?.resolve("voc.pcm")
+        val localUpgrade = if (vocPcm != null && withContext(Dispatchers.IO) { Files.isRegularFile(vocPcm) }) {
+            withContext(Dispatchers.IO) {
+                val model = store.ensureBundledCrepeModel()
+                val crepe = if (model != null) {
+                    runCatching { extractCrepePitchTrack(vocPcm, model) }.getOrNull()
+                } else {
+                    null
+                }
+                crepe ?: runCatching { extractLocalPitchTrack(vocPcm, channels = 2) }.getOrNull()
+            }
+        } else {
+            null
+        }
+        if (localUpgrade != null && (localUpgrade.bars.isNotEmpty() || base.bars.isEmpty())) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    Files.writeString(pitchJson, PrepJson.encodeToString(localUpgrade), Charsets.UTF_8)
+                }
+            }
+            return localUpgrade
         }
         val smoothed = smoothPitchTrack(base)
         withContext(Dispatchers.IO) {
