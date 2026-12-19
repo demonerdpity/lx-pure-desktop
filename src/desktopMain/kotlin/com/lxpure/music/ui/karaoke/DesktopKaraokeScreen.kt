@@ -170,8 +170,24 @@ internal fun isBluetoothOutput(name: String): Boolean {
     ).any { it in lower }
 }
 
-private fun applyMonitor(session: NativeKaraokeSession?, enabled: Boolean, gain: Float, preset: Int) {
+private fun applyMonitorPreset(session: NativeKaraokeSession?, enabled: Boolean, gain: Float, preset: Int) {
     session?.setMonitorPreset(if (enabled) gain else 0f, preset)
+}
+
+private suspend fun configureMonitor(
+    session: NativeKaraokeSession,
+    enabled: Boolean,
+    gain: Float,
+    preset: Int,
+): Pair<Boolean, Int> = withContext(Dispatchers.IO) {
+    if (enabled) {
+        session.setExclusive(true)
+        session.setMonitorPreset(gain, preset)
+    } else {
+        session.setMonitorPreset(0f, preset)
+        session.setExclusive(false)
+    }
+    session.isExclusive() to session.monitorLatencyMs()
 }
 
 @Composable
@@ -227,6 +243,20 @@ internal fun DesktopKaraokeScreen(
         mutableFloatStateOf(initialMonitorConfig.singingAccGain.coerceIn(0.1f, 1.0f))
     }
     var monitorHint by remember { mutableStateOf<String?>(null) }
+    var monitorExclusiveActive by remember { mutableStateOf(false) }
+    var monitorLatencyMs by remember { mutableIntStateOf(0) }
+    val applyMonitorMode: (NativeKaraokeSession?, Boolean, Float, Int) -> Unit = { session, enabled, gain, preset ->
+        if (session == null) {
+            monitorExclusiveActive = false
+            monitorLatencyMs = 0
+        } else {
+            scope.launch {
+                val (exclusive, latency) = configureMonitor(session, enabled, gain, preset)
+                monitorExclusiveActive = enabled && exclusive
+                monitorLatencyMs = latency
+            }
+        }
+    }
     val persistMonitorConfig: (Boolean, Float, Int) -> Unit = { enabled, gain, preset ->
         scope.launch {
             withContext(Dispatchers.IO) {
@@ -550,7 +580,10 @@ internal fun DesktopKaraokeScreen(
             monitorEnabled = false
             monitorHint = BLUETOOTH_MONITOR_HINT
         }
-        applyMonitor(session, monitorEnabled && !bluetoothOutput, monitorGain, monitorPreset)
+        val monitorOn = monitorEnabled && !bluetoothOutput
+        val (monitorExclusive, monitorLatency) = configureMonitor(session, monitorOn, monitorGain, monitorPreset)
+        monitorExclusiveActive = monitorOn && monitorExclusive
+        monitorLatencyMs = monitorLatency
         session.setGains(singingAccVol, origVocalVol)
         session.play()
         singingPlaying = true
@@ -1675,7 +1708,7 @@ internal fun DesktopKaraokeScreen(
                                         if (next && isBluetoothOutput(deviceName)) {
                                             monitorHint = BLUETOOTH_MONITOR_HINT
                                         }
-                                        applyMonitor(guard.session, next, monitorGain, monitorPreset)
+                                        applyMonitorMode(guard.session, next, monitorGain, monitorPreset)
                                         persistMonitorConfig(next, monitorGain, monitorPreset)
                                     },
                                 )
@@ -1780,7 +1813,7 @@ internal fun DesktopKaraokeScreen(
                                         value = monitorGain,
                                         onValueChange = { value ->
                                             monitorGain = value
-                                            applyMonitor(guard.session, true, value, monitorPreset)
+                                            applyMonitorPreset(guard.session, true, value, monitorPreset)
                                         },
                                         onValueChangeFinished = {
                                             persistMonitorConfig(monitorEnabled, monitorGain, monitorPreset)
@@ -1809,10 +1842,38 @@ internal fun DesktopKaraokeScreen(
                                             selected = monitorPreset == index,
                                             onClick = {
                                                 monitorPreset = index
-                                                applyMonitor(guard.session, monitorEnabled, monitorGain, index)
+                                                applyMonitorPreset(guard.session, monitorEnabled, monitorGain, index)
                                                 persistMonitorConfig(monitorEnabled, monitorGain, index)
                                             },
                                         )
+                                    }
+                                    if (monitorExclusiveActive || monitorLatencyMs > 0) {
+                                        Spacer(Modifier.weight(1f))
+                                        val badgeColor = if (monitorExclusiveActive) {
+                                            Color(0xFF34D399)
+                                        } else {
+                                            Color(0xFFFBBF24)
+                                        }
+                                        val badgeText = if (monitorExclusiveActive) {
+                                            "独占极速 · ~${monitorLatencyMs}ms"
+                                        } else {
+                                            "共享模式 · ~${monitorLatencyMs}ms"
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(badgeColor.copy(alpha = 0.14f))
+                                                .border(1.dp, badgeColor.copy(alpha = 0.35f), RoundedCornerShape(50))
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = badgeText,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = badgeColor,
+                                                fontFamily = FontFamily.Monospace,
+                                                maxLines = 1,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2320,13 +2381,13 @@ internal fun DesktopKaraokeScreen(
                             monitorEnabled = false
                             monitorHint = BLUETOOTH_MONITOR_HINT
                         }
-                        applyMonitor(guard.session, nextEnabled, monitorGain, monitorPreset)
+                        applyMonitorMode(guard.session, nextEnabled, monitorGain, monitorPreset)
                     }
                 },
                 onSelectCapture = { index ->
                     selectedCaptureIndex = index
                     if (stage == KaraokeStage.SINGING) {
-                        applyMonitor(
+                        applyMonitorMode(
                             guard.session,
                             monitorEnabled && !isBluetoothOutput(deviceName),
                             monitorGain,

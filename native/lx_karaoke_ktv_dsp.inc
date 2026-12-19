@@ -12,7 +12,7 @@
 #define LX_MON_PRESET_STUDIO 2
 #define LX_MON_PRESET_HALL 3
 
-#define LX_KTV_PREDELAY 1058
+#define LX_KTV_PREDELAY 529
 #define LX_KTV_COMBS 4
 #define LX_KTV_COMB_MAX 1379
 #define LX_KTV_AP_MAX 579
@@ -33,7 +33,7 @@ typedef struct lx_ktv_dsp {
     /* Presence bell + air high-shelf (44.1 kHz coefficients) */
     lx_ktv_biquad eq_presence;
     lx_ktv_biquad eq_air;
-    /* 24 ms pre-delay into the stereo Freeverb-lite */
+    /* 12 ms pre-delay into the stereo Freeverb-lite */
     float pre[LX_KTV_PREDELAY];
     int pre_idx;
     /* 4 damped combs L + 4 damped combs R */
@@ -168,14 +168,14 @@ static void lx_ktv_dsp_process(lx_ktv_dsp* d, float in_sample, float mon_gain, i
     g = lx_ktv_biquad_run(&d->eq_air, g);
     const float dry = g * mon_gain;
 
-    /* 5. Stereo Freeverb-lite fed through the 24 ms pre-delay */
+    /* 5. Stereo Freeverb-lite fed through the 12 ms pre-delay */
     float room, damp, wet, echo_mix;
     if (preset == LX_MON_PRESET_KTV) {
-        room = 0.78f; damp = 0.25f; wet = 0.34f; echo_mix = 0.10f;
+        room = 0.78f; damp = 0.25f; wet = 0.34f; echo_mix = 0.03f;
     } else if (preset == LX_MON_PRESET_STUDIO) {
         room = 0.62f; damp = 0.35f; wet = 0.22f; echo_mix = 0.0f;
     } else if (preset == LX_MON_PRESET_HALL) {
-        room = 0.88f; damp = 0.20f; wet = 0.45f; echo_mix = 0.16f;
+        room = 0.88f; damp = 0.20f; wet = 0.45f; echo_mix = 0.12f;
     } else {
         room = 0.0f; damp = 0.0f; wet = 0.0f; echo_mix = 0.0f;
     }

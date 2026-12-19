@@ -453,7 +453,7 @@ static void test_live_monitor(void) {
         if (p.voc) fclose(p.voc);
     }
 
-    /* Monitor on: dry recording unchanged, 40 ms backlog cap, KTV stereo spread + tail. */
+    /* Monitor on: dry recording unchanged, adaptive backlog cap, KTV stereo spread + tail. */
     {
         lx_karaoke p;
         memset(&p, 0, sizeof(p));
@@ -494,9 +494,9 @@ static void test_live_monitor(void) {
             lx_karaoke_playback_callback(&device, out, NULL, FRAMES);
             const ma_uint32 mw = ma_atomic_load_32(&p.mon_written);
             const ma_uint32 mr = ma_atomic_load_32(&p.mon_read);
-            CHECK((ma_uint32)(mw - mr) <= (ma_uint32)FRAMES + 441u,
-                "monitor latency cap failed: backlog %u > %u", mw - mr, FRAMES + 441);
-            CHECK(mw - mr == 441u, "monitor cap should leave 441-sample cushion, got %u", mw - mr);
+            CHECK((ma_uint32)(mw - mr) <= 48u,
+                "monitor latency cap failed: backlog %u > %u", mw - mr, 48u);
+            CHECK(mw - mr == 48u, "monitor cap should leave 48-sample cushion, got %u", mw - mr);
             for (int i = 0; i < FRAMES * 2; i++) {
                 CHECK(isfinite(out[i]) && fabsf(out[i]) <= 1.0f, "KTV monitor output unbounded at %d", i);
             }
