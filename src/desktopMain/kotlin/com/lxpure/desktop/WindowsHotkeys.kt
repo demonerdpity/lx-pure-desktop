@@ -34,9 +34,10 @@ internal object Chords {
         val virtual=when {
             key.length==1 && key[0] in 'A'..'Z' -> key[0].code
             key.length==1 && key[0] in '0'..'9' -> key[0].code
-            key.matches(Regex("F([1-9]|10|11)")) -> 0x70+key.drop(1).toInt()-1
-            else -> mapOf("SPACE" to 32,"LEFT" to 37,"UP" to 38,"RIGHT" to 39,"DOWN" to 40)[key]
-                ?:error("支持字母、数字、方向键、Space 和 F1–F11。")
+            key.matches(Regex("F([1-9]|10|11|12)")) -> 0x70+key.drop(1).toInt()-1
+            else -> mapOf("SPACE" to 32,"LEFT" to 37,"UP" to 38,"RIGHT" to 39,"DOWN" to 40,
+                "HOME" to 36,"END" to 35,"PAGEUP" to 33,"PAGEDOWN" to 34,"INSERT" to 45,"DELETE" to 46)[key]
+                ?:error("支持字母、数字、方向键、Space、Home/End/PageUp/PageDown/Insert/Delete 和 F1–F12。")
         }
         return KeyChord(flags.reduce(Int::or) or 0x4000,virtual)
     }

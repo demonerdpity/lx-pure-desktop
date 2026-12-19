@@ -9,8 +9,11 @@ import kotlin.io.path.absolutePathString
 
 internal interface NativeKaraokeApi : Library {
     fun lx_karaoke_decode_to_pcm(inputPath: String, outPcmPath: String, targetSampleRate: Int, targetChannels: Int): Int
+    fun lx_karaoke_list_devices(isCapture: Int, outBuf: ByteArray, bufCap: Int): Int
     fun lx_karaoke_open(accPcmPath: String, vocPcmPath: String, recOutPcmPath: String, enableMic: Int, silent: Int): Pointer?
+    fun lx_karaoke_open_ex(accPcmPath: String, vocPcmPath: String, recOutPcmPath: String, enableMic: Int, silent: Int, playbackIndex: Int, captureIndex: Int): Pointer?
     fun lx_karaoke_open_review(accPcmPath: String, recMonoPcmPath: String, silent: Int): Pointer?
+    fun lx_karaoke_open_review_ex(accPcmPath: String, recMonoPcmPath: String, silent: Int, playbackIndex: Int): Pointer?
     fun lx_karaoke_play(handle: Pointer): Int
     fun lx_karaoke_pause(handle: Pointer): Int
     fun lx_karaoke_seek_ms(handle: Pointer, ms: Long): Int
@@ -59,24 +62,55 @@ internal object NativeKaraokeEngine {
         recOutPcm: Path? = null,
         enableMic: Boolean = false,
         silent: Boolean = false,
+        playbackDeviceIndex: Int = -1,
+        captureDeviceIndex: Int = -1,
     ): NativeKaraokeSession {
-        val handle = api.lx_karaoke_open(
+        val handle = api.lx_karaoke_open_ex(
             accPcm.absolutePathString(),
             vocPcm?.absolutePathString() ?: "",
             recOutPcm?.absolutePathString() ?: "",
             if (enableMic) 1 else 0,
             if (silent) 1 else 0,
+            playbackDeviceIndex,
+            captureDeviceIndex,
         ) ?: error("无法打开 K 歌双轨播放设备")
         return NativeKaraokeSession(api, handle)
     }
 
-    fun openReview(accPcm: Path, recMonoPcm: Path? = null, silent: Boolean = false): NativeKaraokeReviewSession {
-        val handle = api.lx_karaoke_open_review(
+    fun openReview(
+        accPcm: Path,
+        recMonoPcm: Path? = null,
+        silent: Boolean = false,
+        playbackDeviceIndex: Int = -1,
+    ): NativeKaraokeReviewSession {
+        val handle = api.lx_karaoke_open_review_ex(
             accPcm.absolutePathString(),
             recMonoPcm?.absolutePathString() ?: "",
             if (silent) 1 else 0,
+            playbackDeviceIndex,
         ) ?: error("无法打开试听混音引擎")
         return NativeKaraokeReviewSession(api, handle)
+    }
+
+    fun listPlaybackDevices(): List<KaraokeAudioDevice> = listDevices(isCapture = false)
+    fun listCaptureDevices(): List<KaraokeAudioDevice> = listDevices(isCapture = true)
+
+    private fun listDevices(isCapture: Boolean): List<KaraokeAudioDevice> {
+        val buffer = ByteArray(65536)
+        val count = api.lx_karaoke_list_devices(if (isCapture) 1 else 0, buffer, buffer.size)
+        if (count <= 0) return emptyList()
+        val end = buffer.indexOf(0.toByte()).let { if (it < 0) buffer.size else it }
+        return String(buffer, 0, end, Charsets.UTF_8)
+            .lineSequence()
+            .filter { it.isNotEmpty() }
+            .mapNotNull { line ->
+                val parts = line.split('\t', limit = 3)
+                val index = parts.getOrNull(0)?.toIntOrNull() ?: return@mapNotNull null
+                if (parts.size != 3) return@mapNotNull null
+                KaraokeAudioDevice(index, parts[1] == "1", parts[2])
+            }
+            .take(count)
+            .toList()
     }
 
     fun defaultOutputDeviceName(): String? {
@@ -87,6 +121,8 @@ internal object NativeKaraokeEngine {
         return String(buffer, 0, length, Charsets.UTF_8)
     }
 }
+
+internal data class KaraokeAudioDevice(val index: Int, val isDefault: Boolean, val name: String)
 
 internal class NativeKaraokeSession internal constructor(
     private val api: NativeKaraokeApi,

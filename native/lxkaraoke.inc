@@ -352,7 +352,21 @@ static ma_result lx_karaoke_context_init(ma_context* context, int silent) {
     return ma_context_init(NULL, 0, NULL, context);
 }
 
-static ma_result lx_karaoke_init_playback(lx_karaoke* p) {
+static const ma_device_id* lx_karaoke_pick_device_id(ma_context* context, int is_capture, int index) {
+    if (index < 0) return NULL;
+    ma_device_info* playback = NULL;
+    ma_device_info* capture = NULL;
+    ma_uint32 playback_count = 0;
+    ma_uint32 capture_count = 0;
+    if (ma_context_get_devices(context, &playback, &playback_count, &capture, &capture_count) != MA_SUCCESS)
+        return NULL;
+    if (is_capture) {
+        return (ma_uint32)index < capture_count && capture ? &capture[index].id : NULL;
+    }
+    return (ma_uint32)index < playback_count && playback ? &playback[index].id : NULL;
+}
+
+static ma_result lx_karaoke_init_playback(lx_karaoke* p, int playback_index) {
     ma_result result = lx_karaoke_context_init(&p->playback_context, p->silent);
     if (result != MA_SUCCESS) return result;
     p->playback_context_ready = 1;
@@ -363,13 +377,14 @@ static ma_result lx_karaoke_init_playback(lx_karaoke* p) {
     config.periodSizeInMilliseconds = 10;
     config.dataCallback = lx_karaoke_playback_callback;
     config.pUserData = p;
+    config.playback.pDeviceID = lx_karaoke_pick_device_id(&p->playback_context, 0, playback_index);
     result = ma_device_init(&p->playback_context, &config, &p->playback);
     if (result != MA_SUCCESS) return result;
     p->playback_ready = 1;
     return MA_SUCCESS;
 }
 
-static ma_result lx_karaoke_init_capture(lx_karaoke* p, const char* rec_out_pcm_path) {
+static ma_result lx_karaoke_init_capture(lx_karaoke* p, const char* rec_out_pcm_path, int capture_index) {
     if (rec_out_pcm_path && rec_out_pcm_path[0]) {
         p->mic_out = lx_karaoke_open_file(rec_out_pcm_path, 1);
         if (!p->mic_out) return MA_IO_ERROR;
@@ -384,6 +399,7 @@ static ma_result lx_karaoke_init_capture(lx_karaoke* p, const char* rec_out_pcm_
     config.periodSizeInMilliseconds = 10;
     config.dataCallback = lx_karaoke_capture_callback;
     config.pUserData = p;
+    config.capture.pDeviceID = lx_karaoke_pick_device_id(&p->capture_context, 1, capture_index);
     result = ma_device_init(&p->capture_context, &config, &p->capture);
     if (result != MA_SUCCESS) return result;
     p->capture_ready = 1;
@@ -434,8 +450,51 @@ static void lx_karaoke_init_defaults(lx_karaoke* p, int mode, int silent) {
 /* ---- exported API ---- */
 LX_EXPORT void lx_karaoke_close(void* handle);
 
-LX_EXPORT void* lx_karaoke_open(const char* acc_pcm_path, const char* voc_pcm_path,
-        const char* rec_out_pcm_path, int enable_mic, int silent) {
+LX_EXPORT int lx_karaoke_list_devices(int is_capture, char* out_buf, int buf_cap) {
+    if (!out_buf || buf_cap <= 0) return -1;
+    out_buf[0] = '\0';
+    ma_context context;
+    ma_result result = ma_context_init(NULL, 0, NULL, &context);
+    if (result != MA_SUCCESS) return -1;
+    ma_device_info* playback = NULL;
+    ma_device_info* capture = NULL;
+    ma_uint32 playback_count = 0;
+    ma_uint32 capture_count = 0;
+    result = ma_context_get_devices(&context, &playback, &playback_count, &capture, &capture_count);
+    if (result != MA_SUCCESS) {
+        ma_context_uninit(&context);
+        return -1;
+    }
+    ma_device_info* infos = is_capture ? capture : playback;
+    ma_uint32 count = is_capture ? capture_count : playback_count;
+    if (!infos) count = 0;
+    int written = 0;
+    int pos = 0;
+    for (ma_uint32 i = 0; i < count; i++) {
+        char name[512];
+        size_t length = strlen(infos[i].name);
+        if (length >= sizeof(name)) length = sizeof(name) - 1;
+        for (size_t j = 0; j < length; j++) {
+            const char c = infos[i].name[j];
+            name[j] = (c == '\t' || c == '\r' || c == '\n') ? ' ' : c;
+        }
+        name[length] = '\0';
+        char line[640];
+        int len = snprintf(line, sizeof(line), "%u\t%d\t%s\n", i, infos[i].isDefault ? 1 : 0, name);
+        if (len < 0) continue;
+        if (len >= (int)sizeof(line)) len = (int)sizeof(line) - 1;
+        if (pos + len >= buf_cap) break;
+        memcpy(out_buf + pos, line, (size_t)len);
+        pos += len;
+        written++;
+    }
+    out_buf[pos] = '\0';
+    ma_context_uninit(&context);
+    return written;
+}
+
+LX_EXPORT void* lx_karaoke_open_ex(const char* acc_pcm_path, const char* voc_pcm_path,
+        const char* rec_out_pcm_path, int enable_mic, int silent, int playback_index, int capture_index) {
     if (!acc_pcm_path || !acc_pcm_path[0]) return NULL;
     lx_karaoke* p = (lx_karaoke*)calloc(1, sizeof(*p));
     if (!p) return NULL;
@@ -455,18 +514,24 @@ LX_EXPORT void* lx_karaoke_open(const char* acc_pcm_path, const char* voc_pcm_pa
         p->voc = lx_karaoke_open_file(voc_pcm_path, 0);
         if (p->voc) p->voc_frames = lx_karaoke_file_frames(p->voc, LX_KARAOKE_CHANNELS);
     }
-    if (lx_karaoke_init_playback(p) != MA_SUCCESS) {
+    if (lx_karaoke_init_playback(p, playback_index) != MA_SUCCESS) {
         lx_karaoke_close(p);
         return NULL;
     }
     if (enable_mic && !p->silent) {
         /* A missing/unavailable microphone must not prevent accompaniment playback. */
-        if (lx_karaoke_init_capture(p, rec_out_pcm_path) != MA_SUCCESS) lx_karaoke_teardown_capture(p);
+        if (lx_karaoke_init_capture(p, rec_out_pcm_path, capture_index) != MA_SUCCESS) lx_karaoke_teardown_capture(p);
     }
     return p;
 }
 
-LX_EXPORT void* lx_karaoke_open_review(const char* acc_pcm_path, const char* rec_mono_pcm_path, int silent) {
+LX_EXPORT void* lx_karaoke_open(const char* acc_pcm_path, const char* voc_pcm_path,
+        const char* rec_out_pcm_path, int enable_mic, int silent) {
+    return lx_karaoke_open_ex(acc_pcm_path, voc_pcm_path, rec_out_pcm_path, enable_mic, silent, -1, -1);
+}
+
+LX_EXPORT void* lx_karaoke_open_review_ex(const char* acc_pcm_path, const char* rec_mono_pcm_path,
+        int silent, int playback_index) {
     if (!acc_pcm_path || !acc_pcm_path[0]) return NULL;
     lx_karaoke* p = (lx_karaoke*)calloc(1, sizeof(*p));
     if (!p) return NULL;
@@ -486,11 +551,15 @@ LX_EXPORT void* lx_karaoke_open_review(const char* acc_pcm_path, const char* rec
         p->rec = lx_karaoke_open_file(rec_mono_pcm_path, 0);
         if (p->rec) p->rec_frames = lx_karaoke_file_frames(p->rec, 1);
     }
-    if (lx_karaoke_init_playback(p) != MA_SUCCESS) {
+    if (lx_karaoke_init_playback(p, playback_index) != MA_SUCCESS) {
         lx_karaoke_close(p);
         return NULL;
     }
     return p;
+}
+
+LX_EXPORT void* lx_karaoke_open_review(const char* acc_pcm_path, const char* rec_mono_pcm_path, int silent) {
+    return lx_karaoke_open_review_ex(acc_pcm_path, rec_mono_pcm_path, silent, -1);
 }
 
 LX_EXPORT int lx_karaoke_play(void* handle) {
