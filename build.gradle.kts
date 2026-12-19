@@ -39,17 +39,14 @@ compose.desktop {
         mainClass = "com.lxpure.desktop.MainKt"
         jvmArgs += listOf(
             "-Djava.net.useSystemProxies=true",
-            "-Dsun.java2d.d3d=false",
-            "-Dskiko.renderApi=SOFTWARE_FAST",
             "-Xms16m",
-            "-Xmx160m",
-            "-XX:+UseSerialGC",
-            "-XX:MaxHeapFreeRatio=20",
+            "-Xmx224m",
+            "-XX:+UseG1GC",
+            "-XX:MaxGCPauseMillis=15",
+            "-XX:G1PeriodicGCInterval=30000",
+            "-XX:MaxHeapFreeRatio=25",
             "-XX:MinHeapFreeRatio=10",
-            "-XX:CICompilerCount=2",
-            "-XX:ReservedCodeCacheSize=48m",
-            "-Xss256k",
-            "-XX:SoftRefLRUPolicyMSPerMB=50"
+            "-XX:SoftRefLRUPolicyMSPerMB=80"
         )
         nativeDistributions {
             targetFormats(TargetFormat.Exe)

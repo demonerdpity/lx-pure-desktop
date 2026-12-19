@@ -16,13 +16,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -75,9 +79,9 @@ internal fun KaraokeGradeBadge(
 }
 
 /**
- * 全民K歌式横向滑动音高轨道画布。
- * 视口固定为 [positionMs - 1500, positionMs + 4500]，播放准线位于宽度 24% 处，
- * 纵轴随当前视口内参考音条自动缩放，并绘制实时演唱光标与拖尾。
+ * Apple Music Sing 融合式横向滑动音高轨道画布。
+ * 完全透明无背景盒，左右边缘柔和淡出；视口固定为 [positionMs - 1500, positionMs + 4500]，
+ * 播放准线位于宽度 24% 处，纵轴随当前视口内参考音条自动缩放，并绘制实时演唱光标与拖尾。
  */
 @Composable
 internal fun KaraokePitchCanvas(
@@ -91,17 +95,27 @@ internal fun KaraokePitchCanvas(
     lastLineGrade: String?,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(22.dp)
-    val gold = Color(0xFFFBBF24)
-    val sky = Color(0xFF38BDF8)
-    val missColor = Color(0xFFFB7185)
-    Box(
-        modifier = modifier
-            .clip(shape)
-            .background(Color.Black.copy(alpha = 0.26f))
-            .border(1.dp, Color.White.copy(alpha = 0.12f), shape)
-    ) {
-        Canvas(Modifier.matchParentSize()) {
+    val warmGold = Color(0xFFFDE68A)
+    val comboGold = Color(0xFFFCD34D)
+    val missColor = Color(0xFFFDA4AF)
+    Box(modifier = modifier) {
+        Canvas(
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithContent {
+                    drawContent()
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0f to Color.Transparent,
+                            0.08f to Color.White,
+                            0.92f to Color.White,
+                            1f to Color.Transparent,
+                        ),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+        ) {
             val w = size.width
             val h = size.height
             if (w <= 0f || h <= 0f) return@Canvas
@@ -149,31 +163,49 @@ internal fun KaraokePitchCanvas(
             }
 
             clipRect {
-                val barHeight = 9.dp.toPx()
+                val barHeight = 8.dp.toPx()
                 val barRadius = CornerRadius(barHeight / 2f, barHeight / 2f)
                 for (bar in visibleBars) {
                     val x1 = timeToX(bar.startMs)
                     val x2 = timeToX(bar.endMs)
                     if (x2 < 0f || x1 > w) continue
                     val width = max(barHeight, x2 - x1)
-                    val color = when {
-                        bar.endMs <= positionMs -> gold
-                        bar.startMs <= positionMs -> sky
-                        else -> Color.White.copy(alpha = 0.28f)
-                    }
                     val y = midiToY(bar.midi) - barHeight / 2f
-                    drawRoundRect(
-                        color = color,
-                        topLeft = Offset(x1, y),
-                        size = Size(width, barHeight),
-                        cornerRadius = barRadius,
-                    )
+                    when {
+                        bar.endMs <= positionMs -> drawRoundRect(
+                            color = warmGold.copy(alpha = 0.85f),
+                            topLeft = Offset(x1, y),
+                            size = Size(width, barHeight),
+                            cornerRadius = barRadius,
+                        )
+                        bar.startMs <= positionMs -> {
+                            val glow = 4.dp.toPx()
+                            drawRoundRect(
+                                color = warmGold.copy(alpha = 0.28f),
+                                topLeft = Offset(x1 - glow, y - glow),
+                                size = Size(width + glow * 2f, barHeight + glow * 2f),
+                                cornerRadius = CornerRadius((barHeight + glow * 2f) / 2f, (barHeight + glow * 2f) / 2f),
+                            )
+                            drawRoundRect(
+                                color = Color.White,
+                                topLeft = Offset(x1, y),
+                                size = Size(width, barHeight),
+                                cornerRadius = barRadius,
+                            )
+                        }
+                        else -> drawRoundRect(
+                            color = Color.White.copy(alpha = 0.24f),
+                            topLeft = Offset(x1, y),
+                            size = Size(width, barHeight),
+                            cornerRadius = barRadius,
+                        )
+                    }
                 }
 
                 val playX = w * 0.24f
                 val cursorColor = when (hitQuality) {
-                    PitchHitQuality.PERFECT -> gold
-                    PitchHitQuality.GOOD -> sky
+                    PitchHitQuality.PERFECT -> comboGold
+                    PitchHitQuality.GOOD -> Color.White
                     PitchHitQuality.MISS -> missColor
                     PitchHitQuality.IDLE -> Color.White
                 }
@@ -192,9 +224,9 @@ internal fun KaraokePitchCanvas(
                     if (started) {
                         drawPath(
                             path = path,
-                            color = cursorColor.copy(alpha = 0.55f),
+                            color = cursorColor.copy(alpha = 0.45f),
                             style = Stroke(
-                                width = 2.5.dp.toPx(),
+                                width = 2.dp.toPx(),
                                 cap = StrokeCap.Round,
                                 join = StrokeJoin.Round,
                             ),
@@ -205,38 +237,31 @@ internal fun KaraokePitchCanvas(
                 if (currentSungMidi != null) {
                     val cursorY = midiToY(currentSungMidi)
                     drawCircle(
-                        color = cursorColor.copy(alpha = 0.24f),
-                        radius = 15.dp.toPx(),
+                        color = cursorColor.copy(alpha = 0.22f),
+                        radius = 14.dp.toPx(),
                         center = Offset(playX, cursorY),
                     )
                     drawCircle(
                         color = cursorColor,
-                        radius = 5.dp.toPx(),
+                        radius = 4.5.dp.toPx(),
                         center = Offset(playX, cursorY),
                     )
                     drawCircle(
                         color = Color.White,
-                        radius = 2.dp.toPx(),
+                        radius = 1.8.dp.toPx(),
                         center = Offset(playX, cursorY),
                     )
                 }
 
-                // 播放准线：发光宽晕 + 清晰细线
+                // 播放准线：柔和竖向渐变白光
                 val headTop = 10.dp.toPx()
                 val headBottom = h - 10.dp.toPx()
-                drawLine(
-                    color = Color.White.copy(alpha = 0.12f),
-                    start = Offset(playX, headTop),
-                    end = Offset(playX, headBottom),
-                    strokeWidth = 9.dp.toPx(),
-                    cap = StrokeCap.Round,
-                )
                 drawLine(
                     brush = Brush.verticalGradient(
                         colors = listOf(
                             Color.Transparent,
-                            Color.White.copy(alpha = 0.70f),
-                            Color.White.copy(alpha = 0.70f),
+                            Color.White.copy(alpha = 0.55f),
+                            Color.White.copy(alpha = 0.55f),
                             Color.Transparent,
                         ),
                         startY = headTop,
@@ -244,7 +269,23 @@ internal fun KaraokePitchCanvas(
                     ),
                     start = Offset(playX, headTop),
                     end = Offset(playX, headBottom),
-                    strokeWidth = 1.5.dp.toPx(),
+                    strokeWidth = 4.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color.White.copy(alpha = 0.72f),
+                            Color.White.copy(alpha = 0.72f),
+                            Color.Transparent,
+                        ),
+                        startY = headTop,
+                        endY = headBottom,
+                    ),
+                    start = Offset(playX, headTop),
+                    end = Offset(playX, headBottom),
+                    strokeWidth = 1.dp.toPx(),
                     cap = StrokeCap.Round,
                 )
             }
@@ -267,13 +308,13 @@ internal fun KaraokePitchCanvas(
                 Box(
                     modifier = Modifier
                         .clip(pillShape)
-                        .background(gold.copy(alpha = 0.16f))
-                        .border(1.dp, gold.copy(alpha = 0.45f), pillShape)
+                        .background(comboGold.copy(alpha = 0.16f))
+                        .border(1.dp, comboGold.copy(alpha = 0.45f), pillShape)
                         .padding(horizontal = 9.dp, vertical = 3.dp)
                 ) {
                     Text(
                         text = "×$combo",
-                        color = gold,
+                        color = comboGold,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,

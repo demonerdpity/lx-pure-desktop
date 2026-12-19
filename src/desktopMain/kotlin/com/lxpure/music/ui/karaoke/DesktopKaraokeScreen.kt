@@ -1,10 +1,12 @@
 package com.lxpure.music.ui.karaoke
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -28,12 +30,14 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -87,7 +92,6 @@ import com.lxpure.music.domain.model.LyricLine
 import com.lxpure.music.domain.model.ParsedLyrics
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.components.AlbumArtwork
-import com.lxpure.music.ui.components.GlassCard
 import com.lxpure.music.ui.theme.FluidAmbientBackground
 import java.nio.file.Files
 import java.nio.file.Path
@@ -123,6 +127,16 @@ private data class PreparedKaraokeStems(
 
 private val KaraokeJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 private const val OFFLINE_STEM_NOTICE = "离线实时伴奏模式（配置自建 K 歌服务可解锁 AI 纯净伴奏）"
+private const val OFFLINE_MODE_HINT =
+    "当前为本地离线伴奏，人声分离有限；在「设置 → K 歌服务」填入云端地址与 Token 后即可启用 AI 精准人声分离与人声音符"
+private val KaraokeInk = Color(0xFF0E1015)
+
+@Composable
+private fun whiteSliderColors() = SliderDefaults.colors(
+    thumbColor = Color.White,
+    activeTrackColor = Color.White,
+    inactiveTrackColor = Color.White.copy(alpha = 0.18f),
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -134,6 +148,7 @@ internal fun DesktopKaraokeScreen(
     sourceAudioPathProvider: suspend () -> Path?,
     store: KaraokeLocalStore,
     serverClient: KaraokeServerClient = remember { KaraokeServerClient() },
+    lyricsProvider: (suspend () -> ParsedLyrics)? = null,
     onExit: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -151,6 +166,10 @@ internal fun DesktopKaraokeScreen(
     var stage by remember { mutableStateOf(KaraokeStage.PREPARE) }
     var serverConfig by remember { mutableStateOf(KaraokeServerConfig()) }
     var latencyProfileMs by remember { mutableStateOf<Int?>(null) }
+    var resolvedLyrics by remember(track.id) { mutableStateOf(lyrics) }
+    LaunchedEffect(lyrics) {
+        if (lyrics.lines.isNotEmpty()) resolvedLyrics = lyrics
+    }
 
     // Stage 1 · 准备与历史
     var prepared by remember { mutableStateOf<PreparedKaraokeStems?>(null) }
@@ -190,6 +209,15 @@ internal fun DesktopKaraokeScreen(
     var savedRecord by remember { mutableStateOf<KaraokeRecord?>(null) }
     var actionBusy by remember { mutableStateOf(false) }
     var actionMessage by remember { mutableStateOf<String?>(null) }
+
+    // 过滤歌词开始前的纯前奏伴奏误检音符
+    val effectivePitchTrack = remember(prepared?.pitchTrack, resolvedLyrics) {
+        val base = prepared?.pitchTrack ?: PitchTrack()
+        val firstLyricMs = resolvedLyrics.lines.firstOrNull()?.timeMs
+        if (firstLyricMs == null) base
+        else base.copy(bars = base.bars.filterNot { it.endMs < firstLyricMs - 400L })
+    }
+    val offlineMode = prepared?.notice?.contains("离线") == true
 
     val exitKaraoke = {
         preview.stop()
@@ -264,12 +292,24 @@ internal fun DesktopKaraokeScreen(
         }
     }
 
-    // 自动预加载伴奏、人声轨与音高轨
+    // 自动预加载伴奏、人声轨与音高轨，同时并发补拉歌词
     LaunchedEffect(track.id, stemKey, prepTick) {
         prepared = null
         prepError = null
         prepProgress = 0.02f
         prepStep = "读取本曲配置与缓存…"
+        if (resolvedLyrics.isEmpty && lyricsProvider != null) {
+            launch {
+                val fetched = try {
+                    lyricsProvider.invoke()
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    ParsedLyrics()
+                }
+                if (fetched.lines.isNotEmpty()) resolvedLyrics = fetched
+            }
+        }
         try {
             val stems = prepareKaraokeStems(
                 track = track,
@@ -339,9 +379,11 @@ internal fun DesktopKaraokeScreen(
         var ringFilled = 0
         var sinceEval = 0
         val hopSamples = NativeKaraokeEngine.SAMPLE_RATE * 20 / 1000
-        val scorer = KaraokeScorer(stems.pitchTrack)
-        val lines = lyrics.lines
+        val lines = resolvedLyrics.lines
         val firstLineMs = lines.firstOrNull()?.timeMs
+        val scoringPitchTrack = if (firstLineMs == null) stems.pitchTrack
+        else stems.pitchTrack.copy(bars = stems.pitchTrack.bars.filterNot { it.endMs < firstLineMs - 400L })
+        val scorer = KaraokeScorer(scoringPitchTrack)
         var scoredLineIndex = -1
         val trail = ArrayList<Pair<Long, Float>>()
         try {
@@ -462,71 +504,75 @@ internal fun DesktopKaraokeScreen(
             KaraokeStage.PREPARE -> {
                 val stems = prepared
                 Column(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 18.dp),
+                    modifier = Modifier.fillMaxSize().padding(top = 48.dp, start = 32.dp, end = 32.dp, bottom = 22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
+                    // 顶栏
                     Row(
-                        modifier = Modifier.fillMaxWidth().widthIn(max = 920.dp),
+                        modifier = Modifier.widthIn(max = 980.dp).fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        IconButton(onClick = exitKaraoke) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = Color.White)
-                        }
-                        AlbumArtwork(
-                            url = track.coverUrl,
-                            contentDescription = track.title,
-                            size = 46.dp,
-                            cornerRadius = 12.dp,
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = track.title,
-                                style = MaterialTheme.typography.titleLarge,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = track.artist.ifBlank { "未知歌手" },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.68f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Column(
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable(onClick = exitKaraoke)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            KaraokeInfoBadge("输出 · $deviceName")
-                            KaraokeInfoBadge(
-                                if (latencyProfileMs != null) "已记住延迟 ${latencyProfileMs} ms" else "尚未记住延迟"
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "返回",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = "返回",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White,
                             )
                         }
+                        KaraokeInfoBadge(
+                            "输出 · $deviceName · ${if (latencyProfileMs != null) "延迟 ${latencyProfileMs}ms" else "默认延迟"}"
+                        )
                     }
 
-                    Spacer(Modifier.height(18.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 920.dp)
-                            .weight(1f)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) {
-                        GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth().padding(22.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                if (stems == null) {
+                    val startSinging: () -> Unit = {
+                        preview.stop()
+                        previewingRecordId = null
+                        historyMessage = null
+                        positionMs = 0L
+                        singingPlaying = false
+                        currentSungMidi = null
+                        recentSungTrail = emptyList()
+                        hitQuality = PitchHitQuality.IDLE
+                        totalScore = 0f
+                        combo = 0
+                        lastLineGrade = null
+                        liveSummary = KaraokeScoreSummary(0f, 0f, 0f, "B")
+                        origVocalVol = 0.25f
+                        lyricOffsetMs = 0
+                        actionBusy = false
+                        actionMessage = null
+                        stage = KaraokeStage.SINGING
+                        singAttempt++
+                    }
+
+                    val actionPanel: @Composable () -> Unit = {
+                        if (stems == null) {
+                            AmbientVeil(modifier = Modifier.fillMaxWidth(), cornerRadius = 24) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(22.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
                                     if (prepError != null) {
                                         Text(
                                             text = "伴奏准备失败",
                                             style = MaterialTheme.typography.titleMedium,
-                                            color = Color(0xFFFB7185),
+                                            color = Color(0xFFFDA4AF),
+                                            fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
                                             text = prepError.orEmpty(),
@@ -534,13 +580,10 @@ internal fun DesktopKaraokeScreen(
                                             color = Color.White.copy(alpha = 0.72f),
                                             textAlign = TextAlign.Center,
                                         )
-                                        Button(
-                                            onClick = {
-                                                guard.deleteOfflineFiles()
-                                                prepTick++
-                                            },
-                                            shape = RoundedCornerShape(50),
-                                        ) { Text("重试") }
+                                        KaraokePrimaryButton(onClick = {
+                                            guard.deleteOfflineFiles()
+                                            prepTick++
+                                        }) { Text("重试") }
                                     } else {
                                         Text(
                                             text = prepStep,
@@ -549,9 +592,9 @@ internal fun DesktopKaraokeScreen(
                                         )
                                         LinearProgressIndicator(
                                             progress = { prepProgress },
-                                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)),
-                                            color = Color(0xFF38BDF8),
-                                            trackColor = Color.White.copy(alpha = 0.12f),
+                                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(50)),
+                                            color = Color.White,
+                                            trackColor = Color.White.copy(alpha = 0.14f),
                                         )
                                         Text(
                                             text = "${(prepProgress * 100).roundToInt()}%",
@@ -560,228 +603,309 @@ internal fun DesktopKaraokeScreen(
                                             fontFamily = FontFamily.Monospace,
                                         )
                                     }
-                                } else {
-                                    Text(
-                                        text = "伴奏与音高轨已就绪 · 共 ${stems.pitchTrack.bars.size} 个参考音段",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = Color.White.copy(alpha = 0.72f),
-                                    )
-                                    stems.notice?.let { notice ->
-                                        Text(
-                                            text = notice,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = Color(0xFFFBBF24),
-                                            textAlign = TextAlign.Center,
-                                        )
-                                    }
-                                    Button(
-                                        onClick = {
-                                            preview.stop()
-                                            previewingRecordId = null
-                                            historyMessage = null
-                                            positionMs = 0L
-                                            singingPlaying = false
-                                            currentSungMidi = null
-                                            recentSungTrail = emptyList()
-                                            hitQuality = PitchHitQuality.IDLE
-                                            totalScore = 0f
-                                            combo = 0
-                                            lastLineGrade = null
-                                            liveSummary = KaraokeScoreSummary(0f, 0f, 0f, "B")
-                                            origVocalVol = 0.25f
-                                            lyricOffsetMs = 0
-                                            actionBusy = false
-                                            actionMessage = null
-                                            stage = KaraokeStage.SINGING
-                                            singAttempt++
-                                        },
-                                        modifier = Modifier.height(52.dp).widthIn(min = 220.dp),
-                                        shape = RoundedCornerShape(50),
-                                    ) {
-                                        Icon(Icons.Rounded.Mic, contentDescription = null)
-                                        Spacer(Modifier.width(8.dp))
-                                        Text("开始演唱", style = MaterialTheme.typography.titleMedium)
-                                    }
-                                }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "本曲历史 K 歌记录",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = Color.White,
-                            )
-                            Text(
-                                text = "${records.size} 条",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White.copy(alpha = 0.55f),
-                            )
-                        }
-                        historyMessage?.let { message ->
-                            Text(
-                                text = message,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.78f),
-                            )
-                        }
-                        if (records.isEmpty()) {
-                            GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth().padding(18.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "还没有演唱记录，准备好就开始第一遍吧。",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = Color.White.copy(alpha = 0.56f),
-                                    )
                                 }
                             }
                         } else {
-                            records.forEach { record ->
-                                val audioPath = record.localAudioPath
-                                    ?.let { runCatching { Path.of(it) }.getOrNull() }
-                                    ?.takeIf { runCatching { Files.isRegularFile(it) }.getOrDefault(false) }
-                                HistoryRecordCard(
-                                    record = record,
-                                    deleting = deletingRecordId == record.recordId,
-                                    previewing = previewingRecordId == record.recordId,
-                                    previewAvailable = audioPath != null,
-                                    onPreview = {
-                                        if (audioPath == null) {
-                                            historyMessage = "音频文件不存在"
-                                        } else if (previewingRecordId == record.recordId) {
-                                            preview.stop()
-                                            previewingRecordId = null
-                                        } else {
-                                            preview.stop()
-                                            previewingRecordId = null
-                                            val ok = preview.play(audioPath) {
-                                                scope.launch {
-                                                    if (previewingRecordId == record.recordId) {
-                                                        previewingRecordId = null
-                                                    }
-                                                }
-                                            }
-                                            if (ok) previewingRecordId = record.recordId
-                                            else historyMessage = "无法试听该录音文件"
-                                        }
-                                    },
-                                    onExport = {
-                                        if (audioPath != null) {
-                                            val target = DesktopNativeDialogs.saveFile(
-                                                null,
-                                                "导出 K 歌音频",
-                                                buildExportName(track, "K歌回放"),
-                                                "WAV 音频",
-                                                "*.wav",
-                                            )
-                                            if (target != null) {
-                                                val out = ensureWavExtension(target)
-                                                scope.launch {
-                                                    historyMessage = null
-                                                    val res = runCatching {
-                                                        withContext(Dispatchers.IO) {
-                                                            out.toAbsolutePath().parent?.let { Files.createDirectories(it) }
-                                                            Files.copy(audioPath, out, StandardCopyOption.REPLACE_EXISTING)
-                                                        }
-                                                    }
-                                                    res.onSuccess {
-                                                        historyMessage = "已导出到 ${out.fileName}"
-                                                    }.onFailure { error ->
-                                                        historyMessage = "导出失败：${error.message ?: "未知错误"}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onDelete = {
-                                        if (deletingRecordId == null) {
-                                            deletingRecordId = record.recordId
-                                            if (previewingRecordId == record.recordId) {
-                                                preview.stop()
-                                                previewingRecordId = null
-                                            }
-                                            scope.launch {
-                                                var serverSynced = false
-                                                val res = runCatching {
-                                                    withContext(Dispatchers.IO) {
-                                                        store.deleteRecord(record.recordId)
-                                                    }
-                                                    if (serverConfig.isConfigured) {
-                                                        withContext(Dispatchers.IO) {
-                                                            serverClient.deleteRecord(serverConfig, record.recordId).getOrThrow()
-                                                        }
-                                                        serverSynced = true
-                                                    }
-                                                }
-                                                deletingRecordId = null
-                                                historyMessage = if (res.isSuccess) {
-                                                    if (serverConfig.isConfigured && serverSynced) "已删除记录并同步服务端"
-                                                    else "已删除记录"
-                                                } else {
-                                                    "已在本机删除，服务端同步失败：${res.exceptionOrNull()?.message ?: "网络错误"}"
-                                                }
-                                                historyTick++
-                                            }
-                                        }
-                                    },
-                                )
+                            AmbientVeil(modifier = Modifier.fillMaxWidth(), cornerRadius = 24) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(22.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    Text(
+                                        text = if (offlineMode) "本地伴奏已就绪" else "AI 伴奏已就绪",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "共 ${stems.pitchTrack.bars.size} 个参考音段",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = Color.White.copy(alpha = 0.68f),
+                                    )
+                                    KaraokePrimaryButton(
+                                        onClick = startSinging,
+                                        modifier = Modifier.height(52.dp).widthIn(min = 220.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Mic, contentDescription = null)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("开始演唱", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    if (offlineMode) {
+                                        OfflineModeHint(modifier = Modifier.fillMaxWidth())
+                                    }
+                                }
                             }
                         }
-                        Spacer(Modifier.height(10.dp))
+                    }
+
+                    val historySection: @Composable () -> Unit = {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "本曲 K 歌记录",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "${records.size} 条",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White.copy(alpha = 0.55f),
+                                )
+                            }
+                            historyMessage?.let { message ->
+                                Text(
+                                    text = message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                )
+                            }
+                            if (records.isEmpty()) {
+                                Text(
+                                    text = "还没有演唱记录，唱完第一遍后会留在这里",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White.copy(alpha = 0.52f),
+                                    modifier = Modifier.padding(vertical = 10.dp),
+                                )
+                            } else {
+                                records.forEach { record ->
+                                    val audioPath = record.localAudioPath
+                                        ?.let { runCatching { Path.of(it) }.getOrNull() }
+                                        ?.takeIf { runCatching { Files.isRegularFile(it) }.getOrDefault(false) }
+                                    HistoryRecordCard(
+                                        record = record,
+                                        deleting = deletingRecordId == record.recordId,
+                                        previewing = previewingRecordId == record.recordId,
+                                        previewAvailable = audioPath != null,
+                                        onPreview = {
+                                            if (audioPath == null) {
+                                                historyMessage = "音频文件不存在"
+                                            } else if (previewingRecordId == record.recordId) {
+                                                preview.stop()
+                                                previewingRecordId = null
+                                            } else {
+                                                preview.stop()
+                                                previewingRecordId = null
+                                                val ok = preview.play(audioPath) {
+                                                    scope.launch {
+                                                        if (previewingRecordId == record.recordId) {
+                                                            previewingRecordId = null
+                                                        }
+                                                    }
+                                                }
+                                                if (ok) previewingRecordId = record.recordId
+                                                else historyMessage = "无法试听该录音文件"
+                                            }
+                                        },
+                                        onExport = {
+                                            if (audioPath != null) {
+                                                val target = DesktopNativeDialogs.saveFile(
+                                                    null,
+                                                    "导出 K 歌音频",
+                                                    buildExportName(track, "K歌回放"),
+                                                    "WAV 音频",
+                                                    "*.wav",
+                                                )
+                                                if (target != null) {
+                                                    val out = ensureWavExtension(target)
+                                                    scope.launch {
+                                                        historyMessage = null
+                                                        val res = runCatching {
+                                                            withContext(Dispatchers.IO) {
+                                                                out.toAbsolutePath().parent?.let { Files.createDirectories(it) }
+                                                                Files.copy(audioPath, out, StandardCopyOption.REPLACE_EXISTING)
+                                                            }
+                                                        }
+                                                        res.onSuccess {
+                                                            historyMessage = "已导出到 ${out.fileName}"
+                                                        }.onFailure { error ->
+                                                            historyMessage = "导出失败：${error.message ?: "未知错误"}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onDelete = {
+                                            if (deletingRecordId == null) {
+                                                deletingRecordId = record.recordId
+                                                if (previewingRecordId == record.recordId) {
+                                                    preview.stop()
+                                                    previewingRecordId = null
+                                                }
+                                                scope.launch {
+                                                    var serverSynced = false
+                                                    val res = runCatching {
+                                                        withContext(Dispatchers.IO) {
+                                                            store.deleteRecord(record.recordId)
+                                                        }
+                                                        if (serverConfig.isConfigured) {
+                                                            withContext(Dispatchers.IO) {
+                                                                serverClient.deleteRecord(serverConfig, record.recordId).getOrThrow()
+                                                            }
+                                                            serverSynced = true
+                                                        }
+                                                    }
+                                                    deletingRecordId = null
+                                                    historyMessage = if (res.isSuccess) {
+                                                        if (serverConfig.isConfigured && serverSynced) "已删除记录并同步服务端"
+                                                        else "已删除记录"
+                                                    } else {
+                                                        "已在本机删除，服务端同步失败：${res.exceptionOrNull()?.message ?: "网络错误"}"
+                                                    }
+                                                    historyTick++
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    BoxWithConstraints(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (maxWidth >= 780.dp) {
+                            Row(
+                                modifier = Modifier.widthIn(max = 980.dp).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(48.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier.width(300.dp),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    AlbumArtwork(
+                                        url = track.coverUrl,
+                                        contentDescription = track.title,
+                                        size = 236.dp,
+                                        cornerRadius = 22.dp,
+                                        modifier = Modifier.shadow(28.dp, RoundedCornerShape(22.dp)),
+                                    )
+                                    Text(
+                                        text = track.title,
+                                        fontSize = 26.sp,
+                                        lineHeight = 32.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = track.artist.ifBlank { "未知歌手" },
+                                        fontSize = 15.sp,
+                                        color = Color.White.copy(alpha = 0.70f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                                ) {
+                                    actionPanel()
+                                    historySection()
+                                    Spacer(Modifier.height(4.dp))
+                                }
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                AlbumArtwork(
+                                    url = track.coverUrl,
+                                    contentDescription = track.title,
+                                    size = 168.dp,
+                                    cornerRadius = 18.dp,
+                                    modifier = Modifier.shadow(20.dp, RoundedCornerShape(18.dp)),
+                                )
+                                Text(
+                                    text = track.title,
+                                    fontSize = 22.sp,
+                                    lineHeight = 28.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Text(
+                                    text = track.artist.ifBlank { "未知歌手" },
+                                    fontSize = 14.sp,
+                                    color = Color.White.copy(alpha = 0.70f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                actionPanel()
+                                Spacer(Modifier.height(2.dp))
+                                historySection()
+                            }
+                        }
                     }
                 }
             }
 
             KaraokeStage.SINGING -> {
-                val firstLineMs = lyrics.lines.firstOrNull()?.timeMs
+                val lines = resolvedLyrics.lines
+                val firstLineMs = lines.firstOrNull()?.timeMs
                 val lyricPositionMs = (positionMs - lyricOffsetMs).coerceAtLeast(0L)
-                val activeLyricIndex = lyrics.activeIndexAt(lyricPositionMs)
+                val activeLyricIndex = resolvedLyrics.activeIndexAt(lyricPositionMs)
                 val introRemainingMs = firstLineMs
                     ?.let { it - lyricPositionMs }
                     ?.takeIf { it > 0L }
                 Column(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 16.dp),
+                    modifier = Modifier.fillMaxSize().padding(top = 48.dp, start = 32.dp, end = 32.dp, bottom = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.widthIn(max = 1040.dp).fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         IconButton(onClick = exitKaraoke) {
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "退出 K 歌", tint = Color.White)
                         }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = track.title,
-                                style = MaterialTheme.typography.titleLarge,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                        Text(
+                            text = "${track.title} · ${track.artist.ifBlank { "未知歌手" }}",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (singingPlaying) Color.White else Color.White.copy(alpha = 0.45f))
                             )
                             Text(
-                                text = track.artist.ifBlank { "未知歌手" },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.66f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                text = if (singingPlaying) "演唱中" else "已暂停",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = if (singingPlaying) 0.90f else 0.58f),
                             )
                         }
-                        Text(
-                            text = if (singingPlaying) "演唱中" else "已暂停",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (singingPlaying) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.6f),
-                        )
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(8.dp))
                     KaraokePitchCanvas(
-                        pitchTrack = prepared?.pitchTrack ?: PitchTrack(),
+                        pitchTrack = effectivePitchTrack,
                         positionMs = positionMs,
                         currentSungMidi = currentSungMidi,
                         recentSungTrail = recentSungTrail,
@@ -789,15 +913,21 @@ internal fun DesktopKaraokeScreen(
                         totalScore = totalScore,
                         combo = combo,
                         lastLineGrade = lastLineGrade,
-                        modifier = Modifier.fillMaxWidth().height(185.dp),
+                        modifier = Modifier.widthIn(max = 1040.dp).fillMaxWidth().height(152.dp),
                     )
-                    Spacer(Modifier.height(18.dp))
+                    if (offlineMode) {
+                        Spacer(Modifier.height(6.dp))
+                        OfflineModeHint(
+                            modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
                     Box(
-                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        modifier = Modifier.widthIn(max = 1040.dp).fillMaxWidth().weight(1f),
                         contentAlignment = Alignment.Center,
                     ) {
                         KaraokeLyricsPane(
-                            lyrics = lyrics,
+                            lyrics = resolvedLyrics,
                             lyricPositionMs = lyricPositionMs,
                             activeIndex = activeLyricIndex,
                             introRemainingMs = introRemainingMs,
@@ -812,7 +942,11 @@ internal fun DesktopKaraokeScreen(
                         )
                     }
                     Spacer(Modifier.height(12.dp))
-                    GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+                    AmbientVeil(
+                        modifier = Modifier.widthIn(max = 780.dp).fillMaxWidth(),
+                        cornerRadius = 28,
+                        backgroundAlpha = 0.08f,
+                    ) {
                         Column(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -834,6 +968,7 @@ internal fun DesktopKaraokeScreen(
                                         guard.session?.setGains(1.0f, value)
                                     },
                                     valueRange = 0f..1f,
+                                    colors = whiteSliderColors(),
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text(
@@ -898,29 +1033,32 @@ internal fun DesktopKaraokeScreen(
                                     onClick = { lyricOffsetMs = (lyricOffsetMs + 500).coerceIn(-5_000, 5_000) },
                                 )
                                 Spacer(Modifier.weight(1f))
-                                Button(
-                                    onClick = {
-                                        val session = guard.session
-                                        if (session != null) {
-                                            if (singingPlaying) {
-                                                session.pause()
-                                                singingPlaying = false
-                                            } else {
-                                                session.play()
-                                                singingPlaying = true
+                                Box(
+                                    modifier = Modifier
+                                        .size(46.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White)
+                                        .clickable {
+                                            val session = guard.session
+                                            if (session != null) {
+                                                if (singingPlaying) {
+                                                    session.pause()
+                                                    singingPlaying = false
+                                                } else {
+                                                    session.play()
+                                                    singingPlaying = true
+                                                }
                                             }
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(50),
+                                        },
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
                                         if (singingPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                        contentDescription = null,
+                                        contentDescription = if (singingPlaying) "暂停" else "继续",
+                                        tint = KaraokeInk,
                                     )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(if (singingPlaying) "暂停" else "继续")
                                 }
-                                OutlinedButton(
+                                KaraokeGhostButton(
                                     onClick = {
                                         if (!actionBusy) {
                                             actionBusy = true
@@ -947,9 +1085,8 @@ internal fun DesktopKaraokeScreen(
                                         }
                                     },
                                     enabled = !actionBusy,
-                                    shape = RoundedCornerShape(50),
                                 ) { Text("重唱") }
-                                Button(
+                                KaraokeGhostButton(
                                     onClick = {
                                         if (!actionBusy) {
                                             actionBusy = true
@@ -979,7 +1116,6 @@ internal fun DesktopKaraokeScreen(
                                         }
                                     },
                                     enabled = !actionBusy,
-                                    shape = RoundedCornerShape(50),
                                 ) { Text("完成") }
                             }
                         }
@@ -1021,11 +1157,11 @@ internal fun DesktopKaraokeScreen(
                 }
 
                 Column(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 16.dp),
+                    modifier = Modifier.fillMaxSize().padding(top = 48.dp, start = 32.dp, end = 32.dp, bottom = 22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().widthIn(max = 860.dp),
+                        modifier = Modifier.widthIn(max = 920.dp).fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -1052,13 +1188,13 @@ internal fun DesktopKaraokeScreen(
                     Spacer(Modifier.height(14.dp))
                     Column(
                         modifier = Modifier
+                            .widthIn(max = 920.dp)
                             .fillMaxWidth()
-                            .widthIn(max = 860.dp)
                             .weight(1f)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
+                        AmbientVeil(modifier = Modifier.fillMaxWidth(), cornerRadius = 24) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(22.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1097,7 +1233,7 @@ internal fun DesktopKaraokeScreen(
                             }
                         }
 
-                        GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
+                        AmbientVeil(modifier = Modifier.fillMaxWidth(), cornerRadius = 24) {
                             Column(
                                 modifier = Modifier.fillMaxWidth().padding(18.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1107,9 +1243,9 @@ internal fun DesktopKaraokeScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    Button(
+                                    KaraokePrimaryButton(
                                         onClick = {
-                                            val review = guard.review ?: return@Button
+                                            val review = guard.review ?: return@KaraokePrimaryButton
                                             if (review.isPlaying()) {
                                                 review.pause()
                                                 reviewPlaying = false
@@ -1122,7 +1258,6 @@ internal fun DesktopKaraokeScreen(
                                             }
                                         },
                                         enabled = reviewError == null,
-                                        shape = RoundedCornerShape(50),
                                     ) {
                                         Icon(
                                             if (reviewPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -1141,7 +1276,7 @@ internal fun DesktopKaraokeScreen(
                                         Text(
                                             text = error,
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = Color(0xFFFB7185),
+                                            color = Color(0xFFFDA4AF),
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
@@ -1153,13 +1288,13 @@ internal fun DesktopKaraokeScreen(
                                         } else 0f
                                     },
                                     modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(50)),
-                                    color = Color(0xFF38BDF8),
-                                    trackColor = Color.White.copy(alpha = 0.12f),
+                                    color = Color.White,
+                                    trackColor = Color.White.copy(alpha = 0.14f),
                                 )
                             }
                         }
 
-                        GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
+                        AmbientVeil(modifier = Modifier.fillMaxWidth(), cornerRadius = 24) {
                             Column(
                                 modifier = Modifier.fillMaxWidth().padding(20.dp),
                                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -1168,6 +1303,7 @@ internal fun DesktopKaraokeScreen(
                                     text = "混音调音",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                                 MixSliderRow(
                                     label = "人声音量",
@@ -1180,6 +1316,7 @@ internal fun DesktopKaraokeScreen(
                                             guard.review?.setMix(accGain, value, delayOffsetMs, reverbPreset.wet)
                                         },
                                         valueRange = 0f..1.5f,
+                                        colors = whiteSliderColors(),
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -1194,6 +1331,7 @@ internal fun DesktopKaraokeScreen(
                                             guard.review?.setMix(value, recGain, delayOffsetMs, reverbPreset.wet)
                                         },
                                         valueRange = 0f..1.2f,
+                                        colors = whiteSliderColors(),
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -1234,6 +1372,7 @@ internal fun DesktopKaraokeScreen(
                                         },
                                         onValueChangeFinished = { saveLatencyMemory() },
                                         valueRange = -300f..300f,
+                                        colors = whiteSliderColors(),
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -1245,7 +1384,7 @@ internal fun DesktopKaraokeScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Button(
+                            KaraokePrimaryButton(
                                 onClick = {
                                     if (!actionBusy && savedRecord == null) {
                                         if (stems == null || recPath == null) {
@@ -1320,7 +1459,6 @@ internal fun DesktopKaraokeScreen(
                                     }
                                 },
                                 enabled = !actionBusy && savedRecord == null,
-                                shape = RoundedCornerShape(50),
                             ) {
                                 Text(
                                     when {
@@ -1330,7 +1468,7 @@ internal fun DesktopKaraokeScreen(
                                     }
                                 )
                             }
-                            OutlinedButton(
+                            KaraokeGhostButton(
                                 onClick = {
                                     if (stems == null || recPath == null) {
                                         actionMessage = "缺少录音数据，无法导出"
@@ -1363,9 +1501,8 @@ internal fun DesktopKaraokeScreen(
                                     }
                                 },
                                 enabled = !actionBusy,
-                                shape = RoundedCornerShape(50),
                             ) { Text("导出音频") }
-                            OutlinedButton(
+                            KaraokeGhostButton(
                                 onClick = {
                                     if (!actionBusy) {
                                         actionBusy = true
@@ -1397,7 +1534,6 @@ internal fun DesktopKaraokeScreen(
                                     }
                                 },
                                 enabled = !actionBusy,
-                                shape = RoundedCornerShape(50),
                             ) { Text("再唱一遍") }
                             TextButton(
                                 onClick = {
@@ -1440,6 +1576,77 @@ internal fun DesktopKaraokeScreen(
     }
 }
 
+/** 轻透融合容器：透出底层流体专辑光影，替代不透明深灰 GlassCard。 */
+@Composable
+private fun AmbientVeil(
+    modifier: Modifier = Modifier,
+    cornerRadius: Int = 24,
+    backgroundAlpha: Float = 0.06f,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(cornerRadius.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(Color.White.copy(alpha = backgroundAlpha))
+            .border(1.dp, Color.White.copy(alpha = 0.11f), shape),
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun KaraokePrimaryButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable RowScope.() -> Unit,
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(50),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Color.White,
+            contentColor = KaraokeInk,
+            disabledContainerColor = Color.White.copy(alpha = 0.28f),
+            disabledContentColor = KaraokeInk.copy(alpha = 0.6f),
+        ),
+        content = content,
+    )
+}
+
+@Composable
+private fun KaraokeGhostButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable RowScope.() -> Unit,
+) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(50),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+        content = content,
+    )
+}
+
+@Composable
+private fun OfflineModeHint(modifier: Modifier = Modifier) {
+    Text(
+        text = OFFLINE_MODE_HINT,
+        style = MaterialTheme.typography.labelSmall,
+        color = Color.White.copy(alpha = 0.62f),
+        textAlign = TextAlign.Center,
+        lineHeight = 18.sp,
+        modifier = modifier,
+    )
+}
+
 @Composable
 private fun HistoryRecordCard(
     record: KaraokeRecord,
@@ -1451,15 +1658,21 @@ private fun HistoryRecordCard(
     onDelete: () -> Unit,
 ) {
     val gradeColor = karaokeGradeColor(record.grade)
-    GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Color.White.copy(alpha = 0.10f))
+        )
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(44.dp)
                     .clip(CircleShape)
                     .background(gradeColor.copy(alpha = 0.16f))
                     .border(1.dp, gradeColor.copy(alpha = 0.5f), CircleShape),
@@ -1469,7 +1682,7 @@ private fun HistoryRecordCard(
                     text = record.grade.ifBlank { "B" }.uppercase(),
                     color = gradeColor,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                 )
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1499,14 +1712,14 @@ private fun HistoryRecordCard(
             }
             if (previewAvailable) {
                 TextButton(onClick = onPreview, enabled = !deleting) {
-                    Text(if (previewing) "停止试听" else "试听", color = Color(0xFF38BDF8))
+                    Text(if (previewing) "停止试听" else "试听", color = Color.White.copy(alpha = 0.86f))
                 }
                 TextButton(onClick = onExport, enabled = !deleting) {
-                    Text("导出音频", color = Color(0xFF38BDF8))
+                    Text("导出音频", color = Color.White.copy(alpha = 0.86f))
                 }
             }
             TextButton(onClick = onDelete, enabled = !deleting) {
-                Text(if (deleting) "删除中…" else "删除", color = Color(0xFFFB7185))
+                Text(if (deleting) "删除中…" else "删除", color = Color(0xFFFDA4AF))
             }
         }
     }
@@ -1519,8 +1732,8 @@ private fun KaraokeInfoBadge(text: String) {
         modifier = Modifier
             .widthIn(max = 300.dp)
             .clip(shape)
-            .background(Color.White.copy(alpha = 0.10f))
-            .border(1.dp, Color.White.copy(alpha = 0.16f), shape)
+            .background(Color.White.copy(alpha = 0.08f))
+            .border(1.dp, Color.White.copy(alpha = 0.12f), shape)
             .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
         Text(
@@ -1543,10 +1756,10 @@ private fun KaraokePresetPill(
     Box(
         modifier = Modifier
             .clip(shape)
-            .background(if (selected) Color(0xFF38BDF8).copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f))
+            .background(if (selected) Color.White else Color.White.copy(alpha = 0.08f))
             .border(
                 1.dp,
-                if (selected) Color(0xFF38BDF8).copy(alpha = 0.72f) else Color.White.copy(alpha = 0.16f),
+                if (selected) Color.White else Color.White.copy(alpha = 0.14f),
                 shape,
             )
             .clickable(onClick = onClick)
@@ -1555,7 +1768,7 @@ private fun KaraokePresetPill(
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium,
-            color = if (selected) Color(0xFFE0F2FE) else Color.White.copy(alpha = 0.78f),
+            color = if (selected) KaraokeInk else Color.White.copy(alpha = 0.86f),
             maxLines = 1,
         )
     }
@@ -1617,8 +1830,8 @@ private fun KaraokeLyricsPane(
         }
         return
     }
-    val gold = Color(0xFFFBBF24)
-    val unsung = Color.White.copy(alpha = 0.42f)
+    val sung = Color.White
+    val unsung = Color.White.copy(alpha = 0.36f)
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1634,8 +1847,8 @@ private fun KaraokeLyricsPane(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.14f))
-                            .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                             .clickable(onClick = onSkipIntro)
                             .padding(horizontal = 18.dp, vertical = 8.dp),
                     ) {
@@ -1660,10 +1873,10 @@ private fun KaraokeLyricsPane(
             }
             Text(
                 text = lines[0].text,
-                fontSize = 24.sp,
-                lineHeight = 32.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White.copy(alpha = 0.82f),
+                fontSize = 34.sp,
+                lineHeight = 42.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = Color.White.copy(alpha = 0.90f),
                 textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1672,8 +1885,9 @@ private fun KaraokeLyricsPane(
             lines.getOrNull(1)?.let { next ->
                 Text(
                     text = next.text,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color.White.copy(alpha = 0.4f),
+                    fontSize = 21.sp,
+                    lineHeight = 28.sp,
+                    color = Color.White.copy(alpha = 0.32f),
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1685,18 +1899,18 @@ private fun KaraokeLyricsPane(
             val current = lines[index]
             val currentText: AnnotatedString = if (current.words.isEmpty()) {
                 buildAnnotatedString {
-                    withStyle(SpanStyle(color = Color.White.copy(alpha = 0.94f))) {
+                    withStyle(SpanStyle(color = Color.White)) {
                         append(current.text)
                     }
                 }
             } else {
-                buildKaraokeLyricText(current, lyricPositionMs, gold, unsung)
+                buildKaraokeLyricText(current, lyricPositionMs, sung, unsung)
             }
             Text(
                 text = currentText,
-                fontSize = 28.sp,
-                lineHeight = 38.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 36.sp,
+                lineHeight = 46.sp,
+                fontWeight = FontWeight.ExtraBold,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1705,22 +1919,23 @@ private fun KaraokeLyricsPane(
             if (!current.translation.isNullOrBlank()) {
                 Text(
                     text = current.translation,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White.copy(alpha = 0.48f),
+                    fontSize = 16.sp,
+                    lineHeight = 22.sp,
+                    color = Color.White.copy(alpha = 0.65f),
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
             for (offset in 1..2) {
                 val next = lines.getOrNull(index + offset) ?: break
                 Text(
                     text = next.text,
-                    fontSize = 18.sp,
-                    lineHeight = 24.sp,
-                    color = Color.White.copy(alpha = 0.38f),
+                    fontSize = 21.sp,
+                    lineHeight = 28.sp,
+                    color = Color.White.copy(alpha = if (offset == 1) 0.34f else 0.18f),
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

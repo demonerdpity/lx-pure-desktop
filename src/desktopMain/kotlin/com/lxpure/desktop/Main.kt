@@ -569,6 +569,7 @@ fun main(args: Array<String>) {
     val mobilePlayerCatalogue=if(bench==null)MobilePublicCatalogue() else null
     val session=DesktopSession(silent=bench!=null, store=store,offline={ downloads?.available(it) },
         nativeLyricLookup={track,resolved->mobilePlayerCatalogue?.fetchLyrics(track,resolved)?:com.lxpure.music.domain.model.ParsedLyrics()},
+        queryLyricLookup={track->mobilePlayerCatalogue?.fetchLyricsByQuery(track)?:com.lxpure.music.domain.model.ParsedLyrics()},
         dynamicLookup={track,codes->mobilePlayerCatalogue?.findAlternativeTracks(track,codes).orEmpty()},
         alternateLookup={ track ->
             if(track.isLocal) emptyList()
@@ -790,6 +791,7 @@ fun main(args: Array<String>) {
                                         ambientPalette=trayState.ambientPalette,
                                         fluidAmbientEnabled=windowPrefs.animatedCover,
                                         sourceAudioPathProvider={ session.resolveAudioPathForKaraoke(activeKaraokeTrack) },
+                                        lyricsProvider={ session.resolveLyricsForKaraoke(activeKaraokeTrack) },
                                         store=activeKaraokeStore,
                                         onExit={ karaokeTrack=null })
                                 }
@@ -822,6 +824,7 @@ fun main(args: Array<String>) {
                                     ambientPalette=trayState.ambientPalette,
                                     fluidAmbientEnabled=windowPrefs.animatedCover,
                                     sourceAudioPathProvider={ session.resolveAudioPathForKaraoke(activeKaraokeTrack) },
+                                    lyricsProvider={ session.resolveLyricsForKaraoke(activeKaraokeTrack) },
                                     store=activeKaraokeStore,
                                     onExit={ karaokeTrack=null })
                             }

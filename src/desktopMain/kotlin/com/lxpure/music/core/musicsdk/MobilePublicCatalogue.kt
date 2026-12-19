@@ -76,6 +76,28 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
         return tryPlatform(qqCandidates)
     }
 
+    /** Title + primary artist online lyrics match, also usable for local tracks without a direct platform id. */
+    suspend fun fetchLyricsByQuery(track:Track):ParsedLyrics {
+        if(track.title.isBlank())return ParsedLyrics()
+        val primaryArtist=ArtistParser.extractArtists(track).firstOrNull().orEmpty()
+        val query="${track.title} $primaryArtist".trim()
+        if(query.isEmpty())return ParsedLyrics()
+        suspend fun tryPlatform(candidates:List<Track>):ParsedLyrics {
+            val matched=candidates.filter { candidate ->
+                candidate.songmid.isNotBlank() && !candidate.isLocal && candidate.source!=MusicSource.HTTPS &&
+                    isTrackMatch(track,candidate,maxDurationDiffMs=10_000L)
+            }.take(2)
+            for(candidate in matched) {
+                val parsed=suspendRunCatching{getDirectLyrics(candidate)}.getOrDefault(ParsedLyrics())
+                if(!parsed.isEmpty)return parsed
+            }
+            return ParsedLyrics()
+        }
+        val wyLyrics=tryPlatform(suspendRunCatching{netEase.search(query,1,5)}.getOrDefault(emptyList()))
+        if(!wyLyrics.isEmpty)return wyLyrics
+        return tryPlatform(suspendRunCatching{qq.search(query,1,5)}.getOrDefault(emptyList()))
+    }
+
     val availableDiscoverySources=setOf(MusicSource.WY,MusicSource.TX,MusicSource.KW,MusicSource.SODA)
     val supportedSearchSources=listOf(MusicSource.WY,MusicSource.TX,MusicSource.KW,MusicSource.KG)
     fun getLeaderboards(source:MusicSource):List<LeaderboardItem> = when(source) {

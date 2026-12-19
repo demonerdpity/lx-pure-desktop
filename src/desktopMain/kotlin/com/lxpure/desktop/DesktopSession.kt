@@ -60,6 +60,7 @@ internal class DesktopSession(
     private val networkLyrics:(URI)->String?=DesktopSourceHttp::readUserPlaylistLyrics,
     private val sourceCandidateTimeoutMs:Long=12_000L,
     private val nativeLyricLookup: suspend (Track,Track?)->ParsedLyrics = {_,_->ParsedLyrics()},
+    private val queryLyricLookup: suspend (Track)->ParsedLyrics = { ParsedLyrics() },
     private val dynamicLookup: suspend (Track,Set<String>)->List<Track> = { _,_->emptyList() },
     private val meteredNetwork:()->Boolean=DesktopNetworkCost::currentIsMetered,
     private val connectivity:DesktopConnectivity=WindowsDesktopConnectivity,
@@ -221,6 +222,44 @@ internal class DesktopSession(
         throw cancel
     } catch (_: Exception) {
         null
+    }
+
+    /** Resolves lyrics for karaoke: current playback lyrics, local .lrc sidecar, native lookup, then title query. */
+    suspend fun resolveLyricsForKaraoke(track: Track): ParsedLyrics {
+        val current = _state.value
+        if (current.currentTrack?.id == track.id && current.lyrics.lines.isNotEmpty()) return current.lyrics
+        suspend fun publish(lyrics: ParsedLyrics): ParsedLyrics {
+            if (lyrics.lines.isNotEmpty()) {
+                guard.withLock {
+                    if (_state.value.currentTrack?.id == track.id) {
+                        _state.update { it.copy(lyrics = lyrics) }
+                    }
+                }
+            }
+            return lyrics
+        }
+        suspend fun tryLookup(block: suspend () -> ParsedLyrics): ParsedLyrics = try {
+            block()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            ParsedLyrics()
+        }
+        try {
+            track.localUri?.takeIf { it.isNotBlank() }?.let { uri ->
+                val sidecar = tryLookup { localSidecarLyrics(Path.of(uri)) }
+                if (sidecar.lines.isNotEmpty()) return publish(sidecar)
+            }
+            val resolved = guard.withLock { activeResolved }
+            val native = tryLookup { nativeLyricLookup(track, resolved) }
+            if (native.lines.isNotEmpty()) return publish(native)
+            val queried = tryLookup { queryLyricLookup(track) }
+            if (queried.lines.isNotEmpty()) return publish(queried)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+        }
+        return ParsedLyrics()
     }
 
     private suspend fun resolveKaraokeAudioPath(track: Track): Path? = withContext(Dispatchers.IO) {
@@ -1166,6 +1205,7 @@ internal class DesktopSession(
                     canSkipNext=navigator.canSkipNext(rows.size,index,now.repeatMode))
             }
             if(play) rememberCurrent()
+            if(!play && song.source!=MusicSource.HTTPS && _state.value.lyrics.lines.isEmpty()) requestLyrics(song)
             persistLocked()
             return true
         } catch (_: Exception) {
@@ -1267,10 +1307,9 @@ internal class DesktopSession(
                     canSkipPrevious=navigator.canSkipPrevious(rows.size,index,now.repeatMode),
                     canSkipNext=navigator.canSkipNext(rows.size,index,now.repeatMode))
             }
-            if(play) {
-                rememberCurrent()
+            if(play) rememberCurrent()
+            if(play || (song.source!=MusicSource.HTTPS && _state.value.lyrics.lines.isEmpty()))
                 requestLyrics(song.copy(durationMs=resolved.duration),resolved.candidate.track)
-            }
             persistLocked()
         } catch (cancel:CancellationException) {
             releaseAudio()
