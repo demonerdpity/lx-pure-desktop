@@ -204,10 +204,18 @@ data class UserPlaylist(
     val createdAt: Long
 )
 
+@Serializable
+data class LyricWord(
+    val startMs: Long,
+    val durationMs: Long,
+    val text: String
+)
+
 data class LyricLine(
     val timeMs: Long,
     val text: String,
-    val translation: String? = null
+    val translation: String? = null,
+    val words: List<LyricWord> = emptyList()
 )
 
 data class ParsedLyrics(

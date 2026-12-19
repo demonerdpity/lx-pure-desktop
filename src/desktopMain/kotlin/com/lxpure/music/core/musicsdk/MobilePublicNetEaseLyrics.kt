@@ -11,7 +11,8 @@ internal class MobilePublicNetEaseLyrics(private val transport:MobilePublicTrans
         val id=songmid.takeIf{it.matches(Regex("[1-9][0-9]{0,18}"))}?:return ParsedLyrics()
         val fallback="https://music.163.com/api/song/lyric".toHttpUrl().newBuilder()
             .addQueryParameter("id",id).addQueryParameter("lv","-1")
-            .addQueryParameter("kv","-1").addQueryParameter("tv","-1").build().toString()
+            .addQueryParameter("kv","-1").addQueryParameter("tv","-1")
+            .addQueryParameter("yv","1").addQueryParameter("ytv","1").build().toString()
         return parseLyricResponse(transport.read(fallback))
     }
 

@@ -34,6 +34,7 @@ class MobileLyricFallbackTest {
     @Test fun kugouUsesOnlyItsOwnPublicLyricGrantForTheOriginalPhoneFlow()=runBlocking {
         val hash="0123456789abcdef0123456789abcdef"
         var requests=0
+        val downloadFmts=mutableListOf<String>()
         val catalogue=MobilePublicCatalogue(MobilePublicTransport{url,body->
             assertNull(body)
             requests++
@@ -43,13 +44,15 @@ class MobileLyricFallbackTest {
                 """{"status":200,"candidates":[{"id":"12345","accesskey":"fixture-only"}]}"""
             } else {
                 assertTrue("lyrics.kugou.com/download" in url && "id=12345" in url && "accesskey=fixture-only" in url)
+                downloadFmts.add(url.substringAfter("fmt=").substringBefore('&'))
                 val b64=java.util.Base64.getEncoder().encodeToString("[00:00.40]Synthetic Kugou LRC".toByteArray())
                 """{"status":200,"content":"$b64"}"""
             }
         })
         val track=Track("kg_99","山海","合成乐团",source=MusicSource.KG,songmid="99",hash=hash,durationMs=73000)
         assertEquals("Synthetic Kugou LRC",catalogue.fetchLyrics(track).lines.single().text)
-        assertEquals(2,requests)
+        assertEquals(listOf("krc","lrc"),downloadFmts)
+        assertEquals(3,requests)
     }
 
     @Test fun triesQqSearchWhenNetEaseDoesNotResolveTranslatorLyrics()=runBlocking {

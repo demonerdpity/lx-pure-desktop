@@ -136,9 +136,13 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -457,7 +461,8 @@ fun FullPlayerScreen(
                             showTranslation = showTranslation,
                             onSeekTo = onSeek,
                             onTapEmpty = { showLyrics = false },
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier.fillMaxSize(),
+                            positionMs = liveProgress.positionMs
                         )
                     }
                 }
@@ -828,7 +833,8 @@ fun FullPlayerScreen(
                                     compact = true,
                                     modifier = Modifier
                                         .widthIn(max = 680.dp)
-                                        .fillMaxSize()
+                                        .fillMaxSize(),
+                                    positionMs = liveProgress.positionMs
                                 )
                             }
                         }
@@ -1945,7 +1951,8 @@ private fun ImmersiveLyricsView(
     onTapEmpty: () -> Unit,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
-    centered: Boolean = false
+    centered: Boolean = false,
+    positionMs: Long = 0L
 ) {
     val lines = state.lyrics.lines
     val listState = rememberLazyListState()
@@ -2176,8 +2183,13 @@ private fun ImmersiveLyricsView(
                         },
                     horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start
                 ) {
+                    val displayText = if (isActive && line.words.isNotEmpty()) {
+                        buildWordProgressText(line, positionMs, lineAlpha)
+                    } else {
+                        AnnotatedString(line.text)
+                    }
                     Text(
-                        text = line.text,
+                        text = displayText,
                         style = MaterialTheme.typography.headlineMedium.copy(
                             fontSize = mainSize,
                             lineHeight = mainLineHeight,
@@ -2206,6 +2218,30 @@ private fun ImmersiveLyricsView(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+private const val UNSUNG_LYRIC_WORD_ALPHA = 0.48f
+
+private fun buildWordProgressText(line: LyricLine, positionMs: Long, lineAlpha: Float): AnnotatedString {
+    val words = line.words
+    if (words.isEmpty() || words.joinToString("") { it.text } != line.text) {
+        return AnnotatedString(line.text)
+    }
+    return buildAnnotatedString {
+        words.forEach { word ->
+            val duration = word.durationMs.coerceAtLeast(0L)
+            val elapsed = positionMs - word.startMs
+            val progress = when {
+                elapsed <= 0L -> 0f
+                duration <= 0L || elapsed >= duration -> 1f
+                else -> (elapsed.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+            }
+            val wordAlpha = UNSUNG_LYRIC_WORD_ALPHA + (1f - UNSUNG_LYRIC_WORD_ALPHA) * progress
+            withStyle(SpanStyle(color = Color.White.copy(alpha = wordAlpha * lineAlpha))) {
+                append(word.text)
             }
         }
     }

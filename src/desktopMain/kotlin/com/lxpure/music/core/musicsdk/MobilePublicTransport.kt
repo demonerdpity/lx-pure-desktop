@@ -44,7 +44,8 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
                 endpoint.queryParameterNames==setOf("keyword","page","pagesize","userid","clientver",
                     "platform","filter","iscorrection","privilege_filter","area_code")
             "music.163.com" -> body==null && when(endpoint.encodedPath) {
-                "/api/song/lyric" -> endpoint.queryParameterNames==setOf("id","lv","kv","tv")
+                "/api/song/lyric" -> endpoint.queryParameterNames==setOf("id","lv","kv","tv") ||
+                    endpoint.queryParameterNames==setOf("id","lv","kv","tv","yv","ytv")
                 "/api/search/get" -> endpoint.queryParameterNames==setOf("s","type","limit","offset","total")
                 "/api/playlist/list" -> endpoint.queryParameterNames==setOf("cat","order","limit","offset","total")
                 "/api/playlist/detail" -> endpoint.queryParameterNames==setOf("id")

@@ -5,8 +5,49 @@ import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.ParsedLyrics
 import com.lxpure.music.domain.model.QualityInfo
 import com.lxpure.music.domain.model.Track
+import java.io.ByteArrayOutputStream
+import java.util.zip.Inflater
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrl
+
+private const val MAX_KRC_OUTPUT_BYTES = 8 * 1024 * 1024
+private val KRC_XOR_KEY = byteArrayOf(
+    64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45,
+    (-50).toByte(), (-46).toByte(), 110, 105
+)
+
+/** Decrypts Kugou KRC bytes (`krc1` + 16-byte cyclic XOR + zlib) into UTF-8 lyric text. */
+internal fun decryptKrc(raw: ByteArray): String? {
+    if (raw.size <= 4) return null
+    if (raw[0] != 'k'.code.toByte() || raw[1] != 'r'.code.toByte() ||
+        raw[2] != 'c'.code.toByte() || raw[3] != '1'.code.toByte()
+    ) return null
+    val payload = ByteArray(raw.size - 4) { index ->
+        (raw[index + 4].toInt() xor KRC_XOR_KEY[index % KRC_XOR_KEY.size].toInt()).toByte()
+    }
+    val inflater = Inflater()
+    try {
+        return runCatching {
+            inflater.setInput(payload)
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (!inflater.finished()) {
+                val count = inflater.inflate(buffer)
+                if (count > 0) {
+                    total += count
+                    if (total > MAX_KRC_OUTPUT_BYTES) return null
+                    output.write(buffer, 0, count)
+                } else if (inflater.needsInput() || inflater.needsDictionary()) {
+                    break
+                }
+            }
+            output.toByteArray().decodeToString(throwOnInvalidSequence = true)
+        }.getOrNull()
+    } finally {
+        inflater.end()
+    }
+}
 
 /** The original phone's two-step Kugou lyric lookup, using its anonymous public endpoints. */
 internal class MobilePublicKugouLyrics(private val transport:MobilePublicTransport=MobilePublicTransport()) {
@@ -84,6 +125,13 @@ internal class MobilePublicKugouLyrics(private val transport:MobilePublicTranspo
             // Keep it in this request only; never persist, log, or expose it to a script.
             val grant=first["accesskey"].asNonBlankStringOrNull()?.takeIf{it.length<=256 && it.none(Char::isISOControl)}
                 ?:return@suspendRunCatching ParsedLyrics()
+            val krcLyric="https://lyrics.kugou.com/download".toHttpUrl().newBuilder()
+                .addQueryParameter("ver","1").addQueryParameter("id",id).addQueryParameter("accesskey",grant)
+                .addQueryParameter("fmt","krc").addQueryParameter("charset","utf8").build().toString()
+            val krcData=transport.read(krcLyric)
+            if(krcData!=null) {
+                parseKrcContent(krcData)?.let{ if(!it.isEmpty) return@suspendRunCatching it }
+            }
             val lyric="https://lyrics.kugou.com/download".toHttpUrl().newBuilder()
                 .addQueryParameter("ver","1").addQueryParameter("id",id).addQueryParameter("accesskey",grant)
                 .addQueryParameter("fmt","lrc").addQueryParameter("charset","utf8").build().toString()
@@ -95,4 +143,12 @@ internal class MobilePublicKugouLyrics(private val transport:MobilePublicTranspo
             LrcParser.parse(decoded)
         }.getOrDefault(ParsedLyrics())
     }
+
+    private fun parseKrcContent(lyricData:String):ParsedLyrics? = runCatching {
+        val encoded=json.parseToJsonElement(lyricData).asJsonObjectOrNull()?.get("content").asNonBlankStringOrNull()
+            ?.takeIf{it.length<=1_500_000}?:return@runCatching null
+        val bytes=LxCrypto.decodeBase64Flexible(encoded)?:return@runCatching null
+        val decrypted=decryptKrc(bytes)?:return@runCatching null
+        LrcParser.parseKrc(decrypted)
+    }.getOrNull()
 }
