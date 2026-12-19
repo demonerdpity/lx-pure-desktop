@@ -22,6 +22,7 @@ internal interface NativeKaraokeApi : Library {
     fun lx_karaoke_is_playing(handle: Pointer): Int
     fun lx_karaoke_set_gains(handle: Pointer, accGain: Float, vocGain: Float)
     fun lx_karaoke_set_monitor(handle: Pointer, gain: Float, reverbWet: Float)
+    fun lx_karaoke_set_monitor_preset(handle: Pointer, gain: Float, preset: Int)
     fun lx_karaoke_set_review_mix(handle: Pointer, accGain: Float, recGain: Float, offsetMs: Int, reverbWet: Float)
     fun lx_karaoke_poll_mic(handle: Pointer, outBuf: FloatArray, maxFrames: Int): Int
     fun lx_karaoke_get_output_latency_ms(handle: Pointer): Int
@@ -145,6 +146,10 @@ internal class NativeKaraokeSession internal constructor(
 
     @Synchronized fun setMonitor(gain: Float, reverbWet: Float = 0.18f) {
         handle?.let { api.lx_karaoke_set_monitor(it, gain, reverbWet) }
+    }
+
+    @Synchronized fun setMonitorPreset(gain: Float, preset: Int) {
+        handle?.let { api.lx_karaoke_set_monitor_preset(it, gain, preset) }
     }
 
     @Synchronized fun pollMic(out: FloatArray, maxFrames: Int = out.size): Int {

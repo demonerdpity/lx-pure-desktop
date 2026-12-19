@@ -24,6 +24,8 @@ data class KaraokeServerConfig(
     val monitorEnabled: Boolean = false,
     val monitorGain: Float = 0.75f,
     val monitorReverbWet: Float = 0.18f,
+    val monitorPreset: Int = 1,
+    val singingAccGain: Float = 0.80f,
 ) {
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && apiToken.isNotBlank()

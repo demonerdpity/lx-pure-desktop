@@ -132,6 +132,8 @@ internal fun KaraokeSettingsRow(
         monitorEnabled = config.monitorEnabled,
         monitorGain = config.monitorGain,
         monitorReverbWet = config.monitorReverbWet,
+        monitorPreset = config.monitorPreset,
+        singingAccGain = config.singingAccGain,
     )
     AlertDialog(
         onDismissRequest = { if (!busy) open = false },
@@ -234,6 +236,8 @@ internal fun KaraokeSettingsRow(
                                             monitorEnabled = config.monitorEnabled,
                                             monitorGain = config.monitorGain,
                                             monitorReverbWet = config.monitorReverbWet,
+                                            monitorPreset = config.monitorPreset,
+                                            singingAccGain = config.singingAccGain,
                                         )
                                         withContext(Dispatchers.IO) { store.saveConfig(cleared) }
                                         config = cleared

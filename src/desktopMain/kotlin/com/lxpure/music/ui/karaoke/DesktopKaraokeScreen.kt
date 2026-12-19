@@ -170,8 +170,8 @@ internal fun isBluetoothOutput(name: String): Boolean {
     ).any { it in lower }
 }
 
-private fun applyMonitor(session: NativeKaraokeSession?, enabled: Boolean, gain: Float, wet: Float) {
-    session?.setMonitor(if (enabled) gain else 0f, wet)
+private fun applyMonitor(session: NativeKaraokeSession?, enabled: Boolean, gain: Float, preset: Int) {
+    session?.setMonitorPreset(if (enabled) gain else 0f, preset)
 }
 
 @Composable
@@ -218,13 +218,16 @@ internal fun DesktopKaraokeScreen(
     }
     var monitorEnabled by remember { mutableStateOf(initialMonitorConfig.monitorEnabled) }
     var monitorGain by remember {
-        mutableFloatStateOf(initialMonitorConfig.monitorGain.coerceIn(0f, 1.2f))
+        mutableFloatStateOf(initialMonitorConfig.monitorGain.coerceIn(0f, 2.0f))
     }
-    var monitorReverbWet by remember {
-        mutableFloatStateOf(initialMonitorConfig.monitorReverbWet.coerceIn(0f, 0.6f))
+    var monitorPreset by remember {
+        mutableIntStateOf(initialMonitorConfig.monitorPreset.coerceIn(0, 3))
+    }
+    var singingAccVol by remember {
+        mutableFloatStateOf(initialMonitorConfig.singingAccGain.coerceIn(0.1f, 1.0f))
     }
     var monitorHint by remember { mutableStateOf<String?>(null) }
-    val persistMonitorConfig: (Boolean, Float, Float) -> Unit = { enabled, gain, wet ->
+    val persistMonitorConfig: (Boolean, Float, Int) -> Unit = { enabled, gain, preset ->
         scope.launch {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -233,9 +236,19 @@ internal fun DesktopKaraokeScreen(
                         latest.copy(
                             monitorEnabled = enabled,
                             monitorGain = gain,
-                            monitorReverbWet = wet,
+                            monitorPreset = preset,
                         )
                     )
+                }
+            }
+        }
+    }
+    val persistSingingAccGain: (Float) -> Unit = { accGain ->
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val latest = store.loadConfig()
+                    store.saveConfig(latest.copy(singingAccGain = accGain))
                 }
             }
         }
@@ -537,8 +550,8 @@ internal fun DesktopKaraokeScreen(
             monitorEnabled = false
             monitorHint = BLUETOOTH_MONITOR_HINT
         }
-        applyMonitor(session, monitorEnabled && !bluetoothOutput, monitorGain, monitorReverbWet)
-        session.setGains(1.0f, origVocalVol)
+        applyMonitor(session, monitorEnabled && !bluetoothOutput, monitorGain, monitorPreset)
+        session.setGains(singingAccVol, origVocalVol)
         session.play()
         singingPlaying = true
 
@@ -1545,7 +1558,7 @@ internal fun DesktopKaraokeScreen(
                                     value = origVocalVol,
                                     onValueChange = { value ->
                                         origVocalVol = value
-                                        guard.session?.setGains(1.0f, value)
+                                        guard.session?.setGains(singingAccVol, value)
                                     },
                                     valueRange = 0f..1f,
                                     colors = whiteSliderColors(),
@@ -1564,7 +1577,7 @@ internal fun DesktopKaraokeScreen(
                                     selected = origVocalVol <= 0.001f,
                                     onClick = {
                                         origVocalVol = 0f
-                                        guard.session?.setGains(1.0f, 0f)
+                                        guard.session?.setGains(singingAccVol, 0f)
                                     },
                                 )
                                 KaraokePresetPill(
@@ -1572,7 +1585,7 @@ internal fun DesktopKaraokeScreen(
                                     selected = kotlin.math.abs(origVocalVol - 0.25f) < 0.01f,
                                     onClick = {
                                         origVocalVol = 0.25f
-                                        guard.session?.setGains(1.0f, 0.25f)
+                                        guard.session?.setGains(singingAccVol, 0.25f)
                                     },
                                 )
                                 KaraokePresetPill(
@@ -1580,7 +1593,48 @@ internal fun DesktopKaraokeScreen(
                                     selected = origVocalVol >= 0.999f,
                                     onClick = {
                                         origVocalVol = 1f
-                                        guard.session?.setGains(1.0f, 1f)
+                                        guard.session?.setGains(singingAccVol, 1f)
+                                    },
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "伴奏音量",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                )
+                                Slider(
+                                    value = singingAccVol,
+                                    onValueChange = { value ->
+                                        singingAccVol = value
+                                        guard.session?.setGains(value, origVocalVol)
+                                    },
+                                    onValueChangeFinished = {
+                                        persistSingingAccGain(singingAccVol)
+                                    },
+                                    valueRange = 0.1f..1f,
+                                    colors = whiteSliderColors(),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "${(singingAccVol * 100).roundToInt()}%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    fontFamily = FontFamily.Monospace,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.width(44.dp),
+                                )
+                                KaraokePresetPill(
+                                    text = "伴奏 80%",
+                                    selected = kotlin.math.abs(singingAccVol - 0.80f) < 0.01f,
+                                    onClick = {
+                                        singingAccVol = 0.80f
+                                        guard.session?.setGains(0.80f, origVocalVol)
+                                        persistSingingAccGain(0.80f)
                                     },
                                 )
                             }
@@ -1621,8 +1675,8 @@ internal fun DesktopKaraokeScreen(
                                         if (next && isBluetoothOutput(deviceName)) {
                                             monitorHint = BLUETOOTH_MONITOR_HINT
                                         }
-                                        applyMonitor(guard.session, next, monitorGain, monitorReverbWet)
-                                        persistMonitorConfig(next, monitorGain, monitorReverbWet)
+                                        applyMonitor(guard.session, next, monitorGain, monitorPreset)
+                                        persistMonitorConfig(next, monitorGain, monitorPreset)
                                     },
                                 )
                                 Spacer(Modifier.weight(1f))
@@ -1726,12 +1780,12 @@ internal fun DesktopKaraokeScreen(
                                         value = monitorGain,
                                         onValueChange = { value ->
                                             monitorGain = value
-                                            applyMonitor(guard.session, true, value, monitorReverbWet)
+                                            applyMonitor(guard.session, true, value, monitorPreset)
                                         },
                                         onValueChangeFinished = {
-                                            persistMonitorConfig(monitorEnabled, monitorGain, monitorReverbWet)
+                                            persistMonitorConfig(monitorEnabled, monitorGain, monitorPreset)
                                         },
-                                        valueRange = 0f..1.2f,
+                                        valueRange = 0f..2f,
                                         colors = whiteSliderColors(),
                                         modifier = Modifier.weight(1f),
                                     )
@@ -1741,18 +1795,25 @@ internal fun DesktopKaraokeScreen(
                                         color = Color.White,
                                         fontFamily = FontFamily.Monospace,
                                         textAlign = TextAlign.End,
-                                        modifier = Modifier.width(48.dp),
+                                        modifier = Modifier.width(52.dp),
                                     )
-                                    KaraokePresetPill(
-                                        text = if (monitorReverbWet > 0.001f) "微混响" else "干声",
-                                        selected = monitorReverbWet > 0.001f,
-                                        onClick = {
-                                            val nextWet = if (monitorReverbWet > 0.001f) 0f else 0.18f
-                                            monitorReverbWet = nextWet
-                                            applyMonitor(guard.session, monitorEnabled, monitorGain, nextWet)
-                                            persistMonitorConfig(monitorEnabled, monitorGain, nextWet)
-                                        },
-                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    listOf("干声", "KTV", "录音棚", "演唱会").forEachIndexed { index, label ->
+                                        KaraokePresetPill(
+                                            text = label,
+                                            selected = monitorPreset == index,
+                                            onClick = {
+                                                monitorPreset = index
+                                                applyMonitor(guard.session, monitorEnabled, monitorGain, index)
+                                                persistMonitorConfig(monitorEnabled, monitorGain, index)
+                                            },
+                                        )
+                                    }
                                 }
                             }
                             monitorHint?.let { hint ->
@@ -2259,7 +2320,7 @@ internal fun DesktopKaraokeScreen(
                             monitorEnabled = false
                             monitorHint = BLUETOOTH_MONITOR_HINT
                         }
-                        applyMonitor(guard.session, nextEnabled, monitorGain, monitorReverbWet)
+                        applyMonitor(guard.session, nextEnabled, monitorGain, monitorPreset)
                     }
                 },
                 onSelectCapture = { index ->
@@ -2269,7 +2330,7 @@ internal fun DesktopKaraokeScreen(
                             guard.session,
                             monitorEnabled && !isBluetoothOutput(deviceName),
                             monitorGain,
-                            monitorReverbWet,
+                            monitorPreset,
                         )
                     }
                 },

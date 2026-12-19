@@ -363,13 +363,18 @@ static void test_playback_callback_paths(void) {
     remove(rec_path);
 }
 
+static void push_render(lx_karaoke* p, ma_device* device, const float* in, float* out, int frames) {
+    lx_karaoke_capture_callback(device, NULL, in, frames);
+    lx_karaoke_playback_callback(device, out, NULL, frames);
+}
+
+static float gen_sine(float amplitude, int base_frame, int i) {
+    const double pi = 3.14159265358979323846;
+    return (float)((double)amplitude * sin(2.0 * pi * 440.0 * (double)(base_frame + i) / 44100.0));
+}
+
 static void test_live_monitor(void) {
     enum { FRAMES = 512, PUSH = 5000 };
-    const double pi = 3.14159265358979323846;
-    float sine[PUSH];
-    for (int i = 0; i < PUSH; i++) {
-        sine[i] = (float)(0.4 * sin(2.0 * pi * 440.0 * (double)i / 44100.0));
-    }
     float zeros[FRAMES * 2];
     memset(zeros, 0, sizeof(zeros));
 
@@ -399,9 +404,13 @@ static void test_live_monitor(void) {
         lx_karaoke p;
         memset(&p, 0, sizeof(p));
         lx_karaoke_init_defaults(&p, 0, 0);
+        CHECK(ma_atomic_load_i32(&p.mon_preset) == LX_MON_PRESET_KTV,
+            "monitor default preset should be KTV");
         device.pUserData = &p;
         CHECK(bits_of(lx_karaoke_load_gain(&p.mon_gain_bits)) == bits_of(0.0f),
             "monitor default gain should be 0");
+        float sine[FRAMES];
+        for (int i = 0; i < FRAMES; i++) sine[i] = gen_sine(0.4f, 0, i);
         p.acc = lx_karaoke_open_file(acc_path, 0);
         p.voc = lx_karaoke_open_file(voc_path, 0);
         CHECK(p.acc && p.voc, "failed to open monitor performance PCM files");
@@ -444,7 +453,7 @@ static void test_live_monitor(void) {
         if (p.voc) fclose(p.voc);
     }
 
-    /* Monitor on: dry recording unchanged, 5000-frame backlog capped, sine energy present. */
+    /* Monitor on: dry recording unchanged, 40 ms backlog cap, KTV stereo spread + tail. */
     {
         lx_karaoke p;
         memset(&p, 0, sizeof(p));
@@ -454,10 +463,12 @@ static void test_live_monitor(void) {
         p.voc = lx_karaoke_open_file(voc_path, 0);
         CHECK(p.acc && p.voc, "failed to open monitor-enabled PCM files");
         if (p.acc && p.voc) {
-            lx_karaoke_set_monitor(&p, 0.8f, 0.6f);
+            float push_sine[PUSH];
+            for (int i = 0; i < PUSH; i++) push_sine[i] = gen_sine(0.4f, 0, i);
+            lx_karaoke_set_monitor_preset(&p, 0.8f, LX_MON_PRESET_KTV);
             p.mic_out = lx_karaoke_open_file(rec_path, 1);
             CHECK(p.mic_out != NULL, "failed to open monitor-enabled dry recording file");
-            lx_karaoke_capture_callback(&device, NULL, sine, PUSH);
+            lx_karaoke_capture_callback(&device, NULL, push_sine, PUSH);
             if (p.mic_out) {
                 fflush(p.mic_out);
                 fclose(p.mic_out);
@@ -474,52 +485,214 @@ static void test_live_monitor(void) {
             }
             CHECK(read_ok, "failed to read monitor-enabled dry recording");
             if (read_ok) {
-                CHECK(memcmp(recorded, sine, sizeof(recorded)) == 0,
-                    "monitor gain/reverb altered dry recording");
+                CHECK(memcmp(recorded, push_sine, sizeof(recorded)) == 0,
+                    "monitor KTV chain altered dry recording");
             }
 
-            lx_karaoke_set_monitor(&p, 0.8f, 0.0f);
             float out[FRAMES * 2];
             memset(out, 0, sizeof(out));
             lx_karaoke_playback_callback(&device, out, NULL, FRAMES);
             const ma_uint32 mw = ma_atomic_load_32(&p.mon_written);
             const ma_uint32 mr = ma_atomic_load_32(&p.mon_read);
-            CHECK((ma_uint32)(mw - mr) <= (ma_uint32)FRAMES + 220u,
-                "monitor latency cap failed: backlog %u > %u", mw - mr, FRAMES + 220);
-            CHECK(mw - mr == 220u, "monitor cap should leave 220-sample cushion, got %u", mw - mr);
-
-            /* The cap leaves the newest FRAMES+220 samples; playback consumes the first FRAMES. */
-            const ma_uint32 start = PUSH - (FRAMES + 220);
-            float hp_x = 0.0f;
-            float hp_y = 0.0f;
-            float max_error = 0.0f;
-            double ref_energy = 0.0;
-            double out_energy = 0.0;
-            double in_energy = 0.0;
-            for (int i = 0; i < FRAMES; i++) {
-                const float x = sine[start + i];
-                const float hp = 0.987f * (hp_y + x - hp_x);
-                hp_x = x;
-                hp_y = hp;
-                const float want = lx_karaoke_soft_clip(hp * 0.8f);
-                CHECK(out[i * 2 + 0] == out[i * 2 + 1], "monitor stereo channels differ at %d", i);
-                const float error = fabsf(out[i * 2 + 0] - want);
-                if (error > max_error) max_error = error;
-                ref_energy += (double)want * (double)want;
-                out_energy += (double)out[i * 2 + 0] * (double)out[i * 2 + 0];
-                in_energy += (double)x * (double)x;
+            CHECK((ma_uint32)(mw - mr) <= (ma_uint32)FRAMES + 441u,
+                "monitor latency cap failed: backlog %u > %u", mw - mr, FRAMES + 441);
+            CHECK(mw - mr == 441u, "monitor cap should leave 441-sample cushion, got %u", mw - mr);
+            for (int i = 0; i < FRAMES * 2; i++) {
+                CHECK(isfinite(out[i]) && fabsf(out[i]) <= 1.0f, "KTV monitor output unbounded at %d", i);
             }
-            CHECK(max_error <= 1e-6f, "monitor output not clean: max error %.9g", (double)max_error);
-            CHECK(ref_energy > 0.0 && fabs(out_energy - ref_energy) <= 1e-4 * ref_energy,
-                "monitor channel energy mismatch: %.6f vs %.6f", out_energy, ref_energy);
-            const double rms_ratio = sqrt(out_energy / (in_energy > 0.0 ? in_energy : 1.0));
-            printf("  live monitor: rms_ratio=%.4f ref_energy=%.6f out_energy=%.6f max_err=%.3e\n",
-                rms_ratio, ref_energy, out_energy, (double)max_error);
-            CHECK(rms_ratio > 0.74 && rms_ratio < 0.82,
-                "monitor energy ratio out of range: %.4f", rms_ratio);
         }
         if (p.acc) fclose(p.acc);
         if (p.voc) fclose(p.voc);
+    }
+
+    /* Quiet 0.04 mic sine: DRY preset preamp+compressor makes it >3.5x louder, dry rec exact. */
+    {
+        lx_karaoke p;
+        memset(&p, 0, sizeof(p));
+        lx_karaoke_init_defaults(&p, 0, 0);
+        device.pUserData = &p;
+        p.acc = lx_karaoke_open_file(acc_path, 0);
+        p.voc = lx_karaoke_open_file(voc_path, 0);
+        CHECK(p.acc && p.voc, "failed to open quiet monitor PCM files");
+        if (p.acc && p.voc) {
+            lx_karaoke_set_monitor_preset(&p, 1.0f, LX_MON_PRESET_DRY);
+            p.mic_out = lx_karaoke_open_file(rec_path, 1);
+            CHECK(p.mic_out != NULL, "failed to open quiet dry recording file");
+            float in[FRAMES];
+            float out[FRAMES * 2];
+            double energy = 0.0;
+            double diff = 0.0;
+            int settled = 0;
+            const int chunks = 40;
+            for (int c = 0; c < chunks; c++) {
+                for (int i = 0; i < FRAMES; i++) in[i] = gen_sine(0.04f, c * FRAMES, i);
+                memset(out, 0, sizeof(out));
+                push_render(&p, &device, in, out, FRAMES);
+                if (c >= 10) {
+                    for (int i = 0; i < FRAMES; i++) {
+                        const float l = out[i * 2 + 0];
+                        const float r = out[i * 2 + 1];
+                        energy += (double)l * (double)l;
+                        diff += fabsf(l - r);
+                        CHECK(isfinite(l) && isfinite(r), "quiet DRY output non-finite");
+                    }
+                    settled += FRAMES;
+                }
+            }
+            const double out_rms = sqrt(energy / (double)settled);
+            printf("  monitor DRY quiet: out_rms=%.4f\n", out_rms);
+            CHECK(out_rms > 0.14, "quiet DRY monitor too quiet: rms %.4f", out_rms);
+            CHECK(diff == 0.0, "DRY preset should be mono: diff %.6g", diff);
+            if (p.mic_out) {
+                fflush(p.mic_out);
+                fclose(p.mic_out);
+                p.mic_out = NULL;
+            }
+            float recorded[FRAMES * 40];
+            int read_ok = 0;
+            FILE* file = NULL;
+            if (fopen_s(&file, rec_path, "rb") == 0 && file) {
+                read_ok = fread(recorded, sizeof(float), (size_t)FRAMES * chunks, file) == FRAMES * chunks;
+                fclose(file);
+            }
+            CHECK(read_ok, "failed to read quiet dry recording");
+            if (read_ok) {
+                int exact = 1;
+                for (int c = 0; c < chunks && exact; c++) {
+                    for (int i = 0; i < FRAMES; i++) {
+                        const float want = gen_sine(0.04f, c * FRAMES, i);
+                        if (bits_of(recorded[c * FRAMES + i]) != bits_of(want)) exact = 0;
+                    }
+                }
+                CHECK(exact, "quiet monitor run altered dry mic samples");
+            }
+        }
+        if (p.acc) fclose(p.acc);
+        if (p.voc) fclose(p.voc);
+    }
+
+    /* Tiny 0.0005 noise floor: gate mutes idle hiss. */
+    {
+        lx_karaoke p;
+        memset(&p, 0, sizeof(p));
+        lx_karaoke_init_defaults(&p, 0, 0);
+        device.pUserData = &p;
+        p.acc = lx_karaoke_open_file(acc_path, 0);
+        p.voc = lx_karaoke_open_file(voc_path, 0);
+        CHECK(p.acc && p.voc, "failed to open noise-floor monitor PCM files");
+        if (p.acc && p.voc) {
+            lx_karaoke_set_monitor_preset(&p, 1.0f, LX_MON_PRESET_DRY);
+            float in[FRAMES];
+            float out[FRAMES * 2];
+            double energy = 0.0;
+            int settled = 0;
+            const int chunks = 30;
+            for (int c = 0; c < chunks; c++) {
+                for (int i = 0; i < FRAMES; i++) in[i] = gen_sine(0.0005f, c * FRAMES, i);
+                memset(out, 0, sizeof(out));
+                push_render(&p, &device, in, out, FRAMES);
+                if (c >= 10) {
+                    for (int i = 0; i < FRAMES; i++) {
+                        energy += (double)out[i * 2 + 0] * (double)out[i * 2 + 0] +
+                            (double)out[i * 2 + 1] * (double)out[i * 2 + 1];
+                    }
+                    settled += FRAMES * 2;
+                }
+            }
+            const double out_rms = sqrt(energy / (double)settled);
+            printf("  monitor noise floor: out_rms=%.6f\n", out_rms);
+            CHECK(out_rms < 0.001, "noise gate leaked hiss: rms %.6f", out_rms);
+        }
+        if (p.acc) fclose(p.acc);
+        if (p.voc) fclose(p.voc);
+    }
+
+    /* Loud 0.50 mic sine: compressor keeps peaks clean below soft-clip ceiling. */
+    {
+        lx_karaoke p;
+        memset(&p, 0, sizeof(p));
+        lx_karaoke_init_defaults(&p, 0, 0);
+        device.pUserData = &p;
+        p.acc = lx_karaoke_open_file(acc_path, 0);
+        p.voc = lx_karaoke_open_file(voc_path, 0);
+        CHECK(p.acc && p.voc, "failed to open loud monitor PCM files");
+        if (p.acc && p.voc) {
+            lx_karaoke_set_monitor_preset(&p, 1.0f, LX_MON_PRESET_DRY);
+            float in[FRAMES];
+            float out[FRAMES * 2];
+            float peak = 0.0f;
+            const int chunks = 40;
+            for (int c = 0; c < chunks; c++) {
+                for (int i = 0; i < FRAMES; i++) in[i] = gen_sine(0.50f, c * FRAMES, i);
+                memset(out, 0, sizeof(out));
+                push_render(&p, &device, in, out, FRAMES);
+                for (int i = 0; i < FRAMES * 2; i++) {
+                    CHECK(isfinite(out[i]) && fabsf(out[i]) <= 1.0f, "loud monitor output unbounded");
+                    if (fabsf(out[i]) > peak) peak = fabsf(out[i]);
+                }
+            }
+            printf("  monitor DRY loud: peak=%.4f\n", (double)peak);
+            CHECK(peak <= 0.99f, "loud mic sine not cleanly compressed: peak %.4f", (double)peak);
+        }
+        if (p.acc) fclose(p.acc);
+        if (p.voc) fclose(p.voc);
+    }
+
+    /* KTV preset: genuine stereo spread and audible reverb tail after input stops. */
+    {
+        lx_karaoke p;
+        memset(&p, 0, sizeof(p));
+        lx_karaoke_init_defaults(&p, 0, 0);
+        device.pUserData = &p;
+        p.acc = lx_karaoke_open_file(acc_path, 0);
+        p.voc = lx_karaoke_open_file(voc_path, 0);
+        CHECK(p.acc && p.voc, "failed to open KTV monitor PCM files");
+        if (p.acc && p.voc) {
+            lx_karaoke_set_monitor_preset(&p, 1.0f, LX_MON_PRESET_KTV);
+            float in[FRAMES];
+            float out[FRAMES * 2];
+            double spread = 0.0;
+            const int chunks = 40;
+            for (int c = 0; c < chunks; c++) {
+                for (int i = 0; i < FRAMES; i++) in[i] = gen_sine(0.25f, c * FRAMES, i);
+                memset(out, 0, sizeof(out));
+                push_render(&p, &device, in, out, FRAMES);
+                if (c >= 20) {
+                    for (int i = 0; i < FRAMES; i++) {
+                        spread += fabsf(out[i * 2 + 0] - out[i * 2 + 1]);
+                    }
+                }
+            }
+            CHECK(spread > 1e-3, "KTV monitor is not stereo: spread %.6g", spread);
+
+            double tail_energy = 0.0;
+            for (int c = 0; c < 12; c++) {
+                memset(in, 0, sizeof(in));
+                memset(out, 0, sizeof(out));
+                push_render(&p, &device, in, out, FRAMES);
+                for (int i = 0; i < FRAMES * 2; i++) {
+                    CHECK(isfinite(out[i]), "KTV tail non-finite");
+                    tail_energy += (double)out[i] * (double)out[i];
+                }
+            }
+            printf("  monitor KTV: spread=%.4f tail_energy=%.6g\n", spread, tail_energy);
+            CHECK(tail_energy > 1e-6, "KTV monitor missing reverb tail: %.6g", tail_energy);
+        }
+        if (p.acc) fclose(p.acc);
+        if (p.voc) fclose(p.voc);
+    }
+
+    /* Backwards-compatible set_monitor maps reverb_wet to presets. */
+    {
+        lx_karaoke p;
+        memset(&p, 0, sizeof(p));
+        lx_karaoke_init_defaults(&p, 0, 0);
+        lx_karaoke_set_monitor(&p, 1.6f, 0.0f);
+        CHECK(ma_atomic_load_i32(&p.mon_preset) == LX_MON_PRESET_DRY, "wet=0 should map to DRY");
+        CHECK(fabsf(lx_karaoke_load_gain(&p.mon_gain_bits) - 1.6f) < 1e-5f,
+            "legacy set_monitor should allow gain up to 2.0");
+        lx_karaoke_set_monitor(&p, 0.75f, 0.18f);
+        CHECK(ma_atomic_load_i32(&p.mon_preset) == LX_MON_PRESET_KTV, "wet=0.18 should map to KTV");
     }
     remove(acc_path);
     remove(voc_path);

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "lx_karaoke_soft_clip.inc"
+#include "lx_karaoke_ktv_dsp.inc"
 #ifdef _WIN32
 #include <io.h>
 #include <wchar.h>
@@ -207,6 +208,8 @@ typedef struct lx_karaoke {
     MA_ATOMIC(4, ma_uint32) reverb_wet_bits;
     MA_ATOMIC(4, ma_uint32) mon_gain_bits;
     MA_ATOMIC(4, ma_uint32) mon_wet_bits;
+    MA_ATOMIC(4, ma_int32) mon_preset;
+    int mon_preset_locked;
     MA_ATOMIC(4, ma_int32) rec_offset_frames;
 
     /* Only the playback callback touches these file positions. */
@@ -226,9 +229,8 @@ typedef struct lx_karaoke {
     MA_ATOMIC(4, ma_uint32) mon_read;
     MA_ATOMIC(4, ma_uint32) mon_reset_flag;
     float mon_ring[LX_KARAOKE_MON_RING];
-    float mon_hp_x;
-    float mon_hp_y;
     float mon_last;
+    lx_ktv_dsp mon_dsp;
 } lx_karaoke;
 
 static ma_uint32 lx_karaoke_float_bits(float value) {
@@ -262,10 +264,8 @@ static void lx_karaoke_store_wet(ma_uint32* slot, float wet) {
    the playback callback is not concurrently running. */
 static void lx_karaoke_reset_monitor(lx_karaoke* p) {
     ma_atomic_store_32(&p->mon_read, ma_atomic_load_32(&p->mon_written));
-    p->mon_hp_x = 0.0f;
-    p->mon_hp_y = 0.0f;
     p->mon_last = 0.0f;
-    memset(p->comb, 0, sizeof(p->comb));
+    lx_ktv_dsp_reset(&p->mon_dsp);
 }
 
 static int64_t lx_karaoke_frames_to_ms(ma_uint64 frames) {
@@ -359,7 +359,9 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
         const float acc_mix_gain = acc_gain * headroom;
         const float voc_mix_gain = voc_gain * headroom;
         const float mon_gain = lx_karaoke_load_gain(&p->mon_gain_bits);
-        const float mon_wet = lx_karaoke_load_gain(&p->mon_wet_bits);
+        int mon_preset = (int)ma_atomic_load_i32(&p->mon_preset);
+        if (mon_preset < 0) mon_preset = 0;
+        if (mon_preset > 3) mon_preset = 3;
         if (ma_atomic_exchange_32(&p->mon_reset_flag, 0) != 0) lx_karaoke_reset_monitor(p);
         const int mon_on = mon_gain > 0.0001f;
         ma_uint32 mw = 0;
@@ -368,11 +370,10 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
             mw = ma_atomic_load_32(&p->mon_written);
             mr = ma_atomic_load_32(&p->mon_read);
             const ma_uint32 avail = mw - mr;
-            if (avail > frame_count + 660) mr = mw - (frame_count + 220);
+            /* ~40 ms dropout cap (10 ms target) absorbs USB headset capture bursts. */
+            if (avail > frame_count + 1764) mr = mw - (frame_count + 441);
         } else {
             ma_atomic_store_32(&p->mon_read, ma_atomic_load_32(&p->mon_written));
-            p->mon_hp_x = 0.0f;
-            p->mon_hp_y = 0.0f;
             p->mon_last = 0.0f;
         }
         ma_uint32 done = 0;
@@ -393,19 +394,13 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
                         p->mon_last *= 0.85f;
                         x = p->mon_last;
                     }
-                    const float hp = 0.987f * (p->mon_hp_y + x - p->mon_hp_x);
-                    p->mon_hp_x = x;
-                    p->mon_hp_y = hp;
-                    const float dry = hp * mon_gain;
-                    const float delayed = p->comb[p->comb_index];
-                    p->comb[p->comb_index] = dry + delayed * 0.35f;
-                    p->comb_index++;
-                    if (p->comb_index >= LX_KARAOKE_COMB_FRAMES) p->comb_index = 0;
-                    const float mon = dry * (1.0f - mon_wet) + (dry + delayed) * mon_wet;
+                    float mon_l = 0.0f;
+                    float mon_r = 0.0f;
+                    lx_ktv_dsp_process(&p->mon_dsp, x, mon_gain, mon_preset, &mon_l, &mon_r);
                     out[(done + i) * 2 + 0] = lx_karaoke_soft_clip(
-                        acc_buf[i * 2 + 0] * acc_mix_gain + voc_buf[i * 2 + 0] * voc_mix_gain + mon);
+                        acc_buf[i * 2 + 0] * acc_mix_gain + voc_buf[i * 2 + 0] * voc_mix_gain + mon_l);
                     out[(done + i) * 2 + 1] = lx_karaoke_soft_clip(
-                        acc_buf[i * 2 + 1] * acc_mix_gain + voc_buf[i * 2 + 1] * voc_mix_gain + mon);
+                        acc_buf[i * 2 + 1] * acc_mix_gain + voc_buf[i * 2 + 1] * voc_mix_gain + mon_r);
                 }
             } else {
                 for (ma_uint32 i = 0; i < chunk * LX_KARAOKE_CHANNELS; i++) {
@@ -573,6 +568,9 @@ static void lx_karaoke_init_defaults(lx_karaoke* p, int mode, int silent) {
     lx_karaoke_store_wet(&p->reverb_wet_bits, 0.0f);
     lx_karaoke_store_gain(&p->mon_gain_bits, 0.0f);
     lx_karaoke_store_wet(&p->mon_wet_bits, 0.18f);
+    ma_atomic_store_i32(&p->mon_preset, LX_MON_PRESET_KTV);
+    p->mon_preset_locked = 0;
+    lx_ktv_dsp_init(&p->mon_dsp);
     ma_atomic_store_i32(&p->rec_offset_frames, 0);
     ma_atomic_store_64(&p->frame_cursor, 0);
     ma_atomic_store_64(&p->mic_seek_frame, UINT64_MAX);
@@ -765,11 +763,33 @@ LX_EXPORT void lx_karaoke_set_monitor(void* handle, float gain, float reverb_wet
     lx_karaoke* p = (lx_karaoke*)handle;
     if (!p) return;
     if (!isfinite(gain) || gain < 0.0f) gain = 0.0f;
-    if (gain > 1.5f) gain = 1.5f;
+    if (gain > 2.0f) gain = 2.0f;
     ma_atomic_store_32(&p->mon_gain_bits, lx_karaoke_float_bits(gain));
     if (!isfinite(reverb_wet) || reverb_wet < 0.0f) reverb_wet = 0.0f;
     if (reverb_wet > 0.6f) reverb_wet = 0.6f;
     lx_karaoke_store_wet(&p->mon_wet_bits, reverb_wet);
+    if (!p->mon_preset_locked) {
+        int preset = LX_MON_PRESET_KTV;
+        if (reverb_wet <= 0.001f) preset = LX_MON_PRESET_DRY;
+        else if (reverb_wet < 0.30f) preset = LX_MON_PRESET_KTV;
+        else if (reverb_wet < 0.40f) preset = LX_MON_PRESET_STUDIO;
+        else preset = LX_MON_PRESET_HALL;
+        ma_atomic_store_i32(&p->mon_preset, preset);
+    }
+    if (gain <= 0.0001f)
+        ma_atomic_store_32(&p->mon_reset_flag, 1);
+}
+
+LX_EXPORT void lx_karaoke_set_monitor_preset(void* handle, float gain, int preset) {
+    lx_karaoke* p = (lx_karaoke*)handle;
+    if (!p) return;
+    if (!isfinite(gain) || gain < 0.0f) gain = 0.0f;
+    if (gain > 2.0f) gain = 2.0f;
+    if (preset < 0) preset = 0;
+    if (preset > 3) preset = 3;
+    ma_atomic_store_32(&p->mon_gain_bits, lx_karaoke_float_bits(gain));
+    ma_atomic_store_i32(&p->mon_preset, preset);
+    p->mon_preset_locked = 1;
     if (gain <= 0.0001f)
         ma_atomic_store_32(&p->mon_reset_flag, 1);
 }
