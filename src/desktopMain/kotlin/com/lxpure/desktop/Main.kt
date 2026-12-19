@@ -17,6 +17,8 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -90,12 +92,15 @@ import com.lxpure.music.core.sync.LxAutoSync
 import com.lxpure.music.core.sync.LxRemoteList
 import com.lxpure.music.core.sync.emptyLxSnapshot
 import com.lxpure.music.ui.settings.DesktopOriginalSettingsScreen
+import com.lxpure.music.core.karaoke.DesktopKaraokePrepState
 import com.lxpure.music.core.karaoke.KaraokeLocalStore
+import com.lxpure.music.core.karaoke.KaraokePrepManager
 import com.lxpure.music.ui.karaoke.DesktopKaraokeScreen
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.DownloadRecord
 import com.lxpure.music.domain.model.DownloadStatus
+import com.lxpure.music.domain.model.ParsedLyrics
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.ui.components.FloatingMiniPlayer
 import com.lxpure.music.ui.player.FullPlayerScreen
@@ -120,8 +125,13 @@ import java.awt.SystemTray
 import java.awt.GraphicsEnvironment
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlin.math.roundToInt
 
 fun main(args: Array<String>) {
+    if(args.firstOrNull()=="--karaoke-ai-worker") {
+        com.lxpure.music.core.karaoke.runKaraokeAiWorkerCli(args.drop(1).toTypedArray())
+        return
+    }
     if(args.firstOrNull()=="--ci-verify-installed-ogg") {
         require(args.size==3 && Platform.isWindows() && System.getenv("GITHUB_ACTIONS")=="true" &&
             System.getenv("RUNNER_ENVIRONMENT")=="github-hosted" && System.getenv("LX_CI_SYNTHETIC")=="1")
@@ -623,6 +633,12 @@ fun main(args: Array<String>) {
             val karaokeStore = remember(host) {
                 host?.let { KaraokeLocalStore(it.hotkeyFile.resolveSibling("karaoke")) }
             }
+            val karaokePrepManager = remember(karaokeStore) {
+                karaokeStore?.let { KaraokePrepManager(it) }
+            }
+            DisposableEffect(karaokePrepManager) {
+                onDispose { karaokePrepManager?.close() }
+            }
             val onOpenKaraoke: ((Track)->Unit)? = if(karaokeStore!=null) {
                 { track -> karaokeTrack=track }
             } else null
@@ -759,6 +775,7 @@ fun main(args: Array<String>) {
                     LxPureTheme(windowPrefs.theme) {
                         val currentUiActive by rememberUpdatedState(uiActive)
                         val currentSearchRequest by rememberUpdatedState(searchRequest)
+                        val currentKaraokeOpen by rememberUpdatedState(activeKaraokeTrack != null)
                         // 在顶栏常驻与悬浮两种布局间移动 DesktopApp，保留播放与导航状态
                         val desktopAppContent=remember {
                             movableContentOf {
@@ -766,7 +783,8 @@ fun main(args: Array<String>) {
                                     animationsActive=currentUiActive,searchRequest=currentSearchRequest,
                                     onExpandedChange={playerExpandedState.value=it},
                                     externalExpanded=playerExpandedState.value,artworkCache=artworkCache,
-                                    onOpenKaraoke=onOpenKaraoke,karaokeStore=karaokeStore)
+                                    onOpenKaraoke=onOpenKaraoke,karaokeStore=karaokeStore,
+                                    karaokePrepManager=karaokePrepManager,karaokeScreenOpen=currentKaraokeOpen)
                             }
                         }
                         val overlayChrome = playerExpanded || activeKaraokeTrack != null
@@ -787,12 +805,14 @@ fun main(args: Array<String>) {
                                 Box(Modifier.fillMaxSize()) {
                                     DesktopKaraokeScreen(
                                         track=activeKaraokeTrack,
-                                        lyrics=trayState.lyrics,
+                                        lyrics=if(trayState.currentTrack?.id==activeKaraokeTrack.id) trayState.lyrics else ParsedLyrics(),
                                         ambientPalette=trayState.ambientPalette,
                                         fluidAmbientEnabled=windowPrefs.animatedCover,
                                         sourceAudioPathProvider={ session.resolveAudioPathForKaraoke(activeKaraokeTrack) },
                                         lyricsProvider={ session.resolveLyricsForKaraoke(activeKaraokeTrack) },
                                         store=activeKaraokeStore,
+                                        prepManager=karaokePrepManager,
+                                        coverUrlFallback=trayState.currentTrack?.takeIf { it.id==activeKaraokeTrack.id }?.coverUrl,
                                         onExit={ karaokeTrack=null })
                                 }
                             }
@@ -815,17 +835,20 @@ fun main(args: Array<String>) {
                     Box(Modifier.fillMaxSize()) {
                         DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive,
                             onExpandedChange={playerExpandedState.value=it},externalExpanded=playerExpandedState.value,
-                            artworkCache=artworkCache,onOpenKaraoke=onOpenKaraoke,karaokeStore=karaokeStore)
+                            artworkCache=artworkCache,onOpenKaraoke=onOpenKaraoke,karaokeStore=karaokeStore,
+                            karaokePrepManager=karaokePrepManager,karaokeScreenOpen=activeKaraokeTrack!=null)
                         if(activeKaraokeTrack!=null && activeKaraokeStore!=null) {
                             Box(Modifier.fillMaxSize()) {
                                 DesktopKaraokeScreen(
                                     track=activeKaraokeTrack,
-                                    lyrics=trayState.lyrics,
+                                    lyrics=if(trayState.currentTrack?.id==activeKaraokeTrack.id) trayState.lyrics else ParsedLyrics(),
                                     ambientPalette=trayState.ambientPalette,
                                     fluidAmbientEnabled=windowPrefs.animatedCover,
                                     sourceAudioPathProvider={ session.resolveAudioPathForKaraoke(activeKaraokeTrack) },
                                     lyricsProvider={ session.resolveLyricsForKaraoke(activeKaraokeTrack) },
                                     store=activeKaraokeStore,
+                                    prepManager=karaokePrepManager,
+                                    coverUrlFallback=trayState.currentTrack?.takeIf { it.id==activeKaraokeTrack.id }?.coverUrl,
                                     onExit={ karaokeTrack=null })
                             }
                         }
@@ -891,12 +914,15 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     proofOnDestination:((DesktopDestination)->Unit)?=null,animationsActive:Boolean=true,searchRequest:Int=0,
     onExpandedChange:((Boolean)->Unit)?=null,externalExpanded:Boolean?=null,
     artworkCache:DesktopArtworkCache?=null,
-    onOpenKaraoke:((Track)->Unit)?=null,karaokeStore:KaraokeLocalStore?=null) {
+    onOpenKaraoke:((Track)->Unit)?=null,karaokeStore:KaraokeLocalStore?=null,
+    karaokePrepManager:KaraokePrepManager?=null,karaokeScreenOpen:Boolean=false) {
     val localTracks by session.localSongs.collectAsState()
     val profile by session.settings.collectAsState()
     val preference by session.preferredQuality.collectAsState()
     val state by session.state.collectAsState()
     val notice by session.notice.collectAsState()
+    val karaokePrepFlow=remember(karaokePrepManager){karaokePrepManager?.activeJob?:MutableStateFlow<DesktopKaraokePrepState?>(null)}
+    val karaokePrep by karaokePrepFlow.collectAsState()
     val pending=rememberCoroutineScope()
     val snackbar=remember{SnackbarHostState()}
     fun showMusicNotice(message:String?) {
@@ -985,8 +1011,6 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     var backupPreview by remember { mutableStateOf<LxBackupPreview?>(null) }
     var backupBusy by remember { mutableStateOf(false) }
     var showKeys by remember { mutableStateOf(false) }
-    var keyStatus by remember { mutableStateOf<String?>(null) }
-    var keyFields by remember { mutableStateOf(runCatching { keyPrefs?.load().orEmpty() }.getOrDefault(emptyMap())) }
     val empty = remember(proofCloud) { MutableStateFlow(proofCloud ?: LxListPreview(emptyList(),null,emptyLxSnapshot)) }
     val cloud by (syncHost?.ledger?.view?:empty).collectAsState()
     val activeSources=remember(sources){sources?.sources?:MutableStateFlow(emptyList())}
@@ -1586,6 +1610,63 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                 }
             }
           }
+          val prepBanner=karaokePrep
+          val prepManager=karaokePrepManager
+          if(prepManager!=null && !karaokeScreenOpen && !expanded && prepBanner!=null) {
+              val openPrepKaraoke={
+                  session.pauseIfPlaying()
+                  onOpenKaraoke?.invoke(prepBanner.track)
+                  Unit
+              }
+              Surface(
+                  modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),
+                  shape=RoundedCornerShape(50),
+                  color=lx.accentSoft,
+                  border=BorderStroke(1.dp,lx.accent.copy(alpha=0.22f)),
+                  tonalElevation=0.dp,
+              ) {
+                  Row(
+                      modifier=Modifier.clickable(onClick=openPrepKaraoke).padding(horizontal=14.dp,vertical=8.dp),
+                      verticalAlignment=Alignment.CenterVertically,
+                      horizontalArrangement=Arrangement.spacedBy(10.dp),
+                  ) {
+                      if(!prepBanner.isReady) {
+                          CircularProgressIndicator(
+                              progress={prepBanner.progress.coerceIn(0f,1f)},
+                              modifier=Modifier.size(16.dp),
+                              color=lx.accent,
+                              trackColor=lx.accent.copy(alpha=0.2f),
+                              strokeWidth=2.dp,
+                          )
+                          Text(
+                              text=if(prepBanner.error!=null) "《${prepBanner.track.title}》K 歌伴奏准备失败 · 查看"
+                                  else "《${prepBanner.track.title}》K 歌伴奏 ${(prepBanner.progress.coerceIn(0f,1f)*100).roundToInt()}%",
+                              style=MaterialTheme.typography.labelMedium,
+                              color=lx.textPrimary,
+                              maxLines=1,
+                              overflow=TextOverflow.Ellipsis,
+                              modifier=Modifier.weight(1f),
+                          )
+                          IconButton(onClick={prepManager.cancel()},modifier=Modifier.size(28.dp)) {
+                              Icon(Icons.Rounded.Close,"取消 K 歌伴奏准备",tint=lx.textSecondary,modifier=Modifier.size(16.dp))
+                          }
+                      } else {
+                          Icon(Icons.Rounded.Mic,null,tint=lx.accent,modifier=Modifier.size(16.dp))
+                          Text(
+                              text="《${prepBanner.track.title}》伴奏已就绪 · 去K歌",
+                              style=MaterialTheme.typography.labelMedium,
+                              color=lx.textPrimary,
+                              maxLines=1,
+                              overflow=TextOverflow.Ellipsis,
+                              modifier=Modifier.weight(1f),
+                          )
+                          IconButton(onClick={prepManager.dismissBanner()},modifier=Modifier.size(28.dp)) {
+                              Icon(Icons.Rounded.Close,"关闭伴奏提示",tint=lx.textSecondary,modifier=Modifier.size(16.dp))
+                          }
+                      }
+                  }
+              }
+          }
           if(!expanded && state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
               onExpand={player=true},onTogglePlayPause={session.toggle()},onNext={session.move(true)},
               onPrevious={session.move(false)},onOpenQueue={queue=true},
@@ -1712,7 +1793,13 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                 onRemoveFromPlaylist=if(list!=null) { {removeSong=list to track} } else null,
                 onMoveWithinPlaylist=if(list!=null && filter.isBlank()) {
                     { direction -> moveWithinPlaylist(list,track,direction) }
-                } else null)
+                } else null,
+                onPrepareKaraoke=karaokePrepManager?.let { manager ->
+                    {
+                        manager.startOrReuse(track) { session.resolveAudioPathForKaraoke(track) }
+                        showMusicNotice("已在后台准备《${track.title}》K 歌伴奏")
+                    }
+                })
             }
             choosePlaylist?.let {track->
                 val targets=userLists.filter{it.id!="love"}
@@ -1826,33 +1913,7 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                 }){Text("前往 Release 下载")}},
                 dismissButton={TextButton({availableRelease=null}){Text("稍后")}}
             ) }
-            if(showKeys && shortcuts!=null && keyPrefs!=null) AlertDialog(
-                onDismissRequest={showKeys=false},title={Text("Windows 自定义全局快捷键")},
-                text={Column(verticalArrangement=Arrangement.spacedBy(9.dp)) {
-                    Text("留空即不占用按键。例如 Ctrl+Alt+P。")
-                    MediaKey.entries.forEach { action ->
-                        OutlinedTextField(keyFields[action].orEmpty(),{value -> keyFields=keyFields+(action to value)},
-                            label={Text(action.caption)},singleLine=true,modifier=Modifier.fillMaxWidth())
-                    }
-                    keyStatus?.let { Text(it,color=lx.danger) }
-                }},
-                confirmButton={TextButton({
-                    val edited=keyFields
-                    pending.launch {
-                        val result=withContext(Dispatchers.IO) {
-                            runCatching {
-                                val previous=keyPrefs.load()
-                                shortcuts.configure(edited)
-                                try { keyPrefs.save(edited) }
-                                catch (e:Exception) { runCatching { shortcuts.configure(previous) };throw e }
-                            }
-                        }
-                        if(result.isSuccess) {keyStatus=null;showKeys=false}
-                        else keyStatus=result.exceptionOrNull()?.message?:"无法设置快捷键。"
-                    }
-                }){Text("保存")}},
-                dismissButton={TextButton({showKeys=false}){Text("取消")}}
-            )
+            if(showKeys && shortcuts!=null && keyPrefs!=null) DesktopHotkeyDialog(shortcuts,keyPrefs) { showKeys=false }
             if(queue) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
                 onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()},onOpenQueueSource=::openQueueSource)
             alert?.let {warning->AlertDialog(

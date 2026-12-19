@@ -527,6 +527,10 @@ private val workerJson = Json {
  * args = origPcmPath accOutPath vocOutPath pitchJsonOutPath modelPath threads.
  */
 fun main(args: Array<String>) {
+    runKaraokeAiWorkerCli(args)
+}
+
+internal fun runKaraokeAiWorkerCli(args: Array<String>) {
     val stdout = PrintStream(FileOutputStream(FileDescriptor.out), true, "UTF-8")
     val stderr = PrintStream(FileOutputStream(FileDescriptor.err), true, "UTF-8")
     fun emitProgress(percent: Int, message: String) {
@@ -677,15 +681,7 @@ object KaraokeLocalAiRunner {
         vocOut.toAbsolutePath().parent?.let { Files.createDirectories(it) }
         pitchJsonOut.toAbsolutePath().parent?.let { Files.createDirectories(it) }
 
-        val javaExe = resolveJavaExecutable()
-        val classPath = System.getProperty("java.class.path").orEmpty()
-        require(classPath.isNotBlank()) { "无法获取运行类路径" }
-        val command = listOf(
-            javaExe,
-            "-Xmx640m",
-            "-cp",
-            classPath,
-            "com.lxpure.music.core.karaoke.KaraokeLocalAiWorkerKt",
+        val workerArgs = listOf(
             origPcm.toAbsolutePath().toString(),
             accOut.toAbsolutePath().toString(),
             vocOut.toAbsolutePath().toString(),
@@ -693,6 +689,22 @@ object KaraokeLocalAiRunner {
             modelPath.toAbsolutePath().toString(),
             recommendedThreads().toString(),
         )
+        val javaExe = resolveJavaExecutable()
+        val command = if (javaExe != null) {
+            val classPath = System.getProperty("java.class.path").orEmpty()
+            require(classPath.isNotBlank()) { "无法获取运行类路径" }
+            listOf(
+                javaExe,
+                "-Xmx640m",
+                "-cp",
+                classPath,
+                "com.lxpure.music.core.karaoke.KaraokeLocalAiWorkerKt",
+            ) + workerArgs
+        } else {
+            val currentExe = ProcessHandle.current().info().command().orElse(null)
+            require(!currentExe.isNullOrBlank()) { "无法定位本机 AI 子进程可执行文件" }
+            listOf(currentExe, "--karaoke-ai-worker") + workerArgs
+        }
         val process = ProcessBuilder(command).redirectErrorStream(true).start()
         val parentJob = currentCoroutineContext()[Job]
         val cancellationHandle = parentJob?.invokeOnCompletion { cause ->
@@ -744,12 +756,12 @@ object KaraokeLocalAiRunner {
         }
     }
 
-    private fun resolveJavaExecutable(): String {
+    private fun resolveJavaExecutable(): String? {
         val javaHome = System.getProperty("java.home").orEmpty()
         if (javaHome.isNotBlank()) {
             val candidate = Path.of(javaHome, "bin", "java.exe")
             if (Files.isRegularFile(candidate)) return candidate.toString()
         }
-        return "java"
+        return null
     }
 }
