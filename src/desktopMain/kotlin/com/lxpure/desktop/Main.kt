@@ -90,6 +90,8 @@ import com.lxpure.music.core.sync.LxAutoSync
 import com.lxpure.music.core.sync.LxRemoteList
 import com.lxpure.music.core.sync.emptyLxSnapshot
 import com.lxpure.music.ui.settings.DesktopOriginalSettingsScreen
+import com.lxpure.music.core.karaoke.KaraokeLocalStore
+import com.lxpure.music.ui.karaoke.DesktopKaraokeScreen
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.DownloadRecord
@@ -616,6 +618,13 @@ fun main(args: Array<String>) {
             var windowMenu by remember {mutableStateOf(false)}
             val playerExpandedState=remember {mutableStateOf(false)}
             val playerExpanded=playerExpandedState.value
+            var karaokeTrack by remember { mutableStateOf<Track?>(null) }
+            val karaokeStore = remember(host) {
+                host?.let { KaraokeLocalStore(it.hotkeyFile.resolveSibling("karaoke")) }
+            }
+            val onOpenKaraoke: ((Track)->Unit)? = if(karaokeStore!=null) {
+                { track -> karaokeTrack=track }
+            } else null
             val tray=remember { SystemTray.isSupported() }
             val chrome=remember {Platform.isWindows()}
             val trayState by session.state.collectAsState()
@@ -744,6 +753,8 @@ fun main(args: Array<String>) {
                             windowPlacement.release(frame)
                         }
                     }
+                    val activeKaraokeTrack = karaokeTrack
+                    val activeKaraokeStore = karaokeStore
                     LxPureTheme(windowPrefs.theme) {
                         val currentUiActive by rememberUpdatedState(uiActive)
                         val currentSearchRequest by rememberUpdatedState(searchRequest)
@@ -753,11 +764,13 @@ fun main(args: Array<String>) {
                                 DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,
                                     animationsActive=currentUiActive,searchRequest=currentSearchRequest,
                                     onExpandedChange={playerExpandedState.value=it},
-                                    externalExpanded=playerExpandedState.value,artworkCache=artworkCache)
+                                    externalExpanded=playerExpandedState.value,artworkCache=artworkCache,
+                                    onOpenKaraoke=onOpenKaraoke,karaokeStore=karaokeStore)
                             }
                         }
+                        val overlayChrome = playerExpanded || activeKaraokeTrack != null
                         Box(Modifier.fillMaxSize()) {
-                            if(playerExpanded) {
+                            if(overlayChrome) {
                                 Box(Modifier.fillMaxSize()) { desktopAppContent() }
                             } else {
                                 Column(Modifier.fillMaxSize()) {
@@ -769,10 +782,22 @@ fun main(args: Array<String>) {
                                     Box(Modifier.weight(1f).fillMaxWidth()) { desktopAppContent() }
                                 }
                             }
-                            if(playerExpanded) {
+                            if(activeKaraokeTrack!=null && activeKaraokeStore!=null) {
+                                Box(Modifier.fillMaxSize()) {
+                                    DesktopKaraokeScreen(
+                                        track=activeKaraokeTrack,
+                                        lyrics=trayState.lyrics,
+                                        ambientPalette=trayState.ambientPalette,
+                                        fluidAmbientEnabled=windowPrefs.animatedCover,
+                                        sourceAudioPathProvider={ session.resolveAudioPathForKaraoke(activeKaraokeTrack) },
+                                        store=activeKaraokeStore,
+                                        onExit={ karaokeTrack=null })
+                                }
+                            }
+                            if(overlayChrome) {
                                 Box(Modifier.fillMaxWidth().align(Alignment.TopCenter)) {
                                     DesktopTitleBar(appWindow,windowPlacement,windowMenu,{windowMenu=it},closeWindow,
-                                        isDark=LocalLxColors.current.isDark || playerExpanded,
+                                        isDark=LocalLxColors.current.isDark || overlayChrome,
                                         onToggleTheme={
                                             session.setTheme(if(windowPrefs.theme==ThemeMode.LIGHT) ThemeMode.DARK else ThemeMode.LIGHT)
                                         },
@@ -782,9 +807,27 @@ fun main(args: Array<String>) {
                             DesktopResizeOverlay(windowPlacement)
                         }
                     }
-                } else DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive,
-                    onExpandedChange={playerExpandedState.value=it},externalExpanded=playerExpandedState.value,
-                    artworkCache=artworkCache)
+                } else LxPureTheme(windowPrefs.theme) {
+                    val activeKaraokeTrack = karaokeTrack
+                    val activeKaraokeStore = karaokeStore
+                    Box(Modifier.fillMaxSize()) {
+                        DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive,
+                            onExpandedChange={playerExpandedState.value=it},externalExpanded=playerExpandedState.value,
+                            artworkCache=artworkCache,onOpenKaraoke=onOpenKaraoke,karaokeStore=karaokeStore)
+                        if(activeKaraokeTrack!=null && activeKaraokeStore!=null) {
+                            Box(Modifier.fillMaxSize()) {
+                                DesktopKaraokeScreen(
+                                    track=activeKaraokeTrack,
+                                    lyrics=trayState.lyrics,
+                                    ambientPalette=trayState.ambientPalette,
+                                    fluidAmbientEnabled=windowPrefs.animatedCover,
+                                    sourceAudioPathProvider={ session.resolveAudioPathForKaraoke(activeKaraokeTrack) },
+                                    store=activeKaraokeStore,
+                                    onExit={ karaokeTrack=null })
+                            }
+                        }
+                    }
+                }
             }
         }
     } finally {
@@ -808,7 +851,8 @@ fun main(args: Array<String>) {
     onQuality: (AudioQuality)->Unit = {}, onSleep: (Int?)->Unit = {},
     readySources: List<UserApiSource> = emptyList(),
     onSource:(String)->Unit = {}, onSwap:()->Unit = {}, onArtist:(String)->Unit = {},
-    onAlbum:(Track)->Unit = {}
+    onAlbum:(Track)->Unit = {},
+    onOpenKaraoke: (()->Unit)? = null
 ) {
     FullPlayerScreen(state=state,progressFlow=progress,isFavorite=isFavorite,downloadRecord=downloadRecord,
         preferredQuality=preferredQuality,fluidAmbientEnabled=animatedBackground,
@@ -817,7 +861,7 @@ fun main(args: Array<String>) {
         onToggleFavorite={onFavorite()},onAddToPlaylist={onAddToPlaylist()},onDownload={onDownload()},
         onOpenQueue=onQueue,onSelectQuality=onQuality,onSetSleepTimer=onSleep,
         readySources=readySources,onSelectSource=onSource,onSwitchAlternateSource=onSwap,
-        onArtistClick=onArtist,onAlbumClick=onAlbum)
+        onArtistClick=onArtist,onAlbumClick=onAlbum,onOpenKaraoke=onOpenKaraoke)
 }
 
 @Composable internal fun DesktopBackupSummary(proposal:LxBackupPreview) {
@@ -843,7 +887,8 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     proofPane:String?=null,proofCloud:LxListPreview?=null,proofSync:LxAutoSync?=null,
     proofOnDestination:((DesktopDestination)->Unit)?=null,animationsActive:Boolean=true,searchRequest:Int=0,
     onExpandedChange:((Boolean)->Unit)?=null,externalExpanded:Boolean?=null,
-    artworkCache:DesktopArtworkCache?=null) {
+    artworkCache:DesktopArtworkCache?=null,
+    onOpenKaraoke:((Track)->Unit)?=null,karaokeStore:KaraokeLocalStore?=null) {
     val localTracks by session.localSongs.collectAsState()
     val profile by session.settings.collectAsState()
     val preference by session.preferredQuality.collectAsState()
@@ -1378,6 +1423,7 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                             }
                         }
                     },lxAutoSync=syncHost?.sync?:proofSync,versionName=DESKTOP_PREVIEW_VERSION,
+                    karaokeStore=karaokeStore,
                     desktopExtras={
                         if(shortcuts!=null && keyPrefs!=null) GlassCard(Modifier.fillMaxWidth(),cornerRadius=20.dp) {
                             TextButton({showKeys=true}) { Text("Windows 自定义全局快捷键") }
@@ -1581,6 +1627,7 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                       choosePlaylist=track
                   } },
                   onDownload={ download(state.currentTrack) },
+                  onOpenKaraoke=onOpenKaraoke?.let { open -> { state.currentTrack?.let { track -> session.pauseIfPlaying(); open(track) } } },
                   onQuality={ if(state.currentTrack?.let(::privateTrack)==true) alert="本机或网络歌单使用原始音质。" else session.selectQuality(it) })
           }
             if(showNetworkImport)DesktopNetworkPlaylistDialog(session,{showNetworkImport=false}) {id,created->

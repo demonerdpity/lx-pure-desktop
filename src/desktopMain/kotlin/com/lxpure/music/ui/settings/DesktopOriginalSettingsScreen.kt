@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.lxpure.music.core.karaoke.KaraokeLocalStore
 import com.lxpure.music.core.musicsdk.FormatUtils
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
@@ -47,6 +48,7 @@ import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.domain.model.UserApiRuntimeStatus
 import com.lxpure.music.domain.model.UserApiSource
 import com.lxpure.music.ui.components.GlassCard
+import com.lxpure.music.ui.karaoke.KaraokeSettingsRow
 import com.lxpure.music.ui.theme.LocalLxColors
 
 /** Android 1.1.19 settings elements, with Windows-specific capability slots. */
@@ -74,7 +76,8 @@ internal fun DesktopOriginalSettingsScreen(
     onCheckUpdate: () -> Unit = {},
     lxAutoSync: LxAutoSync?,
     versionName: String,
-    desktopExtras:(@Composable ()->Unit)?=null
+    desktopExtras:(@Composable ()->Unit)?=null,
+    karaokeStore: KaraokeLocalStore? = null
 ) {
     val lxColors = LocalLxColors.current
     val readyCount = sources.count { it.enabled && it.status == UserApiRuntimeStatus.READY }
@@ -334,6 +337,14 @@ internal fun DesktopOriginalSettingsScreen(
                     if(lxAutoSync!=null)LxSyncSettingsRow(lxAutoSync)
                     else Text("本机同步资料无法安全打开，这次没有自动连接。",
                         modifier=Modifier.padding(16.dp),color=lxColors.textSecondary)
+                }
+            }
+
+            if (karaokeStore != null) {
+                item {
+                    SettingsGroup(title = "K 歌服务（可选）") {
+                        KaraokeSettingsRow(karaokeStore)
+                    }
                 }
             }
 

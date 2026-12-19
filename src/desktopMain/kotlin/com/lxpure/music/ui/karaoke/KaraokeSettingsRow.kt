@@ -1,0 +1,231 @@
+package com.lxpure.music.ui.karaoke
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.lxpure.music.core.karaoke.KaraokeLocalStore
+import com.lxpure.music.core.karaoke.KaraokeServerClient
+import com.lxpure.music.core.karaoke.KaraokeServerConfig
+import com.lxpure.music.core.musicsdk.FormatUtils
+import com.lxpure.music.ui.theme.LocalLxColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Composable
+internal fun KaraokeSettingsRow(
+    store: KaraokeLocalStore,
+    serverClient: KaraokeServerClient = remember { KaraokeServerClient() },
+) {
+    val colors = LocalLxColors.current
+    val scope = rememberCoroutineScope()
+    var config by remember { mutableStateOf(KaraokeServerConfig()) }
+    var open by remember { mutableStateOf(false) }
+    var address by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var testing by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+    var testOk by remember { mutableStateOf<Boolean?>(null) }
+    var saving by remember { mutableStateOf(false) }
+
+    LaunchedEffect(store) {
+        config = withContext(Dispatchers.IO) {
+            runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+                address = config.serverUrl
+                token = config.apiToken
+                testResult = null
+                testOk = null
+                open = true
+            }
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text("K 歌服务（可选）", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+            Text(
+                text = if (config.isConfigured) "已配置 · ${config.serverUrl}" else "未配置 · 离线模式",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = colors.textTertiary)
+    }
+    if (!open) return
+
+    val busy = testing || saving
+    val candidate = KaraokeServerConfig(serverUrl = address.trim(), apiToken = token.trim())
+    AlertDialog(
+        onDismissRequest = { if (!busy) open = false },
+        title = { Text("K 歌服务（可选）") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("连接自建 K 歌服务后可启用 AI 人声分离、跨设备成绩同步与耳机延迟档案；不配置时仍可使用本机离线实时伴奏。")
+                OutlinedTextField(
+                    value = address,
+                    onValueChange = {
+                        address = it
+                        testResult = null
+                        testOk = null
+                    },
+                    singleLine = true,
+                    enabled = !busy,
+                    label = { Text("服务地址（HTTPS / IP:端口）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = token,
+                    onValueChange = {
+                        token = it
+                        testResult = null
+                        testOk = null
+                    },
+                    singleLine = true,
+                    enabled = !busy,
+                    label = { Text("访问密钥（Token）") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = {
+                            if (!busy) {
+                                testing = true
+                                testResult = null
+                                testOk = null
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        serverClient.testHealth(candidate)
+                                    }
+                                    testing = false
+                                    result.onSuccess { health ->
+                                        testOk = health.ok
+                                        val model = health.model.ifBlank { "未知" }
+                                        val cache = if (health.maxCacheBytes > 0L) {
+                                            val used = FormatUtils.formatSize(health.cacheUsedBytes).ifBlank { "0MB" }
+                                            "$used / ${FormatUtils.formatSize(health.maxCacheBytes)}"
+                                        } else {
+                                            FormatUtils.formatSize(health.cacheUsedBytes).ifBlank { "0MB" }
+                                        }
+                                        val base = "模型 $model · 缓存 $cache · 成绩 ${health.recordCount} 条"
+                                        testResult = if (health.ok) {
+                                            "连接成功 · $base" + if (health.version.isNotBlank()) " · v${health.version}" else ""
+                                        } else {
+                                            "服务返回异常 · $base"
+                                        }
+                                    }.onFailure { error ->
+                                        testOk = false
+                                        testResult = "连接失败：${error.message ?: error.javaClass.simpleName}"
+                                    }
+                                }
+                            }
+                        },
+                        enabled = candidate.isConfigured && !busy,
+                    ) { Text(if (testing) "测试中…" else "测试连接") }
+                    Button(
+                        onClick = {
+                            if (!busy) {
+                                saving = true
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { store.saveConfig(candidate) }
+                                    config = candidate
+                                    saving = false
+                                    open = false
+                                }
+                            }
+                        },
+                        enabled = candidate.isConfigured && !busy,
+                    ) { Text(if (saving) "保存中…" else "保存") }
+                    if (config.isConfigured) {
+                        TextButton(
+                            onClick = {
+                                if (!busy) {
+                                    saving = true
+                                    scope.launch {
+                                        val cleared = KaraokeServerConfig()
+                                        withContext(Dispatchers.IO) { store.saveConfig(cleared) }
+                                        config = cleared
+                                        address = ""
+                                        token = ""
+                                        testResult = null
+                                        testOk = null
+                                        saving = false
+                                    }
+                                }
+                            },
+                            enabled = !busy,
+                        ) { Text("清除配置", color = colors.danger) }
+                    }
+                }
+                testResult?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = when (testOk) {
+                            true -> colors.success
+                            false -> colors.danger
+                            null -> colors.textSecondary
+                        },
+                    )
+                }
+                if (config.isConfigured) {
+                    Text(
+                        text = "当前已配置：${config.serverUrl}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { open = false }, enabled = !busy) { Text("关闭") }
+        },
+    )
+}

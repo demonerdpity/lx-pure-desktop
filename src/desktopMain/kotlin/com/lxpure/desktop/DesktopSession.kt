@@ -208,6 +208,63 @@ internal class DesktopSession(
         fallback.releaseIdle()
     }
 
+    /** Stops the original player before a karaoke session takes over the output device. */
+    fun pauseIfPlaying() {
+        val current = _state.value
+        if (current.isPlaying || current.isBuffering) changePlayback(false)
+    }
+
+    /** Resolves a readable local audio file for karaoke preprocessing without changing playback state. */
+    suspend fun resolveAudioPathForKaraoke(track: Track): Path? = try {
+        resolveKaraokeAudioPath(track)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun resolveKaraokeAudioPath(track: Track): Path? = withContext(Dispatchers.IO) {
+        fun usable(path: Path?): Path? = path?.takeIf {
+            runCatching { Files.isRegularFile(it) && Files.size(it) > 0L }.getOrDefault(false)
+        }
+        track.localUri?.takeIf { it.isNotBlank() }?.let { uri ->
+            val direct = runCatching { directLocalAudioPath(Path.of(uri)) }.getOrNull()
+            if (direct != null && Files.isRegularFile(direct)) return@withContext direct
+        }
+        val downloaded = try { offline(track) } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null }
+        if (downloaded != null && Files.isRegularFile(downloaded)) return@withContext downloaded
+        val staged = guard.withLock {
+            if (_state.value.currentTrack?.id == track.id) usable(stagedPath) else null
+        }
+        if (staged != null) return@withContext staged
+        if (track.source == MusicSource.HTTPS) {
+            val (list, entry) = networkTrack(track.id) ?: return@withContext null
+            val address = networkAddress(entry.address, URI(list.origin).host.lowercase(Locale.ROOT))
+                ?: return@withContext null
+            return@withContext usable(networkStage(address))
+        }
+        if (track.isLocal) return@withContext null
+        val active = scripts()
+        if (active.isEmpty()) return@withContext null
+        val crossPlatform = stored.value.automaticCrossPlatform
+        val linked = if (crossPlatform) (track.alternates + alternateLookup(track)).distinctBy(Track::id) else emptyList()
+        val selection = qualityDecision()
+        val attempted = HashSet<String>()
+        val resolved = fallback.firstPlayable(
+            track.copy(alternates = linked), selection.quality, active,
+            allowAlternates = crossPlatform,
+            discoverAlternates = { codes -> dynamicLookup(track, codes) },
+            skipCandidate = { source, _ -> source.id in attempted },
+        ) { candidate ->
+            if (!attempted.add(candidate.source.id)) return@firstPlayable null
+            val file = try { stage(candidate) } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { null }
+                ?: return@firstPlayable null
+            val ok = runCatching { Files.isRegularFile(file) && Files.size(file) > 0L }.getOrDefault(false)
+            if (ok) file else { runCatching { deleteStaged(file) }; null }
+        }
+        usable(resolved)
+    }
+
     private fun considerGaplessLocked() {
         val s=_state.value
         val progress=_progress.value
