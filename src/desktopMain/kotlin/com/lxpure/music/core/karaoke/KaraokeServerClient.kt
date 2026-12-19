@@ -183,25 +183,32 @@ class KaraokeServerClient(
         val absoluteTarget = targetFile.toAbsolutePath()
         absoluteTarget.parent?.let { Files.createDirectories(it) }
         val tempFile = absoluteTarget.resolveSibling(absoluteTarget.fileName.toString() + ".part")
-        try {
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    val body = response.body?.string().orEmpty().take(300)
-                    throw IllegalStateException(
-                        "Karaoke 服务请求失败（HTTP ${response.code}）：$body"
-                    )
+        var lastError: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val body = response.body?.string().orEmpty().take(300)
+                        throw IllegalStateException(
+                            "Karaoke 服务请求失败（HTTP ${response.code}）：$body"
+                        )
+                    }
+                    val stream = response.body?.byteStream() ?: throw IllegalStateException("响应体为空")
+                    stream.use { input ->
+                        tempFile.toFile().outputStream().use { output -> input.copyTo(output) }
+                    }
                 }
-                val stream = response.body?.byteStream() ?: throw IllegalStateException("响应体为空")
-                stream.use { input ->
-                    tempFile.toFile().outputStream().use { output -> input.copyTo(output) }
-                }
+                Files.move(tempFile, absoluteTarget, StandardCopyOption.REPLACE_EXISTING)
+                return@runCatching targetFile
+            } catch (error: Throwable) {
+                runCatching { Files.deleteIfExists(tempFile) }
+                lastError = error
+                val retryable = error is java.io.IOException && attempt < 3
+                if (!retryable) throw error
+                Thread.sleep(attempt * 1000L)
             }
-            Files.move(tempFile, absoluteTarget, StandardCopyOption.REPLACE_EXISTING)
-        } catch (error: Throwable) {
-            runCatching { Files.deleteIfExists(tempFile) }
-            throw error
         }
-        targetFile
+        throw lastError ?: IllegalStateException("下载伴奏资源失败：$assetName")
     }
 
     /**
@@ -448,7 +455,7 @@ class KaraokeServerClient(
     companion object {
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .proxySelector(desktopSystemProxySelector)
-            .connectTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .callTimeout(180, TimeUnit.SECONDS)

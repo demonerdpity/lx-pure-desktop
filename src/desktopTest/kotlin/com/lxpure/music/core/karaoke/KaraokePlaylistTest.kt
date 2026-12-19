@@ -142,12 +142,14 @@ class KaraokePlaylistTest {
     @Test
     fun prepManagerQueuesPlaylistOnlineCacheHitAndDecodesTrack() = runBlocking {
         val dir = Files.createTempDirectory("karaoke-playlist-manager")
-        val manager = KaraokePrepManager(KaraokeLocalStore(dir))
+        val store = KaraokeLocalStore(dir)
+        store.saveConfig(KaraokeServerConfig(useLocalAiCompute = true))
+        val manager = KaraokePrepManager(store)
         try {
             val track = Track(id = "t1", title = "晴天", artist = "周杰伦", album = "叶惠美", durationMs = 268_000L, coverUrl = "https://img.example/1.jpg")
             val songKey = karaokeSongKey(track.title, track.artist)
             val stemKey = karaokeStemKey(songKey, track.durationMs)
-            val cacheDir = KaraokeLocalStore(dir).stemsCacheDir(stemKey)
+            val cacheDir = store.stemsCacheDir(stemKey)
             Files.createDirectories(cacheDir)
             Files.writeString(cacheDir.resolve("acc.pcm"), "acc")
             Files.writeString(cacheDir.resolve("voc.pcm"), "voc")
@@ -155,6 +157,7 @@ class KaraokePlaylistTest {
                 cacheDir.resolve("pitch.json"),
                 """{"version":1,"sample_rate":44100,"hop_ms":20,"bars":[{"start_ms":0,"end_ms":1000,"midi":69.0}]}"""
             )
+            Files.writeString(cacheDir.resolve("source.txt"), "cloud_ai")
 
             manager.addToKaraokePlaylist(track) { null }
             assertEquals(listOf(songKey), manager.playlistItems.value.map { it.songKey })
@@ -197,6 +200,7 @@ class KaraokePlaylistTest {
     fun prepManagerLoadsAndSyncsCachedPlaylistItems() = runBlocking {
         val dir = Files.createTempDirectory("karaoke-playlist-load")
         val store = KaraokeLocalStore(dir)
+        store.saveConfig(KaraokeServerConfig(useLocalAiCompute = true))
         val track = Track(id = "t2", title = "七里香", artist = "周杰伦", durationMs = 200_000L)
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
@@ -216,6 +220,7 @@ class KaraokePlaylistTest {
         Files.writeString(cacheDir.resolve("acc.pcm"), "acc")
         Files.writeString(cacheDir.resolve("voc.pcm"), "voc")
         Files.writeString(cacheDir.resolve("pitch.json"), """{"version":1,"bars":[]}""")
+        Files.writeString(cacheDir.resolve("source.txt"), "cloud_ai")
 
         val manager = KaraokePrepManager(store)
         try {
@@ -229,6 +234,80 @@ class KaraokePlaylistTest {
             }
             assertEquals(listOf(songKey), manager.playlistItems.value.map { it.songKey })
             assertEquals(KaraokeQueueItemStatus.READY_LOCAL, manager.queueStatuses.value[stemKey]?.status)
+        } finally {
+            manager.close()
+            deleteTree(dir)
+        }
+    }
+
+    @Test
+    fun purgeNonAiStemCachesDeletesMissingAndNonAiSourcesOnly() {
+        val dir = Files.createTempDirectory("karaoke-purge-cache")
+        try {
+            val store = KaraokeLocalStore(dir)
+            val missing = store.stemsCacheDir("missing_1")
+            Files.writeString(missing.resolve("acc.pcm"), "x")
+            val local = store.stemsCacheDir("local_1")
+            Files.writeString(local.resolve("acc.pcm"), "x")
+            Files.writeString(local.resolve("source.txt"), "local")
+            val offline = store.stemsCacheDir("offline_1")
+            Files.writeString(offline.resolve("source.txt"), "offline")
+            val cloud = store.stemsCacheDir("cloud_1")
+            Files.writeString(cloud.resolve("acc.pcm"), "x")
+            Files.writeString(cloud.resolve("source.txt"), "cloud_ai")
+            val localAi = store.stemsCacheDir("localai_1")
+            Files.writeString(localAi.resolve("source.txt"), " local_ai\n")
+
+            assertEquals(3, store.purgeNonAiStemCaches())
+            assertFalse(Files.exists(missing))
+            assertFalse(Files.exists(local))
+            assertFalse(Files.exists(offline))
+            assertTrue(Files.exists(cloud.resolve("acc.pcm")))
+            assertTrue(Files.exists(localAi.resolve("source.txt")))
+
+            val stale = store.stemsCacheDir("stale_1")
+            Files.writeString(stale.resolve("acc.pcm"), "x")
+            store.saveConfig(KaraokeServerConfig(useLocalAiCompute = true))
+            assertFalse(Files.exists(stale))
+            assertTrue(Files.exists(cloud.resolve("acc.pcm")))
+        } finally {
+            deleteTree(dir)
+        }
+    }
+
+    @Test
+    fun unconfiguredConfigDoesNotEnqueueOrWriteMidSideCache() = runBlocking {
+        val dir = Files.createTempDirectory("karaoke-unconfigured-gate")
+        val store = KaraokeLocalStore(dir)
+        val manager = KaraokePrepManager(store)
+        try {
+            val track = Track(id = "t3", title = "夜曲", artist = "周杰伦", durationMs = 226_000L)
+            val songKey = karaokeSongKey(track.title, track.artist)
+            val stemKey = karaokeStemKey(songKey, track.durationMs)
+            store.addToPlaylist(
+                KaraokePlaylistItem(
+                    songKey = songKey,
+                    stemKey = stemKey,
+                    title = track.title,
+                    artist = track.artist,
+                    durationMs = track.durationMs,
+                    addedAt = 1L,
+                    updatedAt = 1L,
+                )
+            )
+            var audioCalls = 0
+            manager.loadAndSyncPlaylist {
+                audioCalls++
+                null
+            }
+            manager.addToKaraokePlaylist(track) {
+                audioCalls++
+                null
+            }
+            delay(300L)
+            assertEquals(0, audioCalls)
+            assertTrue(manager.queueStatuses.value.isEmpty())
+            assertFalse(Files.exists(dir.resolve("stems-cache")))
         } finally {
             manager.close()
             deleteTree(dir)

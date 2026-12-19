@@ -24,6 +24,8 @@ data class KaraokeServerConfig(
 ) {
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && apiToken.isNotBlank()
+    val isKaraokeReady: Boolean
+        get() = isConfigured || useLocalAiCompute
 }
 
 @Serializable

@@ -1028,6 +1028,7 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     var backupPreview by remember { mutableStateOf<LxBackupPreview?>(null) }
     var backupBusy by remember { mutableStateOf(false) }
     var showKeys by remember { mutableStateOf(false) }
+    var showKaraokeConfigDialog by remember { mutableStateOf(false) }
     val empty = remember(proofCloud) { MutableStateFlow(proofCloud ?: LxListPreview(emptyList(),null,emptyLxSnapshot)) }
     val cloud by (syncHost?.ledger?.view?:empty).collectAsState()
     val activeSources=remember(sources){sources?.sources?:MutableStateFlow(emptyList())}
@@ -1204,6 +1205,12 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
         discoveryVisible=destination==DesktopDestination.Discover
         searchVisible=destination==DesktopDestination.Search
         if(searchVisible)searchSeed=""
+    }
+    fun requireKaraokeConfigured(): Boolean {
+        val cfg = karaokeStore?.let { runCatching { it.loadConfig() }.getOrNull() }
+        if (cfg?.isKaraokeReady == true) return true
+        showKaraokeConfigDialog = true
+        return false
     }
     fun openAlbumDetail(track:Track) {
         player=false
@@ -1519,10 +1526,12 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                     statuses = karaokeStatuses,
                     onBack = { selectDestination(DesktopDestination.Library) },
                     onSing = { item ->
-                        val track = manager?.decodeTrack(item)
-                        if (track != null) {
-                            session.pauseIfPlaying()
-                            onOpenKaraoke?.invoke(track)
+                        if (requireKaraokeConfigured()) {
+                            val track = manager?.decodeTrack(item)
+                            if (track != null) {
+                                session.pauseIfPlaying()
+                                onOpenKaraoke?.invoke(track)
+                            }
                         }
                     },
                     onRemove = { item ->
@@ -1530,8 +1539,10 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                         showMusicNotice("已从卡拉OK歌单移除《${item.title}》")
                     },
                     onSyncOrRetry = {
-                        manager?.retryUnreadyInPlaylist { session.resolveAudioPathForKaraoke(it) }
-                        showMusicNotice("正在同步云端歌单并解析未就绪伴奏…")
+                        if (requireKaraokeConfigured()) {
+                            manager?.retryUnreadyInPlaylist { session.resolveAudioPathForKaraoke(it) }
+                            showMusicNotice("正在同步云端歌单并解析未就绪伴奏…")
+                        }
                     })
             } else if(collection!=null) {
                 val label=requireNotNull(collection)
@@ -1594,7 +1605,9 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                                 DesktopLibraryTiles((localFavorites.size+remoteFavorites.size),localTracks.size,profile.recent.size,
                                     downloadRows.count { it.status==DownloadStatus.COMPLETED },
                                     karaokeCount=karaokePlaylist.size,karaokeReady=karaokeReadyCount) { name ->
-                                    collection=name;filter=""
+                                    if (name != "卡拉OK歌单" || requireKaraokeConfigured()) {
+                                        collection=name;filter=""
+                                    }
                                 }
                             }
                             item {
@@ -1653,9 +1666,10 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
           val prepManager=karaokePrepManager
           if(prepManager!=null && !karaokeScreenOpen && !expanded && prepBanner!=null) {
               val openPrepKaraoke={
-                  session.pauseIfPlaying()
-                  onOpenKaraoke?.invoke(prepBanner.track)
-                  Unit
+                  if (requireKaraokeConfigured()) {
+                      session.pauseIfPlaying()
+                      onOpenKaraoke?.invoke(prepBanner.track)
+                  }
               }
               Surface(
                   modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),
@@ -1750,7 +1764,9 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                       choosePlaylist=track
                   } },
                   onDownload={ download(state.currentTrack) },
-                  onOpenKaraoke=onOpenKaraoke?.let { open -> { state.currentTrack?.let { track -> session.pauseIfPlaying(); open(track) } } },
+                  onOpenKaraoke=onOpenKaraoke?.let { open -> { state.currentTrack?.let { track ->
+                      if (requireKaraokeConfigured()) { session.pauseIfPlaying(); open(track) }
+                  } } },
                   onQuality={ if(state.currentTrack?.let(::privateTrack)==true) alert="本机或网络歌单使用原始音质。" else session.selectQuality(it) })
           }
             if(showNetworkImport)DesktopNetworkPlaylistDialog(session,{showNetworkImport=false}) {id,created->
@@ -1835,8 +1851,10 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                 } else null,
                 onPrepareKaraoke=karaokePrepManager?.let { manager ->
                     {
-                        manager.startOrReuse(track) { session.resolveAudioPathForKaraoke(track) }
-                        showMusicNotice("已在后台准备《${track.title}》K 歌伴奏")
+                        if (requireKaraokeConfigured()) {
+                            manager.startOrReuse(track) { session.resolveAudioPathForKaraoke(track) }
+                            showMusicNotice("已在后台准备《${track.title}》K 歌伴奏")
+                        }
                     }
                 },
                 isInKaraokePlaylist=karaokePlaylist.any { it.songKey==karaokeSongKey(track.title,track.artist) },
@@ -1846,7 +1864,7 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                         if(karaokePlaylist.any { it.songKey==songKey }) {
                             manager.removeFromKaraokePlaylist(songKey)
                             showMusicNotice("已从卡拉OK歌单移除《${track.title}》")
-                        } else {
+                        } else if (requireKaraokeConfigured()) {
                             manager.addToKaraokePlaylist(track) { session.resolveAudioPathForKaraoke(it) }
                             showMusicNotice("已加入卡拉OK歌单，正在后台排队解析…")
                         }
@@ -1968,6 +1986,21 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
             if(showKeys && shortcuts!=null && keyPrefs!=null) DesktopHotkeyDialog(shortcuts,keyPrefs) { showKeys=false }
             if(queue) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
                 onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()},onOpenQueueSource=::openQueueSource)
+            if (showKaraokeConfigDialog) AlertDialog(
+                onDismissRequest = { showKaraokeConfigDialog = false },
+                title = { Text("尚未配置 K 歌服务") },
+                text = { Text("请先在「设置 → K 歌服务」填写服务地址与访问令牌，或开启「本机电脑 AI 算力」，配置完成后即可使用 K 歌功能。") },
+                confirmButton = {
+                    TextButton({
+                        showKaraokeConfigDialog = false
+                        player = false
+                        selectDestination(DesktopDestination.Settings)
+                    }) { Text("去设置") }
+                },
+                dismissButton = {
+                    TextButton({ showKaraokeConfigDialog = false }) { Text("暂不") }
+                }
+            )
             alert?.let {warning->AlertDialog(
                 onDismissRequest={alert=null},text={Text(warning)},confirmButton={TextButton({alert=null}){Text("知道了")}})}
             SnackbarHost(snackbar,Modifier.align(Alignment.BottomCenter).widthIn(max=560.dp).padding(12.dp)) {

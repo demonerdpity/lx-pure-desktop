@@ -48,6 +48,7 @@ class KaraokeLocalStore(private val rootDir: Path) {
 
     fun saveConfig(config: KaraokeServerConfig) {
         writeJson(configFile, json.encodeToString(config))
+        if (config.isKaraokeReady) purgeNonAiStemCaches()
     }
 
     private fun loadRecordsInternal(): List<KaraokeRecord> =
@@ -166,8 +167,10 @@ class KaraokeLocalStore(private val rootDir: Path) {
 
     fun localAiModelPath(): Path = modelsDir().resolve("UVR_MDXNET_KARA_2.onnx")
 
-    fun stemsCacheDir(stemKey: String): Path =
-        ensureDir(rootDir.resolve("stems-cache").resolve(sanitizeKey(stemKey)))
+    fun stemCachePath(stemKey: String): Path =
+        rootDir.resolve("stems-cache").resolve(sanitizeKey(stemKey))
+
+    fun stemsCacheDir(stemKey: String): Path = ensureDir(stemCachePath(stemKey))
 
     fun clearStemsCache() {
         deleteRecursively(rootDir.resolve("stems-cache"))
@@ -175,6 +178,25 @@ class KaraokeLocalStore(private val rootDir: Path) {
 
     fun deleteStemCache(stemKey: String) {
         deleteRecursively(rootDir.resolve("stems-cache").resolve(sanitizeKey(stemKey)))
+    }
+
+    /** Deletes cached stems whose `source.txt` is missing or is not an AI source. */
+    fun purgeNonAiStemCaches(): Int {
+        val cacheRoot = rootDir.resolve("stems-cache")
+        if (!Files.isDirectory(cacheRoot)) return 0
+        val aiSources = setOf("cloud_ai", "local_ai")
+        val dirs = Files.list(cacheRoot).use { stream ->
+            stream.filter { Files.isDirectory(it) }.toList()
+        }
+        var deleted = 0
+        for (dir in dirs) {
+            val source = runCatching { Files.readString(dir.resolve("source.txt")).trim() }.getOrNull()
+            if (source == null || source !in aiSources) {
+                deleteRecursively(dir)
+                deleted++
+            }
+        }
+        return deleted
     }
 
     /** Deletes least-recently-modified cached stems until total size fits [maxTotalBytes]. */
