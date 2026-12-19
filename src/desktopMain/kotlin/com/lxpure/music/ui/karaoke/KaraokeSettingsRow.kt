@@ -13,6 +13,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -31,11 +32,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lxpure.music.core.karaoke.KaraokeLocalAiRunner
 import com.lxpure.music.core.karaoke.KaraokeLocalStore
 import com.lxpure.music.core.karaoke.KaraokeServerClient
 import com.lxpure.music.core.karaoke.KaraokeServerConfig
 import com.lxpure.music.core.musicsdk.FormatUtils
 import com.lxpure.music.ui.theme.LocalLxColors
+import java.nio.file.Files
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -55,11 +60,28 @@ internal fun KaraokeSettingsRow(
     var testResult by remember { mutableStateOf<String?>(null) }
     var testOk by remember { mutableStateOf<Boolean?>(null) }
     var saving by remember { mutableStateOf(false) }
+    val modelPath = remember(store) { runCatching { store.localAiModelPath() }.getOrNull() }
+    var useLocalAi by remember { mutableStateOf(false) }
+    var autoUploadLocal by remember { mutableStateOf(false) }
+    var modelReady by remember { mutableStateOf(false) }
+    var modelBusy by remember { mutableStateOf(false) }
+    var modelProgressText by remember { mutableStateOf<String?>(null) }
+    var modelActionError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(store) {
         config = withContext(Dispatchers.IO) {
             runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
         }
+        modelReady = withContext(Dispatchers.IO) {
+            modelPath?.let { KaraokeLocalAiRunner.isModelReady(it) } ?: false
+        }
+    }
+
+    val subtitle = when {
+        config.useLocalAiCompute && config.autoUploadLocalStems && config.isConfigured -> "本机 AI + 云端同步"
+        config.useLocalAiCompute -> "本机 AI 模式"
+        config.isConfigured -> "云端 · ${config.serverUrl}"
+        else -> "未配置 · 离线模式"
     }
 
     Row(
@@ -68,9 +90,18 @@ internal fun KaraokeSettingsRow(
             .clickable {
                 address = config.serverUrl
                 token = config.apiToken
+                useLocalAi = config.useLocalAiCompute
+                autoUploadLocal = config.autoUploadLocalStems
                 testResult = null
                 testOk = null
+                modelProgressText = null
+                modelActionError = null
                 open = true
+                scope.launch {
+                    modelReady = withContext(Dispatchers.IO) {
+                        modelPath?.let { KaraokeLocalAiRunner.isModelReady(it) } ?: false
+                    }
+                }
             }
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -78,7 +109,7 @@ internal fun KaraokeSettingsRow(
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text("K 歌服务（可选）", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
             Text(
-                text = if (config.isConfigured) "已配置 · ${config.serverUrl}" else "未配置 · 离线模式",
+                text = subtitle,
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textSecondary,
                 maxLines = 1,
@@ -90,7 +121,15 @@ internal fun KaraokeSettingsRow(
     if (!open) return
 
     val busy = testing || saving
-    val candidate = KaraokeServerConfig(serverUrl = address.trim(), apiToken = token.trim())
+    val trimmedUrl = address.trim()
+    val trimmedToken = token.trim()
+    val candidateConfigured = trimmedUrl.isNotBlank() && trimmedToken.isNotBlank()
+    val candidate = KaraokeServerConfig(
+        serverUrl = trimmedUrl,
+        apiToken = trimmedToken,
+        useLocalAiCompute = useLocalAi,
+        autoUploadLocalStems = useLocalAi && candidateConfigured && autoUploadLocal,
+    )
     AlertDialog(
         onDismissRequest = { if (!busy) open = false },
         title = { Text("K 歌服务（可选）") },
@@ -179,9 +218,10 @@ internal fun KaraokeSettingsRow(
                                 }
                             }
                         },
-                        enabled = candidate.isConfigured && !busy,
+                        enabled = (candidate.isConfigured || candidate.useLocalAiCompute ||
+                            config.isConfigured || config.useLocalAiCompute) && !busy,
                     ) { Text(if (saving) "保存中…" else "保存") }
-                    if (config.isConfigured) {
+                    if (config.isConfigured || config.useLocalAiCompute) {
                         TextButton(
                             onClick = {
                                 if (!busy) {
@@ -192,6 +232,8 @@ internal fun KaraokeSettingsRow(
                                         config = cleared
                                         address = ""
                                         token = ""
+                                        useLocalAi = false
+                                        autoUploadLocal = false
                                         testResult = null
                                         testOk = null
                                         saving = false
@@ -221,6 +263,130 @@ internal fun KaraokeSettingsRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                Text("本机电脑算力（可选）", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    Checkbox(
+                        checked = useLocalAi,
+                        onCheckedChange = { useLocalAi = it },
+                        enabled = !busy,
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(top = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            "优先使用本机电脑算力进行 AI 人声分离",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.textPrimary,
+                        )
+                        Text(
+                            KaraokeLocalAiRunner.hardwareEstimateText(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (modelReady) "模型已就绪（50.3 MB）" else "模型未下载（50 MB）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (modelReady) colors.success else colors.textSecondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (modelReady) {
+                        TextButton(
+                            onClick = {
+                                val path = modelPath
+                                if (path != null && !busy && !modelBusy) {
+                                    modelBusy = true
+                                    modelActionError = null
+                                    modelProgressText = "正在删除模型…"
+                                    scope.launch {
+                                        val removed = withContext(Dispatchers.IO) {
+                                            runCatching { Files.deleteIfExists(path) }.isSuccess
+                                        }
+                                        modelReady = withContext(Dispatchers.IO) {
+                                            KaraokeLocalAiRunner.isModelReady(path)
+                                        }
+                                        modelProgressText = null
+                                        modelBusy = false
+                                        if (!removed) modelActionError = "删除模型失败，请稍后重试"
+                                    }
+                                }
+                            },
+                            enabled = !busy && !modelBusy,
+                        ) { Text("删除模型", color = colors.danger) }
+                    } else {
+                        TextButton(
+                            onClick = {
+                                val path = modelPath
+                                if (path != null && !busy && !modelBusy) {
+                                    modelBusy = true
+                                    modelActionError = null
+                                    modelProgressText = "准备下载模型…"
+                                    scope.launch {
+                                        try {
+                                            KaraokeLocalAiRunner.ensureModelDownloaded(path) { message, fraction ->
+                                                withContext(Dispatchers.Main) {
+                                                    modelProgressText = "$message ${(fraction * 100).roundToInt()}%"
+                                                }
+                                            }
+                                            modelReady = true
+                                            modelProgressText = null
+                                        } catch (cancel: CancellationException) {
+                                            throw cancel
+                                        } catch (error: Throwable) {
+                                            modelReady = false
+                                            modelProgressText = null
+                                            modelActionError = "模型下载失败：${error.message ?: error.javaClass.simpleName}"
+                                        } finally {
+                                            modelBusy = false
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !busy && !modelBusy && modelPath != null,
+                        ) { Text(if (modelBusy) "下载中…" else "立即下载") }
+                    }
+                }
+                modelProgressText?.let { message ->
+                    Text(message, style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
+                }
+                modelActionError?.let { message ->
+                    Text(message, style = MaterialTheme.typography.labelMedium, color = colors.danger)
+                }
+                if (useLocalAi && candidateConfigured) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                        Checkbox(
+                            checked = autoUploadLocal,
+                            onCheckedChange = { autoUploadLocal = it },
+                            enabled = !busy,
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(top = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                "本机算完自动上传伴奏到云端缓存",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                "让手机唱同一首歌时 0 秒秒开",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
                 }
             }
         },

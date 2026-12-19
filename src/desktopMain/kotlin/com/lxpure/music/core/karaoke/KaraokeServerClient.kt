@@ -1,10 +1,17 @@
 package com.lxpure.music.core.karaoke
 
 import com.lxpure.music.core.userapi.desktopSystemProxySelector
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
@@ -42,6 +49,26 @@ private data class LatencyProfileResponse(
     val ok: Boolean = false,
     val profile: LatencyProfile? = null,
 )
+
+@Serializable
+private data class StagingCommitRequest(
+    @SerialName("song_key") val songKey: String = "",
+    @SerialName("duration_sec") val durationSec: Int = 0,
+    val model: String = "pc_mdx_kara2",
+)
+
+@Serializable
+data class StemCheckResponse(
+    val ready: Boolean = false,
+    @SerialName("stem_key") val stemKey: String = "",
+    val urls: Map<String, String> = emptyMap(),
+    val assets: List<String> = emptyList(),
+    val model: String = "",
+    @SerialName("size_bytes") val sizeBytes: Long = 0,
+    @SerialName("updated_at") val updatedAt: Long = 0,
+)
+
+private const val UPLOAD_WAV_CHUNK_FRAMES = 4096
 
 /** Desktop client for `lx-pure-karaoke-server` (Bearer token auth, JSON over HTTP). */
 class KaraokeServerClient(
@@ -173,6 +200,153 @@ class KaraokeServerClient(
             throw error
         }
         targetFile
+    }
+
+    /**
+     * Streams already-separated local stems to the server staging endpoints
+     * (`PUT /api/v1/stems/staging/{stemKey}/{asset}` + `POST .../commit`) so
+     * mobile clients can reuse the cached result. Temp WAV files are removed
+     * in `finally` regardless of success.
+     */
+    suspend fun uploadStemsToServer(
+        config: KaraokeServerConfig,
+        stemKey: String,
+        songKey: String,
+        durationSec: Int,
+        accStereoF32Pcm: Path,
+        vocStereoF32Pcm: Path,
+        pitchJsonFile: Path,
+        model: String = "pc_mdx_kara2",
+        onProgress: suspend (String, Float) -> Unit = { _, _ -> },
+    ): Result<StemCheckResponse> = runCatching {
+        require(config.isConfigured) { "Karaoke 服务未配置" }
+        require(Files.isRegularFile(accStereoF32Pcm)) { "伴奏 PCM 不存在：$accStereoF32Pcm" }
+        require(Files.isRegularFile(vocStereoF32Pcm)) { "人声 PCM 不存在：$vocStereoF32Pcm" }
+        require(Files.isRegularFile(pitchJsonFile)) { "音高轨文件不存在：$pitchJsonFile" }
+        val uploadClient = httpClient.newBuilder()
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .callTimeout(180, TimeUnit.SECONDS)
+            .build()
+        val tempDir = Files.createTempDirectory("karaoke-upload-")
+        val tempAccWav = tempDir.resolve("accompaniment.wav")
+        val tempVocWav = tempDir.resolve("vocals.wav")
+        try {
+            onProgress("编码伴奏轨…", 0.04f)
+            withContext(Dispatchers.IO) { encodeStereoF32ToWav(accStereoF32Pcm, tempAccWav) }
+            onProgress("编码人声轨…", 0.10f)
+            withContext(Dispatchers.IO) { encodeStereoF32ToWav(vocStereoF32Pcm, tempVocWav) }
+            onProgress("上传伴奏轨…", 0.16f)
+            withContext(Dispatchers.IO) {
+                putStagingFile(uploadClient, config, stemKey, "accompaniment", tempAccWav, "application/octet-stream")
+            }
+            onProgress("上传人声轨…", 0.42f)
+            withContext(Dispatchers.IO) {
+                putStagingFile(uploadClient, config, stemKey, "vocals", tempVocWav, "application/octet-stream")
+            }
+            onProgress("上传音高轨…", 0.68f)
+            withContext(Dispatchers.IO) {
+                putStagingFile(uploadClient, config, stemKey, "pitch", pitchJsonFile, "application/json")
+            }
+            onProgress("云端缓存转码发布中…", 0.82f)
+            val commitBody = json.encodeToString(
+                StagingCommitRequest(songKey = songKey, durationSec = durationSec, model = model)
+            ).toRequestBody("application/json; charset=utf-8".toMediaType())
+            val commitRequest = requestBuilder(config, apiUrl(config, "stems", "staging", stemKey, "commit"))
+                .post(commitBody)
+                .build()
+            val responseText = withContext(Dispatchers.IO) {
+                uploadClient.newCall(commitRequest).execute().use { response ->
+                    val text = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException(
+                            "Karaoke 服务请求失败（HTTP ${response.code}）：${text.take(300)}"
+                        )
+                    }
+                    text
+                }
+            }
+            onProgress("云端缓存就绪", 1f)
+            json.decodeFromString<StemCheckResponse>(responseText)
+        } finally {
+            runCatching { Files.deleteIfExists(tempAccWav) }
+            runCatching { Files.deleteIfExists(tempVocWav) }
+            runCatching { Files.deleteIfExists(tempDir) }
+        }
+    }
+
+    private fun putStagingFile(
+        client: OkHttpClient,
+        config: KaraokeServerConfig,
+        stemKey: String,
+        asset: String,
+        file: Path,
+        mediaType: String,
+    ) {
+        val request = requestBuilder(config, apiUrl(config, "stems", "staging", stemKey, asset))
+            .put(file.toFile().asRequestBody(mediaType.toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IllegalStateException(
+                    "Karaoke 服务请求失败（HTTP ${response.code}）：${body.take(300)}"
+                )
+            }
+        }
+    }
+
+    private fun encodeStereoF32ToWav(sourceF32Pcm: Path, targetWav: Path) {
+        val totalFrames = Files.size(sourceF32Pcm) / 8L
+        val dataBytes = totalFrames * 4L
+        targetWav.toAbsolutePath().parent?.let { Files.createDirectories(it) }
+        val inBytes = ByteArray(UPLOAD_WAV_CHUNK_FRAMES * 8)
+        val inBuffer = ByteBuffer.wrap(inBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val outBytes = ByteArray(UPLOAD_WAV_CHUNK_FRAMES * 4)
+        val outBuffer = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
+        FileInputStream(sourceF32Pcm.toFile()).buffered(64 * 1024).use { input ->
+            FileOutputStream(targetWav.toFile()).buffered(64 * 1024).use { output ->
+                val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+                header.put("RIFF".toByteArray(Charsets.US_ASCII))
+                header.putInt((36L + dataBytes).coerceAtMost(0xFFFFFFFFL).toInt())
+                header.put("WAVE".toByteArray(Charsets.US_ASCII))
+                header.put("fmt ".toByteArray(Charsets.US_ASCII))
+                header.putInt(16)
+                header.putShort(1)
+                header.putShort(2)
+                header.putInt(44100)
+                header.putInt(44100 * 4)
+                header.putShort(4)
+                header.putShort(16)
+                header.put("data".toByteArray(Charsets.US_ASCII))
+                header.putInt(dataBytes.coerceAtMost(0xFFFFFFFFL).toInt())
+                output.write(header.array())
+
+                var remainingBytes = totalFrames * 8L
+                while (remainingBytes > 0) {
+                    val want = minOf(remainingBytes, inBytes.size.toLong()).toInt()
+                    var got = 0
+                    while (got < want) {
+                        val n = input.read(inBytes, got, want - got)
+                        if (n < 0) break
+                        got += n
+                    }
+                    if (got < 8) break
+                    val frames = got / 8
+                    inBuffer.clear()
+                    outBuffer.clear()
+                    for (i in 0 until frames) {
+                        val left = inBuffer.float.coerceIn(-1f, 1f)
+                        val right = inBuffer.float.coerceIn(-1f, 1f)
+                        outBuffer.putShort((left * 32767f).roundToInt().toShort())
+                        outBuffer.putShort((right * 32767f).roundToInt().toShort())
+                    }
+                    output.write(outBytes, 0, frames * 4)
+                    remainingBytes -= got.toLong()
+                    if (got < want) break
+                }
+            }
+        }
     }
 
     /** GET /api/v1/records?since=&limit=; returns (server_time, records). */

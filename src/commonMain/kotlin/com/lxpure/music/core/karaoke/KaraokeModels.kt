@@ -19,6 +19,8 @@ import kotlinx.serialization.json.intOrNull
 data class KaraokeServerConfig(
     val serverUrl: String = "",
     val apiToken: String = "",
+    val useLocalAiCompute: Boolean = false,
+    val autoUploadLocalStems: Boolean = false,
 ) {
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && apiToken.isNotBlank()
