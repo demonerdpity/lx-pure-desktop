@@ -604,6 +604,8 @@ fun main(args: Array<String>) {
             var visible by remember {mutableStateOf(true)}
             var windowMinimized by remember {mutableStateOf(false)}
             var windowMenu by remember {mutableStateOf(false)}
+            val playerExpandedState=remember {mutableStateOf(false)}
+            val playerExpanded=playerExpandedState.value
             val tray=remember { SystemTray.isSupported() }
             val chrome=remember {Platform.isWindows()}
             val trayState by session.state.collectAsState()
@@ -688,6 +690,9 @@ fun main(args: Array<String>) {
                     if(chrome && event.type==KeyEventType.KeyDown && event.isAltPressed && event.key==Key.Spacebar) {
                         windowMenu=!windowMenu
                         true
+                    } else if(event.type==KeyEventType.KeyDown && event.key==Key.Escape && playerExpandedState.value) {
+                        playerExpandedState.value=false
+                        true
                     } else false
                 }
             ) {
@@ -715,23 +720,45 @@ fun main(args: Array<String>) {
                         }
                     }
                     LxPureTheme(windowPrefs.theme) {
+                        val currentUiActive by rememberUpdatedState(uiActive)
+                        val currentSearchRequest by rememberUpdatedState(searchRequest)
+                        // 在顶栏常驻与悬浮两种布局间移动 DesktopApp，保留播放与导航状态
+                        val desktopAppContent=remember {
+                            movableContentOf {
+                                DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,
+                                    animationsActive=currentUiActive,searchRequest=currentSearchRequest,
+                                    onExpandedChange={playerExpandedState.value=it},
+                                    externalExpanded=playerExpandedState.value)
+                            }
+                        }
                         Box(Modifier.fillMaxSize()) {
-                            Column(Modifier.fillMaxSize()) {
-                                DesktopTitleBar(appWindow,windowPlacement,windowMenu,{windowMenu=it},closeWindow,
-                                    isDark=LocalLxColors.current.isDark,
-                                    onOpenSearch={searchRequest++},
-                                    onToggleTheme={
-                                        session.setTheme(if(windowPrefs.theme==ThemeMode.LIGHT) ThemeMode.DARK else ThemeMode.LIGHT)
-                                    })
-                                Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,
-                                        animationsActive=uiActive,searchRequest=searchRequest)
+                            if(playerExpanded) {
+                                Box(Modifier.fillMaxSize()) { desktopAppContent() }
+                            } else {
+                                Column(Modifier.fillMaxSize()) {
+                                    DesktopTitleBar(appWindow,windowPlacement,windowMenu,{windowMenu=it},closeWindow,
+                                        isDark=LocalLxColors.current.isDark,
+                                        onToggleTheme={
+                                            session.setTheme(if(windowPrefs.theme==ThemeMode.LIGHT) ThemeMode.DARK else ThemeMode.LIGHT)
+                                        })
+                                    Box(Modifier.weight(1f).fillMaxWidth()) { desktopAppContent() }
+                                }
+                            }
+                            if(playerExpanded) {
+                                Box(Modifier.fillMaxWidth().align(Alignment.TopCenter)) {
+                                    DesktopTitleBar(appWindow,windowPlacement,windowMenu,{windowMenu=it},closeWindow,
+                                        isDark=LocalLxColors.current.isDark || playerExpanded,
+                                        onToggleTheme={
+                                            session.setTheme(if(windowPrefs.theme==ThemeMode.LIGHT) ThemeMode.DARK else ThemeMode.LIGHT)
+                                        },
+                                        overlayTransparent=true)
                                 }
                             }
                             DesktopResizeOverlay(windowPlacement)
                         }
                     }
-                } else DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive)
+                } else DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive,
+                    onExpandedChange={playerExpandedState.value=it},externalExpanded=playerExpandedState.value)
             }
         }
     } finally {
@@ -781,7 +808,8 @@ fun main(args: Array<String>) {
     shortcuts:WindowsHotkeys?, keyPrefs:HotkeyPreferences?,
     sources:com.lxpure.music.core.userapi.DesktopSourceLibrary?,downloads:DesktopDownloads?,
     proofPane:String?=null,proofCloud:LxListPreview?=null,proofSync:LxAutoSync?=null,
-    proofOnDestination:((DesktopDestination)->Unit)?=null,animationsActive:Boolean=true,searchRequest:Int=0) {
+    proofOnDestination:((DesktopDestination)->Unit)?=null,animationsActive:Boolean=true,searchRequest:Int=0,
+    onExpandedChange:((Boolean)->Unit)?=null,externalExpanded:Boolean?=null) {
     val localTracks by session.localSongs.collectAsState()
     val profile by session.settings.collectAsState()
     val preference by session.preferredQuality.collectAsState()
@@ -1088,6 +1116,8 @@ fun main(args: Array<String>) {
         else -> DesktopDestination.Library
     }
     val expanded=player && state.currentTrack!=null
+    LaunchedEffect(expanded) { onExpandedChange?.invoke(expanded) }
+    LaunchedEffect(externalExpanded) { if(externalExpanded==false) player=false }
     if(proofOnDestination!=null) LaunchedEffect(currentDestination) {proofOnDestination(currentDestination)}
     LaunchedEffect(searchRequest) {
         if(searchRequest>0) selectDestination(DesktopDestination.Search)
@@ -1135,6 +1165,7 @@ fun main(args: Array<String>) {
         val lx=LocalLxColors.current
         CompositionLocalProvider(LocalContentColor provides lx.textPrimary,LocalDesktopArtwork provides artwork,
             LocalAnimationsActive provides animationsActive) {
+          Box(Modifier.fillMaxSize()) {
           DesktopNavigationShell(currentDestination,sources!=null,::selectDestination,
               Modifier.onPreviewKeyEvent { key ->
                 if(key.type==KeyEventType.KeyDown && key.isCtrlPressed && key.key==Key.K) {
@@ -1214,32 +1245,7 @@ fun main(args: Array<String>) {
             } else if (sourcesVisible && sources!=null && !expanded) {
                 Box(Modifier.fillMaxSize().padding(24.dp)) { DesktopSourceScreen(sources) {selectDestination(DesktopDestination.Settings)} }
             } else if (expanded) {
-                SharedMobilePlayer(state,session.progress,
-                    isFavorite=state.currentTrack?.id in favorites || state.currentTrack?.id in loved,
-                    preferredQuality=preference,animatedBackground=profile.animatedCover,
-                    showingTranslation=profile.showLyricTranslation,
-                    readySources=if(state.currentTrack?.source==MusicSource.HTTPS)emptyList() else playerSources,
-                    onSource={session.trySource(it)},
-                    onSwap={session.trySource(null)},
-                    onArtist={name->selectDestination(DesktopDestination.Search);searchSeed=name
-                        mobileSearchRequest=PendingSearchRequest(++searchRequestId,name)
-                    },
-                    downloadRecord=downloadRows.firstOrNull { it.trackId==state.currentTrack?.id },
-                    onCollapse={ player=false },
-                    onToggle={ session.toggle() },
-                    onNext={ session.move(true) },onPrevious={ session.move(false) },
-                    onSeek={ session.seek(it) },onRepeat={ session.repeat() },
-                    onFavorite={
-                        state.currentTrack?.let { track ->
-                            if (privateTrack(track) || track.source==MusicSource.SODA) session.toggleLocalFavorite(track.id)
-                            else if (syncHost!=null) syncEdit { syncHost.ledger.setFavorite(track,track.id !in loved) }
-                        }
-                    },onQueue={ queue=true },onSleep={ session.sleep(it) },
-                    onAddToPlaylist={ state.currentTrack?.let { track ->
-                        choosePlaylist=track
-                    } },
-                    onDownload={ download(state.currentTrack) },
-                    onQuality={ if(state.currentTrack?.let(::privateTrack)==true) alert="本机或网络歌单使用原始音质。" else session.selectQuality(it) })
+                Box(Modifier.fillMaxSize())
             } else if(searchVisible && !localSearchOnly) {
                 SearchScreen(mobileCatalogue,profile.searchHistory,state.currentTrack?.id,state.isPlaying,
                     bottomPadding=0.dp,pendingSearchRequest=mobileSearchRequest,
@@ -1458,6 +1464,52 @@ fun main(args: Array<String>) {
                     }
                 }
             }
+          }
+          if(!expanded && state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
+              onExpand={player=true},onTogglePlayPause={session.toggle()},onNext={session.move(true)},
+              onPrevious={session.move(false)},onOpenQueue={queue=true},
+              onSeek={session.seek(it)},
+              volume=profile.gain,
+              onVolumeChange={session.volume(it)},
+              isFavorite=state.currentTrack?.id in favorites || state.currentTrack?.id in loved,
+              onToggleFavorite={
+                  state.currentTrack?.let { track ->
+                      if(privateTrack(track) || track.source==MusicSource.SODA) session.toggleLocalFavorite(track.id)
+                      else if(syncHost!=null) syncEdit { syncHost.ledger.setFavorite(track,track.id !in loved) }
+                  }
+              },
+              onCycleRepeat={session.repeat()},
+              queueCount=state.queue.size)
+          }
+          }
+          if(expanded) {
+              SharedMobilePlayer(state,session.progress,
+                  isFavorite=state.currentTrack?.id in favorites || state.currentTrack?.id in loved,
+                  preferredQuality=preference,animatedBackground=profile.animatedCover,
+                  showingTranslation=profile.showLyricTranslation,
+                  readySources=if(state.currentTrack?.source==MusicSource.HTTPS)emptyList() else playerSources,
+                  onSource={session.trySource(it)},
+                  onSwap={session.trySource(null)},
+                  onArtist={name->selectDestination(DesktopDestination.Search);searchSeed=name
+                      mobileSearchRequest=PendingSearchRequest(++searchRequestId,name)
+                  },
+                  downloadRecord=downloadRows.firstOrNull { it.trackId==state.currentTrack?.id },
+                  onCollapse={ player=false },
+                  onToggle={ session.toggle() },
+                  onNext={ session.move(true) },onPrevious={ session.move(false) },
+                  onSeek={ session.seek(it) },onRepeat={ session.repeat() },
+                  onFavorite={
+                      state.currentTrack?.let { track ->
+                          if (privateTrack(track) || track.source==MusicSource.SODA) session.toggleLocalFavorite(track.id)
+                          else if (syncHost!=null) syncEdit { syncHost.ledger.setFavorite(track,track.id !in loved) }
+                      }
+                  },onQueue={ queue=true },onSleep={ session.sleep(it) },
+                  onAddToPlaylist={ state.currentTrack?.let { track ->
+                      choosePlaylist=track
+                  } },
+                  onDownload={ download(state.currentTrack) },
+                  onQuality={ if(state.currentTrack?.let(::privateTrack)==true) alert="本机或网络歌单使用原始音质。" else session.selectQuality(it) })
+          }
             if(showNetworkImport)DesktopNetworkPlaylistDialog(session,{showNetworkImport=false}) {id,created->
                 showNetworkImport=false
                 networkListId=id
@@ -1685,23 +1737,6 @@ fun main(args: Array<String>) {
             SnackbarHost(snackbar,Modifier.align(Alignment.BottomCenter).widthIn(max=560.dp).padding(12.dp)) {
                 DesktopGlassSnackbar(it)
             }
-          }
-          if(!expanded && state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
-              onExpand={player=true},onTogglePlayPause={session.toggle()},onNext={session.move(true)},
-              onPrevious={session.move(false)},onOpenQueue={queue=true},
-              onSeek={session.seek(it)},
-              volume=profile.gain,
-              onVolumeChange={session.volume(it)},
-              isFavorite=state.currentTrack?.id in favorites || state.currentTrack?.id in loved,
-              onToggleFavorite={
-                  state.currentTrack?.let { track ->
-                      if(privateTrack(track) || track.source==MusicSource.SODA) session.toggleLocalFavorite(track.id)
-                      else if(syncHost!=null) syncEdit { syncHost.ledger.setFavorite(track,track.id !in loved) }
-                  }
-              },
-              onCycleRepeat={session.repeat()},
-              queueCount=state.queue.size)
-          }
           }
         }
     }

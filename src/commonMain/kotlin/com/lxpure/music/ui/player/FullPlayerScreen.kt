@@ -107,14 +107,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -293,7 +296,7 @@ fun FullPlayerScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = if (widePlayer) 4.dp else 12.dp)
+                        .padding(top = if (widePlayer) 34.dp else 12.dp)
                         .heightIn(min = 48.dp)
                 ) {
                     IconButton(
@@ -757,44 +760,52 @@ fun FullPlayerScreen(
                         WidePlayerMode.SPLIT -> Row(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(bottom = 18.dp),
-                            horizontalArrangement = Arrangement.spacedBy(32.dp),
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(48.dp, Alignment.CenterHorizontally),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(
+                            Box(
                                 modifier = Modifier
-                                    .weight(1.02f)
+                                    .weight(0.95f)
                                     .fillMaxHeight(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
+                                contentAlignment = Alignment.Center
                             ) {
-                                BoxWithConstraints(
+                                Column(
                                     modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth(),
-                                    contentAlignment = Alignment.Center
+                                        .widthIn(max = 460.dp)
+                                        .fillMaxSize(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
                                 ) {
-                                    val artSize = minOf(
-                                        maxWidth * 0.80f,
-                                        (maxHeight - 12.dp).coerceAtLeast(120.dp),
-                                        400.dp
-                                    )
-                                    WideArtworkHero(
-                                        track = track,
-                                        palette = state.ambientPalette,
-                                        isPlaying = state.isPlaying,
-                                        size = artSize,
-                                        cornerRadius = 20.dp,
-                                        onClick = { wideMode = WidePlayerMode.COVER }
-                                    )
+                                    BoxWithConstraints(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        val artSize = minOf(
+                                            maxWidth * 0.88f,
+                                            (maxHeight - 16.dp).coerceAtLeast(160.dp),
+                                            410.dp
+                                        )
+                                        WideArtworkHero(
+                                            track = track,
+                                            palette = state.ambientPalette,
+                                            isPlaying = state.isPlaying,
+                                            size = artSize,
+                                            cornerRadius = 20.dp,
+                                            onClick = { wideMode = WidePlayerMode.COVER }
+                                        )
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    transport()
                                 }
-                                transport()
                             }
                             Box(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .padding(end = 12.dp)
+                                    .weight(1.05f)
+                                    .fillMaxHeight(),
+                                contentAlignment = Alignment.CenterStart
                             ) {
                                 ImmersiveLyricsView(
                                     state = state,
@@ -803,7 +814,9 @@ fun FullPlayerScreen(
                                     onSeekTo = onSeek,
                                     onTapEmpty = {},
                                     compact = true,
-                                    modifier = Modifier.fillMaxSize()
+                                    modifier = Modifier
+                                        .widthIn(max = 680.dp)
+                                        .fillMaxSize()
                                 )
                             }
                         }
@@ -873,59 +886,70 @@ fun FullPlayerScreen(
                                 .padding(bottom = 18.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 8.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(46.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    AlbumArtwork(
-                                        url = track.coverUrl,
-                                        contentDescription = track.title,
-                                        size = 46.dp,
-                                        cornerRadius = 10.dp,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = track.title,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = track.artist,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = Color.White.copy(alpha = 0.62f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(46.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    ) {
+                                        AlbumArtwork(
+                                            url = track.coverUrl,
+                                            contentDescription = track.title,
+                                            size = 46.dp,
+                                            cornerRadius = 10.dp,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.widthIn(max = 460.dp)) {
+                                        Text(
+                                            text = track.title,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = track.artist,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = Color.White.copy(alpha = 0.62f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                             Spacer(Modifier.height(4.dp))
-                            ImmersiveLyricsView(
-                                state = state,
-                                activeIdx = activeLyricIndex,
-                                showTranslation = showTranslation,
-                                onSeekTo = onSeek,
-                                onTapEmpty = {},
-                                compact = false,
+                            Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .fillMaxWidth()
-                            )
+                                    .fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                ImmersiveLyricsView(
+                                    state = state,
+                                    activeIdx = activeLyricIndex,
+                                    showTranslation = showTranslation,
+                                    onSeekTo = onSeek,
+                                    onTapEmpty = {},
+                                    compact = false,
+                                    centered = true,
+                                    modifier = Modifier
+                                        .widthIn(max = 780.dp)
+                                        .fillMaxSize()
+                                )
+                            }
                             Spacer(Modifier.height(8.dp))
                             Column(
                                 modifier = Modifier
-                                    .widthIn(max = 640.dp)
+                                    .widthIn(max = 620.dp)
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp)
                             ) {
@@ -1889,7 +1913,8 @@ private fun ImmersiveLyricsView(
     onSeekTo: (Long) -> Unit,
     onTapEmpty: () -> Unit,
     modifier: Modifier = Modifier,
-    compact: Boolean = false
+    compact: Boolean = false,
+    centered: Boolean = false
 ) {
     val lines = state.lyrics.lines
     val listState = rememberLazyListState()
@@ -1939,7 +1964,7 @@ private fun ImmersiveLyricsView(
 
     BoxWithConstraints(modifier = modifier) {
         val viewportHeightPx = with(density) { maxHeight.toPx() }
-        val anchorOffsetPx = -(viewportHeightPx * 0.34f).toInt()
+        val anchorOffsetPx = -(viewportHeightPx * 0.36f).toInt()
 
         LaunchedEffect(activeIdx, anchorOffsetPx, isDragged, userScrollCooldown, animationsActive) {
             if (isDragged || userScrollCooldown) return@LaunchedEffect
@@ -1967,10 +1992,10 @@ private fun ImmersiveLyricsView(
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(
-                top = if (compact) 64.dp else 96.dp,
-                bottom = if (compact) 96.dp else 160.dp
+                top = if (compact) 110.dp else 140.dp,
+                bottom = if (compact) 160.dp else 210.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 14.dp else 18.dp),
+            verticalArrangement = Arrangement.spacedBy(if (centered) 24.dp else 20.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
@@ -1979,8 +2004,8 @@ private fun ImmersiveLyricsView(
                     drawRect(
                         brush = Brush.verticalGradient(
                             0f to Color.Transparent,
-                            0.14f to Color.Black,
-                            0.86f to Color.Black,
+                            0.18f to Color.Black,
+                            0.82f to Color.Black,
                             1f to Color.Transparent
                         ),
                         blendMode = BlendMode.DstIn
@@ -1989,21 +2014,59 @@ private fun ImmersiveLyricsView(
         ) {
             itemsIndexed(lines) { index, line ->
                 val isActive = index == activeIdx
-                val distance = if (activeIdx >= 0) abs(index - activeIdx) else 0
-                val isAdjacent = !isActive && distance <= 1
-                val scale by animateFloatAsState(
-                    targetValue = if (isActive) 1.03f else 1f,
-                    animationSpec = if (animationsActive) spring(stiffness = 380f) else snap(),
-                    label = "lrcScale"
-                )
+                val distance = if (activeIdx >= 0) abs(index - activeIdx) else index
                 val interactionSource = remember { MutableInteractionSource() }
                 val hovered by interactionSource.collectIsHoveredAsState()
+                val scale by animateFloatAsState(
+                    targetValue = if (isActive) 1.04f else 1f,
+                    animationSpec = if (animationsActive) spring(stiffness = 320f, dampingRatio = 0.82f) else snap(),
+                    label = "lrcScale"
+                )
+                val targetAlpha = when {
+                    isActive -> 1.0f
+                    hovered -> 0.90f
+                    distance == 1 -> 0.50f
+                    distance == 2 -> 0.30f
+                    else -> 0.18f
+                }
+                val lineAlpha by animateFloatAsState(
+                    targetValue = targetAlpha,
+                    animationSpec = if (animationsActive) tween(durationMillis = 360) else snap(),
+                    label = "lrcAlpha"
+                )
+                val targetBlur = when {
+                    !animationsActive || isActive || hovered -> 0.dp
+                    distance == 1 -> 0.7.dp
+                    distance == 2 -> 1.6.dp
+                    else -> 2.6.dp
+                }
+                val blurRadius by animateDpAsState(
+                    targetValue = targetBlur,
+                    animationSpec = if (animationsActive) tween(durationMillis = 340) else snap(),
+                    label = "lrcBlur"
+                )
+                val mainSize = when {
+                    isActive -> if (centered) 36.sp else 31.sp
+                    distance == 1 -> if (centered) 25.sp else 23.sp
+                    else -> if (centered) 24.sp else 22.sp
+                }
+                val mainLineHeight = when {
+                    isActive -> if (centered) 48.sp else 42.sp
+                    else -> if (centered) 35.sp else 32.sp
+                }
+                val activeGlow = if (isActive) {
+                    Shadow(
+                        color = Color.White.copy(alpha = 0.28f),
+                        offset = Offset.Zero,
+                        blurRadius = 20f
+                    )
+                } else null
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(14.dp))
                         .background(
-                            if (hovered) Color.White.copy(alpha = if (isActive) 0.10f else 0.07f)
+                            if (hovered) Color.White.copy(alpha = if (isActive) 0.10f else 0.08f)
                             else Color.Transparent
                         )
                         .clickable(
@@ -2013,40 +2076,42 @@ private fun ImmersiveLyricsView(
                             userScrollCooldown = false
                             onSeekTo(line.timeMs)
                         }
-                        .padding(start = 12.dp, end = 14.dp, top = 6.dp, bottom = 6.dp)
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .then(if (blurRadius > 0.1.dp) Modifier.blur(blurRadius) else Modifier)
                         .graphicsLayer {
                             scaleX = scale
                             scaleY = scale
-                            transformOrigin = TransformOrigin(0f, 0.5f)
-                        }
+                            transformOrigin = TransformOrigin(if (centered) 0.5f else 0f, 0.5f)
+                        },
+                    horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start
                 ) {
                     Text(
                         text = line.text,
-                        fontSize = when {
-                            isActive -> if (compact) 24.sp else 28.sp
-                            isAdjacent -> if (compact) 19.sp else 20.sp
-                            else -> if (compact) 17.sp else 18.sp
-                        },
-                        lineHeight = when {
-                            isActive -> if (compact) 34.sp else 40.sp
-                            isAdjacent -> if (compact) 27.sp else 29.sp
-                            else -> if (compact) 24.sp else 26.sp
-                        },
-                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
-                        color = when {
-                            isActive -> Color.White
-                            isAdjacent -> Color.White.copy(alpha = 0.44f)
-                            else -> Color.White.copy(alpha = 0.24f)
-                        }
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            fontSize = mainSize,
+                            lineHeight = mainLineHeight,
+                            fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
+                            letterSpacing = (-0.3).sp,
+                            shadow = activeGlow
+                        ),
+                        color = Color.White.copy(alpha = lineAlpha),
+                        textAlign = if (centered) TextAlign.Center else TextAlign.Start
                     )
                     if (showTranslation && !line.translation.isNullOrBlank()) {
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(6.dp))
                         Text(
                             text = line.translation,
-                            fontSize = if (isActive) 15.sp else 14.sp,
-                            lineHeight = 21.sp,
+                            fontSize = if (isActive) 17.sp else 15.sp,
+                            lineHeight = 24.sp,
                             fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
-                            color = if (isActive) Color.White.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.30f)
+                            color = Color.White.copy(
+                                alpha = when {
+                                    isActive -> 0.80f
+                                    hovered -> 0.72f
+                                    else -> (lineAlpha * 0.75f).coerceAtLeast(0.16f)
+                                }
+                            ),
+                            textAlign = if (centered) TextAlign.Center else TextAlign.Start
                         )
                     }
                 }
