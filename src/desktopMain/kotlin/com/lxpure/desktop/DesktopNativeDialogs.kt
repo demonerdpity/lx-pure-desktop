@@ -20,6 +20,7 @@ internal interface NativeDialogApi:Library {
     fun lx_dialog_pick_folder(owner:Pointer?,title:WString,outBuf:Pointer,outCap:Int):Int
     fun lx_dialog_save_file(owner:Pointer?,title:WString,defaultName:WString,filterName:WString,
         filterSpec:WString,outBuf:Pointer,outCap:Int):Int
+    fun lx_trim_working_set():Int
 }
 
 /** Win11 native COM dialogs and DWM window chrome from lxmedia.dll, with JFileChooser fallback. */
@@ -49,6 +50,10 @@ internal object DesktopNativeDialogs {
             val hwnd=Native.getWindowPointer(frame)
             api?.lx_set_window_chrome(hwnd,if(isDark)1 else 0,if(rounded)1 else 0)
         }
+    }
+
+    fun trimWorkingSet() {
+        runCatching { api?.lx_trim_working_set() }
     }
 
     fun openFiles(owner:Frame?,title:String,filterName:String,filterSpec:String,multiSelect:Boolean=true):List<Path> {

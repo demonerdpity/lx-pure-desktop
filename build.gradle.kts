@@ -39,13 +39,17 @@ compose.desktop {
         mainClass = "com.lxpure.desktop.MainKt"
         jvmArgs += listOf(
             "-Djava.net.useSystemProxies=true",
-            // Keep the game/tray background footprint low and return unused heap promptly.
-            "-Xmx256m",
-            "-XX:+UseG1GC",
-            "-XX:MaxHeapFreeRatio=30",
-            "-XX:MinHeapFreeRatio=15",
-            "-XX:G1PeriodicGCInterval=60000",
-            "-XX:SoftRefLRUPolicyMSPerMB=100"
+            "-Dsun.java2d.d3d=false",
+            "-Dskiko.renderApi=SOFTWARE_FAST",
+            "-Xms16m",
+            "-Xmx160m",
+            "-XX:+UseSerialGC",
+            "-XX:MaxHeapFreeRatio=20",
+            "-XX:MinHeapFreeRatio=10",
+            "-XX:CICompilerCount=2",
+            "-XX:ReservedCodeCacheSize=48m",
+            "-Xss256k",
+            "-XX:SoftRefLRUPolicyMSPerMB=50"
         )
         nativeDistributions {
             targetFormats(TargetFormat.Exe)

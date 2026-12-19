@@ -108,6 +108,71 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
             else -> error("这一平台没有可直接读取的公开榜单。")
         }
 
+    suspend fun getAlbumDetail(track:Track,localCandidates:List<Track> = emptyList()):MobilePlaylistDetail {
+        if(track.isLocal) {
+            val albumKey=normalizeText(track.album)
+            val albumId=track.albumId?.takeIf{it.isNotBlank()}
+            val matches=localCandidates.filter { candidate ->
+                (albumId!=null && candidate.albumId==albumId) ||
+                    (albumKey.isNotEmpty() && normalizeText(candidate.album)==albumKey)
+            }
+            val tracks=(listOf(track)+matches).distinctBy(Track::id)
+            return MobilePlaylistDetail(albumPlaylistMeta(track,tracks),tracks)
+        }
+
+        val wyAlbumId=track.albumId?.trim().orEmpty()
+        val txAlbumMid=track.albumMid?.trim().orEmpty()
+        val direct=when {
+            track.source==MusicSource.WY && wyAlbumId.isNotEmpty() ->
+                suspendRunCatching{netEase.getAlbumDetail(wyAlbumId)}.getOrNull()
+            track.source==MusicSource.TX && txAlbumMid.isNotEmpty() ->
+                suspendRunCatching{qq.getAlbumDetail(txAlbumMid)}.getOrNull()
+            else -> null
+        }
+        if(direct!=null && direct.tracks.isNotEmpty())return direct
+
+        val primaryArtist=ArtistParser.extractArtists(track).firstOrNull().orEmpty()
+        val query="${track.album} $primaryArtist".trim()
+        val candidates=suspendRunCatching{searchAggregated(query,limitPerPlatform=15)}.getOrDefault(emptyList())
+        val albumKey=normalizeText(track.album)
+        val artistKeys=ArtistParser.extractArtists(track).map{it.lowercase()}.toSet()
+        fun exactAlbum(candidate:Track):Boolean =
+            (!track.albumId.isNullOrBlank() && candidate.albumId==track.albumId) ||
+                (!track.albumMid.isNullOrBlank() && candidate.albumMid==track.albumMid) ||
+                (albumKey.isNotEmpty() && normalizeText(candidate.album)==albumKey)
+        fun keywordMatch(candidate:Track):Boolean {
+            val candidateAlbum=normalizeText(candidate.album)
+            val albumMatch=albumKey.isNotEmpty() && candidateAlbum.isNotEmpty() &&
+                (candidateAlbum.contains(albumKey) || albumKey.contains(candidateAlbum))
+            val candidateArtists=ArtistParser.extractArtists(candidate).map{it.lowercase()}
+            val artistMatch=artistKeys.any{key->key in candidateArtists || candidate.artist.lowercase().contains(key)}
+            return albumMatch || artistMatch
+        }
+        var picked=candidates.filter(::exactAlbum)
+        if(picked.size<2)picked=(picked+candidates.filter(::keywordMatch)).distinctBy(Track::id)
+        val tracks=(listOf(track)+picked).distinctBy(Track::id)
+        return MobilePlaylistDetail(albumPlaylistMeta(track,tracks),tracks)
+    }
+
+    private fun albumPlaylistMeta(track:Track,tracks:List<Track>):OnlinePlaylist {
+        val coverUrl=tracks.firstNotNullOfOrNull{it.coverUrl?.takeIf(String::isNotBlank)}?:track.coverUrl.orEmpty()
+        val id=when(track.source) {
+            MusicSource.WY -> track.albumId?.takeIf{it.isNotBlank()}?:track.id
+            MusicSource.TX -> track.albumMid?.takeIf{it.isNotBlank()}?:track.id
+            else -> track.album.trim().ifBlank{track.id}
+        }
+        return OnlinePlaylist(
+            id=id,
+            name=track.album.trim().ifBlank{"未知专辑"},
+            coverUrl=coverUrl,
+            author=ArtistParser.extractArtists(track).joinToString(" / ").ifBlank{track.artist},
+            playCount="",
+            description="",
+            trackCount=tracks.size,
+            source=track.source
+        )
+    }
+
     suspend fun searchSinglePlatform(source:MusicSource,query:String,page:Int,limit:Int):List<Track> =
         when(source) {
             MusicSource.WY -> netEase.search(query,page,limit)

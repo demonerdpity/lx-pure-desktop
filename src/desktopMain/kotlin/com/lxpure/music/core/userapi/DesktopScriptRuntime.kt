@@ -125,6 +125,10 @@ internal class DesktopScriptRuntime(
         }
     }
 
+    fun releaseIdle() {
+        if(owner.isInitialized()) runCatching { owner.value.execute(::dropHeld) }
+    }
+
     private val api: NativeScriptApi by lazy {
         val library = System.mapLibraryName("lxsandbox")
         val packaged = System.getProperty("compose.application.resources.dir")?.let { Path.of(it).resolve(library) }
@@ -198,7 +202,7 @@ internal class DesktopScriptRuntime(
                 val result=active.session.action()
                 check(!ended.get() && epoch.get()==requestedEpoch)
                 if(!active.session.canRetain)dropHeld()
-                else expiry=owner.value.schedule({dropHeld()},90,java.util.concurrent.TimeUnit.SECONDS)
+                else expiry=owner.value.schedule({dropHeld()},25,java.util.concurrent.TimeUnit.SECONDS)
                 result
             } catch(error:Throwable) {
                 dropHeld()
@@ -370,6 +374,7 @@ internal data class ScriptCandidate(val source: DesktopScript, val track: Track,
 internal class DesktopSourceFallback(private val runtime: DesktopScriptRuntime) {
     fun invalidateReady()=runtime.invalidateReady()
     fun closeReady()=runtime.closeReady()
+    fun releaseIdle()=runtime.releaseIdle()
     suspend fun <T : Any> firstPlayable(
         track: Track, preferred: AudioQuality, ordered: List<DesktopScript>, allowAlternates: Boolean = true,
         preferredSourceId:String? = null, discoverAlternates: suspend (Set<String>)->List<Track> = {emptyList()},

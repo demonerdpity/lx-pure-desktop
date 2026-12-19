@@ -302,3 +302,7 @@ LX_MEDIA int lx_dialog_save_file(void* ownerHwnd,const wchar_t* title,const wcha
     if(shell_item_path(result.p,path)!=0)return -1;
     return write_output(path,outBuf,outCap)?1:-1;
 }
+
+extern "C" __declspec(dllexport) int lx_trim_working_set() {
+    return SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1) ? 1 : 0;
+}

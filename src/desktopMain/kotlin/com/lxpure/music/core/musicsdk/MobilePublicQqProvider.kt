@@ -58,6 +58,66 @@ internal class MobilePublicQqProvider(private val transport:MobilePublicTranspor
         return parseQqLyricJson(transport.read(url))
     }
 
+    suspend fun getAlbumDetail(albumMid:String):MobilePlaylistDetail? {
+        val mid=albumMid.trim().takeIf{it.matches(Regex("[A-Za-z0-9]{1,32}"))}?:return null
+        val url="https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg".toHttpUrl().newBuilder()
+            .addQueryParameter("albummid",mid).addQueryParameter("format","json").build().toString()
+        val text=transport.read(url)?:return null
+        val root=runCatching{json.parseToJsonElement(text).asJsonObjectOrNull()}.getOrNull()?:return null
+        if(root["code"].asIntOrNull()!=0)return null
+        val data=root["data"].asJsonObjectOrNull()?:return null
+        val name=FormatUtils.decodeHtml((data["name"]?:data["albumname"]).asStringOrNull())
+            .takeIf{it.isNotBlank()}?:return null
+        val coverUrl="https://y.gtimg.cn/music/photo_new/T002R300x300M000$mid.jpg"
+        val tracks=data["list"].asJsonArrayOrNull().orEmpty().mapNotNull { element ->
+            val item=element.asJsonObjectOrNull()?:return@mapNotNull null
+            val songmid=item["songmid"].asNonBlankStringOrNull()?:return@mapNotNull null
+            val title=FormatUtils.decodeHtml(item["songname"].asNonBlankStringOrNull()?:item["name"].asNonBlankStringOrNull())
+                .trim().takeIf{it.isNotEmpty()}?:return@mapNotNull null
+            val artistList=item["singer"].asJsonArrayOrNull().orEmpty().mapNotNull { singer ->
+                singer.asJsonObjectOrNull()?.get("name").asNonBlankStringOrNull()
+                    ?.let{FormatUtils.decodeHtml(it).trim()}?.takeIf{it.isNotEmpty()}
+            }
+            val artist=artistList.joinToString(" / ").ifBlank {
+                FormatUtils.decodeHtml(item["singername"].asNonBlankStringOrNull()).trim().ifBlank { "未知歌手" }
+            }
+            val songAlbumMid=item["albummid"].asNonBlankStringOrNull()?:mid
+            val songAlbumName=FormatUtils.decodeHtml(item["albumname"].asNonBlankStringOrNull()).trim().ifBlank { name }
+            val qualities=mutableListOf<QualityInfo>()
+            val s128=item["size128"].asLongOrNull()?:0L
+            val s320=item["size320"].asLongOrNull()?:0L
+            val sFlac=item["sizeflac"].asLongOrNull()?:0L
+            val sHires=item["sizehires"].asLongOrNull()?:0L
+            if(s128>0L)qualities.add(QualityInfo("128k",FormatUtils.formatSize(s128)))
+            if(s320>0L)qualities.add(QualityInfo("320k",FormatUtils.formatSize(s320)))
+            if(sFlac>0L)qualities.add(QualityInfo("flac",FormatUtils.formatSize(sFlac)))
+            if(sHires>0L)qualities.add(QualityInfo("flac24bit",FormatUtils.formatSize(sHires)))
+            if(qualities.isEmpty())qualities.add(QualityInfo("128k"))
+            Track(
+                id="tx_$songmid",
+                title=title,
+                artist=artist,
+                album=songAlbumName,
+                source=MusicSource.TX,
+                songmid=songmid,
+                durationMs=(item["interval"].asLongOrNull()?:0L)*1000L,
+                coverUrl=coverUrl,
+                albumId=songAlbumMid,
+                albumMid=songAlbumMid,
+                strMediaMid=item["strMediaMid"].asNonBlankStringOrNull()?:item["media_mid"].asNonBlankStringOrNull()?:songmid,
+                songId=item["songid"].asStringOrNull(),
+                qualities=qualities,
+                artistNames=artistList
+            )
+        }.distinctBy(Track::id)
+        val playlist=OnlinePlaylist(id=mid,name=name,coverUrl=coverUrl,
+            author=FormatUtils.decodeHtml(data["singername"].asStringOrNull()),
+            playCount="",
+            description=FormatUtils.decodeHtml(data["desc"].asStringOrNull()),
+            trackCount=tracks.size,source=MusicSource.TX)
+        return MobilePlaylistDetail(playlist,tracks)
+    }
+
     internal fun parseQqLyricJson(body:String?):ParsedLyrics {
         if(body.isNullOrBlank())return ParsedLyrics()
         return runCatching {

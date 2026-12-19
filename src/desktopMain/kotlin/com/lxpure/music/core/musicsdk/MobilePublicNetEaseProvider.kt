@@ -55,6 +55,30 @@ internal class MobilePublicNetEaseProvider(private val transport:MobilePublicTra
         return MobilePlaylistDetail(playlist.copy(trackCount=tracks.size),tracks)
     }
 
+    suspend fun getAlbumDetail(albumId:String):MobilePlaylistDetail? {
+        val id=albumId.trim().takeIf{it.matches(Regex("[0-9]+"))}?:return null
+        val root=read("/api/album/$id",emptyList())
+        val album=root["album"].asJsonObjectOrNull()?:return null
+        val name=FormatUtils.decodeHtml(album["name"].asStringOrNull()).takeIf{it.isNotBlank()}?:return null
+        val tracks=root["songs"].asJsonArrayOrNull().orEmpty()
+            .mapNotNull{it.asJsonObjectOrNull()?.let{song->parseSongObj(normalizeSongKeys(song),song["privilege"].asJsonObjectOrNull())}}
+            .distinctBy(Track::id)
+        val playlist=OnlinePlaylist(id=id,name=name,
+            coverUrl=album["picUrl"].asStringOrNull().orEmpty().replace("http://","https://"),
+            author=album["artist"].asJsonObjectOrNull()?.get("name").asStringOrNull().orEmpty(),
+            playCount="",
+            description=FormatUtils.decodeHtml(album["description"].asStringOrNull()),
+            trackCount=tracks.size,source=MusicSource.WY)
+        return MobilePlaylistDetail(playlist,tracks)
+    }
+
+    private fun normalizeSongKeys(item:JsonObject):JsonObject {
+        val original=item.toMutableMap()
+        listOf("ar" to "artists","al" to "album","dt" to "duration","l" to "lMusic","h" to "hMusic")
+            .forEach{(mobile,web)->if(mobile !in original)item[web]?.let{original[mobile]=it}}
+        return JsonObject(original)
+    }
+
     private fun playlistMeta(item:JsonObject):OnlinePlaylist? {
         val id=item["id"].asStringOrNull()?.takeIf(::validId)?:return null
         return OnlinePlaylist(id,name=item["name"].asStringOrNull().orEmpty(),
@@ -68,10 +92,7 @@ internal class MobilePublicNetEaseProvider(private val transport:MobilePublicTra
     private fun parsePublicSong(item:JsonObject):Track? {
         if(item["id"].asStringOrNull()?.let(::validId)!=true)return null
         // Public web JSON spells the same metadata differently from Android's EAPI response.
-        val original=item.toMutableMap()
-        listOf("ar" to "artists","al" to "album","dt" to "duration","l" to "lMusic","h" to "hMusic")
-            .forEach{(mobile,web)->if(mobile !in original)item[web]?.let{original[mobile]=it}}
-        return parseSongObj(JsonObject(original),item["privilege"].asJsonObjectOrNull())
+        return parseSongObj(normalizeSongKeys(item),item["privilege"].asJsonObjectOrNull())
     }
 
     private suspend fun read(path:String,params:List<Pair<String,String>>):JsonObject {

@@ -129,7 +129,7 @@ LX_EXPORT lx_q* lxq_open(const char *preload,const char *meta,const char *script
     q->deadline=millisecond()+10000;
     q->rt=JS_NewRuntime();
     if(!q->rt) { lxq_close(q);return NULL; }
-    JS_SetMemoryLimit(q->rt,64*1024*1024);
+    JS_SetMemoryLimit(q->rt,32*1024*1024);
     JS_SetMaxStackSize(q->rt,2*1024*1024);
     JS_SetInterruptHandler(q->rt,interrupted,q);
     // No filesystem, workers or network modules are loaded. All I/O must go through the explicit bridge.

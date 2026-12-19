@@ -31,6 +31,9 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
             "c.y.qq.com" -> body==null && when(endpoint.encodedPath) {
                 "/soso/fcgi-bin/client_search_cp" -> endpoint.queryParameterNames==setOf("w","format","p","n")
                 "/lyric/fcgi-bin/fcg_query_lyric_new.fcg" -> endpoint.queryParameterNames==setOf("songmid","format","nobase64")
+                "/v8/fcg-bin/fcg_v8_album_info_cp.fcg" ->
+                    endpoint.queryParameterNames.isNotEmpty() &&
+                        endpoint.queryParameterNames.all { it in setOf("albummid","format","g_tk","loginUin","hostUin","inCharset","outCharset") }
                 else -> false
             }
             "search.kuwo.cn" -> endpoint.encodedPath=="/r.s" && body==null &&
@@ -45,7 +48,7 @@ internal class MobilePublicTransport(private val fixture:(suspend(String,String?
                 "/api/search/get" -> endpoint.queryParameterNames==setOf("s","type","limit","offset","total")
                 "/api/playlist/list" -> endpoint.queryParameterNames==setOf("cat","order","limit","offset","total")
                 "/api/playlist/detail" -> endpoint.queryParameterNames==setOf("id")
-                else -> false
+                else -> endpoint.query==null && endpoint.encodedPath.matches(Regex("/api/album/[0-9]+"))
             }
             "beta-luna.douyin.com" -> when(endpoint.encodedPath) {
                 "/luna/discover/mix" -> body!=null && endpoint.query==null

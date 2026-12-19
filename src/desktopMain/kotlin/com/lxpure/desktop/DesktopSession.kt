@@ -204,6 +204,10 @@ internal class DesktopSession(
         scope.launch { guard.withLock {invalidateGaplessLocked()} }
     }
 
+    fun trimBackgroundMemory() {
+        fallback.releaseIdle()
+    }
+
     private fun considerGaplessLocked() {
         val s=_state.value
         val progress=_progress.value

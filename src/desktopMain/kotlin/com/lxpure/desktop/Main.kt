@@ -601,6 +601,16 @@ fun main(args: Array<String>) {
     if(bench==null) session.applyStartupPlayback()
     try {
         application {
+            val artworkCache=remember(host) {
+                DesktopArtworkCache(
+                    allowedHostsProvider={ sources?.sources?.value.orEmpty().filter{it.enabled}.flatMap{it.hosts}.toSet()+defaultDesktopArtworkHosts },
+                    publicDomains=defaultDesktopArtworkHosts,
+                    publicTransport=runCatching { host?.publicArtworkTransport }.getOrNull(),
+                    localFileProvider={ id ->
+                        session.localSongs.value.firstOrNull { it.id==id }?.localUri
+                            ?.let { runCatching { Path.of(it) }.getOrNull() }
+                    })
+            }
             var visible by remember {mutableStateOf(true)}
             var windowMinimized by remember {mutableStateOf(false)}
             var windowMenu by remember {mutableStateOf(false)}
@@ -632,7 +642,22 @@ fun main(args: Array<String>) {
                 visible=true
             }
             val uiActive=visible && !windowMinimized
-            LaunchedEffect(uiActive) { session.setUiVisible(uiActive) }
+            LaunchedEffect(uiActive) {
+                session.setUiVisible(uiActive)
+                host?.sync?.foreground(uiActive)
+            }
+            LaunchedEffect(visible) {
+                if(!visible) {
+                    delay(3_000L)
+                    artworkCache.clearCache()
+                    session.trimBackgroundMemory()
+                    withContext(Dispatchers.IO) {
+                        System.gc()
+                        delay(300L)
+                        DesktopNativeDialogs.trimWorkingSet()
+                    }
+                }
+            }
             if (bench!=null) LaunchedEffect(Unit) {
                 val marker=bench.second
                 try {
@@ -728,7 +753,7 @@ fun main(args: Array<String>) {
                                 DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,
                                     animationsActive=currentUiActive,searchRequest=currentSearchRequest,
                                     onExpandedChange={playerExpandedState.value=it},
-                                    externalExpanded=playerExpandedState.value)
+                                    externalExpanded=playerExpandedState.value,artworkCache=artworkCache)
                             }
                         }
                         Box(Modifier.fillMaxSize()) {
@@ -758,7 +783,8 @@ fun main(args: Array<String>) {
                         }
                     }
                 } else DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive,
-                    onExpandedChange={playerExpandedState.value=it},externalExpanded=playerExpandedState.value)
+                    onExpandedChange={playerExpandedState.value=it},externalExpanded=playerExpandedState.value,
+                    artworkCache=artworkCache)
             }
         }
     } finally {
@@ -781,7 +807,8 @@ fun main(args: Array<String>) {
     onAddToPlaylist: ()->Unit = {}, onDownload: ()->Unit = {}, onQueue: ()->Unit = {},
     onQuality: (AudioQuality)->Unit = {}, onSleep: (Int?)->Unit = {},
     readySources: List<UserApiSource> = emptyList(),
-    onSource:(String)->Unit = {}, onSwap:()->Unit = {}, onArtist:(String)->Unit = {}
+    onSource:(String)->Unit = {}, onSwap:()->Unit = {}, onArtist:(String)->Unit = {},
+    onAlbum:(Track)->Unit = {}
 ) {
     FullPlayerScreen(state=state,progressFlow=progress,isFavorite=isFavorite,downloadRecord=downloadRecord,
         preferredQuality=preferredQuality,fluidAmbientEnabled=animatedBackground,
@@ -789,7 +816,8 @@ fun main(args: Array<String>) {
         onNext=onNext,onPrevious=onPrevious,onSeek=onSeek,onCycleRepeat=onRepeat,
         onToggleFavorite={onFavorite()},onAddToPlaylist={onAddToPlaylist()},onDownload={onDownload()},
         onOpenQueue=onQueue,onSelectQuality=onQuality,onSetSleepTimer=onSleep,
-        readySources=readySources,onSelectSource=onSource,onSwitchAlternateSource=onSwap,onArtistClick=onArtist)
+        readySources=readySources,onSelectSource=onSource,onSwitchAlternateSource=onSwap,
+        onArtistClick=onArtist,onAlbumClick=onAlbum)
 }
 
 @Composable internal fun DesktopBackupSummary(proposal:LxBackupPreview) {
@@ -803,13 +831,19 @@ fun main(args: Array<String>) {
     }
 }
 
+private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-luna.douyinpic.com","p6-luna.douyinpic.com",
+    "p1.music.126.net","p2.music.126.net","p3.music.126.net","p4.music.126.net",
+    "img1.kuwo.cn","img2.kuwo.cn","img3.kuwo.cn","img4.kuwo.cn","kwimg1.kuwo.cn","kwimg2.kuwo.cn",
+    "kwimg3.kuwo.cn","kwimg4.kuwo.cn")
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun DesktopApp(session: DesktopSession, syncHost:DesktopSyncHost?,
     shortcuts:WindowsHotkeys?, keyPrefs:HotkeyPreferences?,
     sources:com.lxpure.music.core.userapi.DesktopSourceLibrary?,downloads:DesktopDownloads?,
     proofPane:String?=null,proofCloud:LxListPreview?=null,proofSync:LxAutoSync?=null,
     proofOnDestination:((DesktopDestination)->Unit)?=null,animationsActive:Boolean=true,searchRequest:Int=0,
-    onExpandedChange:((Boolean)->Unit)?=null,externalExpanded:Boolean?=null) {
+    onExpandedChange:((Boolean)->Unit)?=null,externalExpanded:Boolean?=null,
+    artworkCache:DesktopArtworkCache?=null) {
     val localTracks by session.localSongs.collectAsState()
     val profile by session.settings.collectAsState()
     val preference by session.preferredQuality.collectAsState()
@@ -848,6 +882,7 @@ fun main(args: Array<String>) {
     var mobileDiscovery by remember { mutableStateOf(DiscoverSessionState()) }
     var mobilePlaylist by remember { mutableStateOf<OnlinePlaylist?>(null) }
     var mobileLeaderboard by remember { mutableStateOf<LeaderboardItem?>(null) }
+    var activeAlbumTrack by remember { mutableStateOf<Track?>(null) }
     var shareVisible by remember {mutableStateOf(false)}
     var mobileSaving by remember { mutableStateOf(false) }
     var localListId by remember {mutableStateOf<String?>(null)}
@@ -861,7 +896,7 @@ fun main(args: Array<String>) {
     var localSearchOnly by remember { mutableStateOf(false) }
     var mobileSearchRequest by remember { mutableStateOf<PendingSearchRequest?>(null) }
     var searchRequestId by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(searchSeed) {
+    LaunchedEffect(Unit) {
         if(searchSeed.isNotBlank() && !localSearchOnly)mobileSearchRequest=PendingSearchRequest(++searchRequestId,searchSeed)
     }
     var scanning by remember { mutableStateOf(false) }
@@ -913,14 +948,16 @@ fun main(args: Array<String>) {
             runCatching{track.localUri?.let{track.id to Path.of(it)}}.getOrNull()
         }.toMap()
     }
-    val artwork=remember(sourcesState,localArtworkPaths) {
-        val official=if(proofPane==null)setOf("y.gtimg.cn","qpic.y.qq.com","p3-luna.douyinpic.com","p6-luna.douyinpic.com",
-            "p1.music.126.net","p2.music.126.net","p3.music.126.net","p4.music.126.net",
-            "img1.kuwo.cn","img2.kuwo.cn","img3.kuwo.cn","img4.kuwo.cn","kwimg1.kuwo.cn","kwimg2.kuwo.cn",
-            "kwimg3.kuwo.cn","kwimg4.kuwo.cn") else emptySet()
-        DesktopArtworkCache(sourcesState.filter{it.enabled}.flatMap{it.hosts}.toSet()+official,
-            official,runCatching{syncHost?.publicArtworkTransport}.getOrNull(),localFile=localArtworkPaths::get)
+    val localArtworkPathsState=rememberUpdatedState(localArtworkPaths)
+    val defaultArtwork=remember(syncHost) {
+        val official=if(proofPane==null)defaultDesktopArtworkHosts else emptySet()
+        DesktopArtworkCache(
+            allowedHostsProvider={ activeSources.value.filter{it.enabled}.flatMap{it.hosts}.toSet()+official },
+            publicDomains=official,
+            publicTransport=runCatching{syncHost?.publicArtworkTransport}.getOrNull(),
+            localFileProvider={ localArtworkPathsState.value[it] })
     }
+    val artwork=artworkCache?:defaultArtwork
     LaunchedEffect(state.currentTrack?.id,state.currentTrack?.coverUrl) {
         val coverUrl=state.currentTrack?.coverUrl
         if(coverUrl.isNullOrBlank()) {
@@ -1071,12 +1108,18 @@ fun main(args: Array<String>) {
     }
     fun selectDestination(destination:DesktopDestination) {
         clearMobileDetails()
+        activeAlbumTrack=null
         player=false;localSearchOnly=false;mobileSearchRequest=null;localListId=null;networkListId=null;requestedList=null;collection=null;filter=""
         settings=destination==DesktopDestination.Settings
         sourcesVisible=destination==DesktopDestination.Sources
         discoveryVisible=destination==DesktopDestination.Discover
         searchVisible=destination==DesktopDestination.Search
         if(searchVisible)searchSeed=""
+    }
+    fun openAlbumDetail(track:Track) {
+        player=false
+        onExpandedChange?.invoke(false)
+        activeAlbumTrack=track
     }
     fun openQueueSource(source:PlaybackQueueSource) {
         val target=source.resolveDesktopOrigin(userLists.map{it.id}.toSet(),
@@ -1183,7 +1226,36 @@ fun main(args: Array<String>) {
           Box(Modifier.weight(1f).fillMaxWidth().background(lx.background)) {
             val discoveryPlaylist=mobilePlaylist
             val discoveryBoard=mobileLeaderboard
-            if(!expanded && (discoveryPlaylist!=null || discoveryBoard!=null)) {
+            val albumTrack=activeAlbumTrack
+            if(albumTrack!=null && !expanded) {
+                val albumTitle=albumTrack.album.trim().ifBlank { "未知专辑" }
+                OnlinePlaylistDetailScreen(
+                    loadKey="album:${albumTrack.id}:${albumTrack.albumId.orEmpty()}:${albumTrack.albumMid.orEmpty()}",
+                    title=albumTitle,
+                    coverUrl=albumTrack.coverUrl,
+                    loadDetail={suspendRunCatching {
+                        mobileCatalogue.getAlbumDetail(albumTrack,localTracks+localFavorites+profile.recent)
+                    }},
+                    currentTrackId=state.currentTrack?.id,isPlaying=state.isPlaying,bottomPadding=0.dp,
+                    onBack={activeAlbumTrack=null},
+                    onPlayTracks={rows,index->
+                        session.playRows(rows,index,PlaybackQueueSource(QueueSourceType.ONLINE_PLAYLIST,albumTitle))
+                        player=true
+                    },
+                    onSaveToLibrary={detail,markSaved->
+                        if(!mobileSaving) {
+                            mobileSaving=true
+                            pending.launch {
+                                val saved=suspendRunCatching {persistMobilePlaylist(detail)}
+                                mobileSaving=false
+                                saved.onSuccess {markSaved(true)}
+                                    .onFailure {alert=it.message?:"未收藏专辑，现有音乐库未修改。"}
+                            }
+                        }
+                    },
+                    onTrackMore={trackMenu=null to it}
+                )
+            } else if(!expanded && (discoveryPlaylist!=null || discoveryBoard!=null)) {
                 OnlinePlaylistDetailScreen(
                     loadKey=discoveryPlaylist?.let { "list:"+it.id }?:("board:"+discoveryBoard?.id),
                     title=discoveryPlaylist?.name?:discoveryBoard?.name.orEmpty(),
@@ -1493,6 +1565,7 @@ fun main(args: Array<String>) {
                   onArtist={name->selectDestination(DesktopDestination.Search);searchSeed=name
                       mobileSearchRequest=PendingSearchRequest(++searchRequestId,name)
                   },
+                  onAlbum={track->openAlbumDetail(track)},
                   downloadRecord=downloadRows.firstOrNull { it.trackId==state.currentTrack?.id },
                   onCollapse={ player=false },
                   onToggle={ session.toggle() },
