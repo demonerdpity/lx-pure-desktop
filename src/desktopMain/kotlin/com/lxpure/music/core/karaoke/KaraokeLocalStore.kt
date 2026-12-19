@@ -1,0 +1,169 @@
+package com.lxpure.music.core.karaoke
+
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.util.Comparator
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+/** Persists karaoke server config, local record history, latency profiles and stem caches. */
+class KaraokeLocalStore(private val rootDir: Path) {
+    private val json = Json {
+        prettyPrint = true
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private val configFile: Path get() = rootDir.resolve("karaoke-config.json")
+    private val recordsFile: Path get() = rootDir.resolve("karaoke-records.json")
+    private val latencyFile: Path get() = rootDir.resolve("karaoke-latency.json")
+
+    private inline fun <reified T> readJsonOrNull(file: Path): T? {
+        if (!Files.isRegularFile(file)) return null
+        return try {
+            json.decodeFromString<T>(Files.readString(file))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeJson(file: Path, content: String) {
+        file.toAbsolutePath().parent?.let { Files.createDirectories(it) }
+        Files.writeString(
+            file,
+            content,
+            StandardCharsets.UTF_8,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.TRUNCATE_EXISTING,
+            StandardOpenOption.WRITE,
+        )
+    }
+
+    fun loadConfig(): KaraokeServerConfig =
+        readJsonOrNull<KaraokeServerConfig>(configFile) ?: KaraokeServerConfig()
+
+    fun saveConfig(config: KaraokeServerConfig) {
+        writeJson(configFile, json.encodeToString(config))
+    }
+
+    private fun loadRecordsInternal(): List<KaraokeRecord> =
+        readJsonOrNull<List<KaraokeRecord>>(recordsFile).orEmpty()
+
+    private fun writeRecords(records: List<KaraokeRecord>) {
+        writeJson(recordsFile, json.encodeToString(records))
+    }
+
+    fun listRecords(songKey: String? = null): List<KaraokeRecord> =
+        loadRecordsInternal()
+            .filter { !it.deleted && (songKey == null || it.songKey == songKey) }
+            .sortedByDescending { it.sungAt }
+
+    fun saveRecord(record: KaraokeRecord) {
+        val existing = loadRecordsInternal()
+        val previous = existing.firstOrNull { it.recordId == record.recordId }
+        val updated = existing.filterNot { it.recordId == record.recordId } + record
+        writeRecords(updated)
+        val oldAudio = previous?.localAudioPath
+        if (!oldAudio.isNullOrBlank() && oldAudio != record.localAudioPath) {
+            cleanupAudioIfUnreferenced(oldAudio, updated)
+        }
+    }
+
+    fun deleteRecord(recordId: String) {
+        val existing = loadRecordsInternal()
+        val target = existing.firstOrNull { it.recordId == recordId } ?: return
+        val tombstone = target.copy(
+            deleted = true,
+            updatedAt = maxOf(System.currentTimeMillis(), target.updatedAt + 1L),
+            localAudioPath = null,
+        )
+        val updated = existing.map { if (it.recordId == recordId) tombstone else it }
+        writeRecords(updated)
+        cleanupAudioIfUnreferenced(target.localAudioPath, updated)
+    }
+
+    private fun cleanupAudioIfUnreferenced(path: String?, records: List<KaraokeRecord>) {
+        if (path.isNullOrBlank()) return
+        if (records.any { !it.deleted && it.localAudioPath == path }) return
+        runCatching { Files.deleteIfExists(Path.of(path)) }
+    }
+
+    private fun loadLatencyProfilesInternal(): List<LatencyProfile> =
+        readJsonOrNull<List<LatencyProfile>>(latencyFile).orEmpty()
+
+    fun listLatencyProfiles(): List<LatencyProfile> = loadLatencyProfilesInternal()
+
+    fun getLatency(profileKey: String): LatencyProfile? =
+        loadLatencyProfilesInternal().firstOrNull { it.profileKey == profileKey }
+
+    fun saveLatency(profile: LatencyProfile) {
+        val updated = loadLatencyProfilesInternal()
+            .filterNot { it.profileKey == profile.profileKey } + profile
+        writeJson(latencyFile, json.encodeToString(updated))
+    }
+
+    fun worksDir(): Path = ensureDir(rootDir.resolve("karaoke-works"))
+
+    fun stemsCacheDir(stemKey: String): Path =
+        ensureDir(rootDir.resolve("stems-cache").resolve(sanitizeKey(stemKey)))
+
+    fun clearStemsCache() {
+        deleteRecursively(rootDir.resolve("stems-cache"))
+    }
+
+    fun deleteStemCache(stemKey: String) {
+        deleteRecursively(rootDir.resolve("stems-cache").resolve(sanitizeKey(stemKey)))
+    }
+
+    /** Deletes least-recently-modified cached stems until total size fits [maxTotalBytes]. */
+    fun pruneStemsCache(maxTotalBytes: Long, keepStemKeys: Set<String> = emptySet()): Long {
+        val cacheRoot = rootDir.resolve("stems-cache")
+        if (!Files.isDirectory(cacheRoot)) return 0L
+        data class CacheEntry(val dir: Path, val key: String, val bytes: Long, val modifiedAt: Long)
+        val entries = Files.list(cacheRoot).use { stream ->
+            stream.filter { Files.isDirectory(it) }.map { dir ->
+                val bytes = Files.walk(dir).use { walk ->
+                    walk.filter { Files.isRegularFile(it) }.mapToLong { file ->
+                        runCatching { Files.size(file) }.getOrDefault(0L)
+                    }.sum()
+                }
+                val modified = runCatching { Files.getLastModifiedTime(dir).toMillis() }.getOrDefault(0L)
+                CacheEntry(dir, dir.fileName.toString(), bytes, modified)
+            }.toList()
+        }
+        var totalBytes = entries.sumOf { it.bytes }
+        var freedBytes = 0L
+        for (entry in entries.sortedBy { it.modifiedAt }) {
+            if (totalBytes <= maxTotalBytes) break
+            if (entry.key in keepStemKeys) continue
+            deleteRecursively(entry.dir)
+            totalBytes -= entry.bytes
+            freedBytes += entry.bytes
+        }
+        return freedBytes
+    }
+
+    private fun sanitizeKey(key: String): String =
+        key.map { ch ->
+            if (ch.isLetterOrDigit() || ch == '_' || ch == '-' || ch == '.') ch else '_'
+        }.joinToString("").ifEmpty { "_" }
+
+    private fun ensureDir(dir: Path): Path {
+        Files.createDirectories(dir)
+        return dir
+    }
+
+    private fun deleteRecursively(path: Path) {
+        if (!Files.exists(path)) return
+        runCatching {
+            Files.walk(path).use { stream ->
+                stream.sorted(Comparator.reverseOrder()).forEach { item ->
+                    runCatching { Files.deleteIfExists(item) }
+                }
+            }
+        }
+    }
+}

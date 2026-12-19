@@ -7,6 +7,10 @@ $vswhere = Join-Path (Join-Path $env:ProgramFiles '\..\Program Files (x86)\Micro
 if (-not (Test-Path $vswhere)) { $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe' }
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vs) { throw 'Visual C++ build tools for x64 unavailable' }
+if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+    $vsCmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
+    if (Test-Path (Join-Path $vsCmake 'cmake.exe')) { $env:Path = "$vsCmake;$env:Path" }
+}
 $vars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 $native = Join-Path $root 'build\native'
 $res = Join-Path $root 'build\desktop-resources\windows-x64'

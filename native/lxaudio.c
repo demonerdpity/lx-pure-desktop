@@ -1,5 +1,4 @@
 /* Thin miniaudio bridge; the desktop app owns and authorizes all remote byte access. */
-#define MA_NO_ENCODING
 #define MA_NO_GENERATION
 #define MA_NO_RESOURCE_MANAGER_EXPERIMENTAL
 #define MINIAUDIO_IMPLEMENTATION
@@ -32,6 +31,7 @@ static ma_decoding_backend_vtable* lx_codec_backends[]={
 #endif
 #include "lx_gapless.inc"
 #include "lx_output_guard.inc"
+#include "lxkaraoke.inc"
 
 typedef struct lx_audio {
     lx_r_vfs vfs;
