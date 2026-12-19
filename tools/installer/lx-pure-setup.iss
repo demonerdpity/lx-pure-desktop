@@ -2,7 +2,7 @@
 ; Built with Inno Setup 6.7+ (WizardStyle=modern dynamic)
 
 #ifndef AppVersion
-  #define AppVersion "0.6.1"
+  #define AppVersion "0.6.2"
 #endif
 
 #define AppName "轻雪音乐"

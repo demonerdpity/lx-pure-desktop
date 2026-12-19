@@ -112,6 +112,8 @@ class KaraokeScorer(private val pitchTrack: PitchTrack) {
     private val frames = ArrayList<FrameRecord>()
     private var combo = 0
 
+    val currentCombo: Int get() = combo
+
     private fun targetBarAt(positionMs: Long): PitchBar? {
         // Bars are normally sorted by startMs; linear scan keeps arbitrary input safe.
         for (bar in pitchTrack.bars) {

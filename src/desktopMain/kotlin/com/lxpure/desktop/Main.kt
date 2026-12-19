@@ -636,6 +636,7 @@ fun main(args: Array<String>) {
             val playerExpandedState=remember {mutableStateOf(false)}
             val playerExpanded=playerExpandedState.value
             var karaokeTrack by remember { mutableStateOf<Track?>(null) }
+            var karaokeSettingsRequest by remember { mutableIntStateOf(0) }
             val karaokeStore = remember(host) {
                 host?.let { KaraokeLocalStore(it.hotkeyFile.resolveSibling("karaoke")) }
             }
@@ -785,6 +786,7 @@ fun main(args: Array<String>) {
                         val currentUiActive by rememberUpdatedState(uiActive)
                         val currentSearchRequest by rememberUpdatedState(searchRequest)
                         val currentKaraokeOpen by rememberUpdatedState(activeKaraokeTrack != null)
+                        val currentKaraokeSettingsRequest by rememberUpdatedState(karaokeSettingsRequest)
                         // 在顶栏常驻与悬浮两种布局间移动 DesktopApp，保留播放与导航状态
                         val desktopAppContent=remember {
                             movableContentOf {
@@ -793,7 +795,8 @@ fun main(args: Array<String>) {
                                     onExpandedChange={playerExpandedState.value=it},
                                     externalExpanded=playerExpandedState.value,artworkCache=artworkCache,
                                     onOpenKaraoke=onOpenKaraoke,karaokeStore=karaokeStore,
-                                    karaokePrepManager=karaokePrepManager,karaokeScreenOpen=currentKaraokeOpen)
+                                    karaokePrepManager=karaokePrepManager,karaokeScreenOpen=currentKaraokeOpen,
+                                    openSettingsRequest=currentKaraokeSettingsRequest)
                             }
                         }
                         val overlayChrome = playerExpanded || activeKaraokeTrack != null
@@ -822,6 +825,7 @@ fun main(args: Array<String>) {
                                         store=activeKaraokeStore,
                                         prepManager=karaokePrepManager,
                                         coverUrlFallback=trayState.currentTrack?.takeIf { it.id==activeKaraokeTrack.id }?.coverUrl,
+                                        onOpenSettings={ karaokeTrack=null; karaokeSettingsRequest++ },
                                         onExit={ karaokeTrack=null })
                                 }
                             }
@@ -845,7 +849,8 @@ fun main(args: Array<String>) {
                         DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive,
                             onExpandedChange={playerExpandedState.value=it},externalExpanded=playerExpandedState.value,
                             artworkCache=artworkCache,onOpenKaraoke=onOpenKaraoke,karaokeStore=karaokeStore,
-                            karaokePrepManager=karaokePrepManager,karaokeScreenOpen=activeKaraokeTrack!=null)
+                            karaokePrepManager=karaokePrepManager,karaokeScreenOpen=activeKaraokeTrack!=null,
+                            openSettingsRequest=karaokeSettingsRequest)
                         if(activeKaraokeTrack!=null && activeKaraokeStore!=null) {
                             Box(Modifier.fillMaxSize()) {
                                 DesktopKaraokeScreen(
@@ -858,6 +863,7 @@ fun main(args: Array<String>) {
                                     store=activeKaraokeStore,
                                     prepManager=karaokePrepManager,
                                     coverUrlFallback=trayState.currentTrack?.takeIf { it.id==activeKaraokeTrack.id }?.coverUrl,
+                                    onOpenSettings={ karaokeTrack=null; karaokeSettingsRequest++ },
                                     onExit={ karaokeTrack=null })
                             }
                         }
@@ -924,7 +930,8 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     onExpandedChange:((Boolean)->Unit)?=null,externalExpanded:Boolean?=null,
     artworkCache:DesktopArtworkCache?=null,
     onOpenKaraoke:((Track)->Unit)?=null,karaokeStore:KaraokeLocalStore?=null,
-    karaokePrepManager:KaraokePrepManager?=null,karaokeScreenOpen:Boolean=false) {
+    karaokePrepManager:KaraokePrepManager?=null,karaokeScreenOpen:Boolean=false,
+    openSettingsRequest:Int=0) {
     val localTracks by session.localSongs.collectAsState()
     val profile by session.settings.collectAsState()
     val preference by session.preferredQuality.collectAsState()
@@ -1260,6 +1267,18 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     if(proofOnDestination!=null) LaunchedEffect(currentDestination) {proofOnDestination(currentDestination)}
     LaunchedEffect(searchRequest) {
         if(searchRequest>0) selectDestination(DesktopDestination.Search)
+    }
+    LaunchedEffect(openSettingsRequest) {
+        if(openSettingsRequest>0) {
+            player=false
+            selectDestination(DesktopDestination.Settings)
+        }
+    }
+    LaunchedEffect(Unit) {
+        if(proofCloud==null && syncHost!=null) {
+            val found=suspendRunCatching { DesktopReleaseLookup().check(DESKTOP_PREVIEW_VERSION) }.getOrNull()
+            if(found is DesktopReleaseLookup.Result.Available) availableRelease=found
+        }
     }
     val activeShortcut=if(currentDestination==DesktopDestination.Library) when(collection) {
         "我喜欢的" -> "favorites"
@@ -1765,7 +1784,8 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                   } },
                   onDownload={ download(state.currentTrack) },
                   onOpenKaraoke=onOpenKaraoke?.let { open -> { state.currentTrack?.let { track ->
-                      if (requireKaraokeConfigured()) { session.pauseIfPlaying(); open(track) }
+                      session.pauseIfPlaying()
+                      open(track)
                   } } },
                   onQuality={ if(state.currentTrack?.let(::privateTrack)==true) alert="本机或网络歌单使用原始音质。" else session.selectQuality(it) })
           }

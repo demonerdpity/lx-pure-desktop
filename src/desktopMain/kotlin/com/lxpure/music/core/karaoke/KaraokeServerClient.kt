@@ -142,9 +142,10 @@ class KaraokeServerClient(
         songKey: String,
         durationSec: Int,
         audioFile: Path,
+        force: Boolean = false,
     ): Result<StemJobStatus> = runCatching {
         require(Files.isRegularFile(audioFile)) { "音频文件不存在：$audioFile" }
-        val multipart = MultipartBody.Builder()
+        val multipartBuilder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("stem_key", stemKey)
             .addFormDataPart("song_key", songKey)
@@ -154,7 +155,8 @@ class KaraokeServerClient(
                 audioFile.fileName?.toString() ?: "audio.bin",
                 audioFile.toFile().asRequestBody("application/octet-stream".toMediaType()),
             )
-            .build()
+        if (force) multipartBuilder.addFormDataPart("force", "true")
+        val multipart = multipartBuilder.build()
         val request = requestBuilder(config, apiUrl(config, "stems", "prepare"))
             .post(multipart)
             .build()

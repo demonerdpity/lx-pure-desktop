@@ -107,7 +107,13 @@ class KaraokePrepManager(
         }
     }
 
-    fun startOrReuse(track: Track, sourceAudioProvider: suspend () -> Path?) {
+    fun hasValidLocalAiCache(stemKey: String): Boolean = isLocalStemCacheReady(stemKey)
+
+    fun startOrReuse(
+        track: Track,
+        forceRegenerate: Boolean = false,
+        sourceAudioProvider: suspend () -> Path?,
+    ) {
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
         val config = runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
@@ -131,13 +137,14 @@ class KaraokePrepManager(
             return
         }
         val existing = _activeJob.value
-        if (existing != null && existing.stemKey == stemKey && existing.error == null &&
+        if (!forceRegenerate && existing != null && existing.stemKey == stemKey && existing.error == null &&
             ((existing.isReady && existing.accPcm != null) || job?.isActive == true)
         ) {
             return
         }
 
         cancelForeground()
+        if (forceRegenerate) runCatching { store.deleteStemCache(stemKey) }
         val initial = DesktopKaraokePrepState(
             track = track,
             songKey = songKey,
@@ -162,7 +169,14 @@ class KaraokePrepManager(
                 }
                 // If the playlist queue is mid-way through this stem, let it yield first.
                 while (activeQueueStemKey == stemKey) delay(100L)
-                val ready = prepareStems(track, songKey, stemKey, sourceAudioProvider, publish)
+                val ready = prepareStems(
+                    track = track,
+                    songKey = songKey,
+                    stemKey = stemKey,
+                    sourceAudioProvider = sourceAudioProvider,
+                    publish = publish,
+                    forceRegenerate = forceRegenerate,
+                )
                 if (!isActive) throw CancellationException("伴奏准备已取消")
                 _activeJob.value = ready
                 if (ready.isReady && _playlistItems.value.any { karaokeStemKey(it.songKey, it.durationMs) == stemKey } &&
@@ -286,6 +300,7 @@ class KaraokePrepManager(
         stemKey: String,
         sourceAudioProvider: suspend () -> Path?,
         publish: (DesktopKaraokePrepState) -> Unit,
+        forceRegenerate: Boolean = false,
     ): DesktopKaraokePrepState {
         val cacheDir = store.stemCachePath(stemKey)
         val accPcm = cacheDir.resolve("acc.pcm")
@@ -329,11 +344,14 @@ class KaraokePrepManager(
         }
         if (anyCacheFile && !isAiStemCacheDir(cacheDir)) {
             withContext(Dispatchers.IO) { store.deleteStemCache(stemKey) }
-        } else if (cacheReady) {
-            val pitchTrack = withContext(Dispatchers.IO) {
+        } else if (!forceRegenerate && cacheReady) {
+            val cachedPitch = withContext(Dispatchers.IO) {
                 runCatching { PrepJson.decodeFromString<PitchTrack>(Files.readString(pitchJson)) }.getOrNull()
             }
-            if (pitchTrack != null) {
+            if (cachedPitch != null) {
+                val pitchTrack = withContext(Dispatchers.IO) {
+                    upgradeLegacyPitchTrackIfNeeded(cachedPitch, pitchJson, config, stemKey)
+                }
                 withContext(Dispatchers.IO) { touchCacheDir(cacheDir) }
                 val ready = emitter.state.copy(
                     step = "已加载本地伴奏缓存",
@@ -351,7 +369,7 @@ class KaraokePrepManager(
         }
 
         // Cloud-cached stems are a cache hit: download them directly even when local AI is enabled.
-        if (config.isConfigured && config.useLocalAiCompute) {
+        if (!forceRegenerate && config.isConfigured && config.useLocalAiCompute) {
             val cloudReady = withContext(Dispatchers.IO) {
                 runCatching { serverClient.checkStem(config, stemKey).getOrThrow().ready }.getOrDefault(false)
             }
@@ -369,6 +387,7 @@ class KaraokePrepManager(
                         sourceAudioProvider = sourceAudioProvider,
                         emitter = emitter,
                         notice = null,
+                        forceRegenerate = forceRegenerate,
                     )
                 } catch (cancel: CancellationException) {
                     throw cancel
@@ -400,6 +419,7 @@ class KaraokePrepManager(
                             sourceAudioProvider = sourceAudioProvider,
                             emitter = emitter,
                             notice = "本机 AI 暂不可用（$reason），已切换云端 AI 伴奏",
+                            forceRegenerate = forceRegenerate,
                         )
                     } catch (cancel: CancellationException) {
                         throw cancel
@@ -428,6 +448,7 @@ class KaraokePrepManager(
                     sourceAudioProvider = sourceAudioProvider,
                     emitter = emitter,
                     notice = null,
+                    forceRegenerate = forceRegenerate,
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -514,13 +535,18 @@ class KaraokePrepManager(
         sourceAudioProvider: suspend () -> Path?,
         emitter: PrepEmitter,
         notice: String?,
+        forceRegenerate: Boolean = false,
     ): DesktopKaraokePrepState {
         withContext(Dispatchers.IO) { Files.createDirectories(cacheDir) }
         emitter.update("查询服务端伴奏缓存…", 0.12f)
-        val existing = withContext(Dispatchers.IO) {
-            serverClient.checkStem(config, stemKey).getOrThrow()
+        val existing = if (forceRegenerate) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                serverClient.checkStem(config, stemKey).getOrThrow()
+            }
         }
-        if (!existing.ready) {
+        if (existing?.ready != true) {
             emitter.update("读取本曲音频并上传…", 0.22f)
             val source = withContext(Dispatchers.IO) { sourceAudioProvider() }
                 ?: error("无法获取本曲音频文件")
@@ -531,6 +557,7 @@ class KaraokePrepManager(
                     songKey = songKey,
                     durationSec = (track.durationMs / 1_000L).toInt().coerceAtLeast(0),
                     audioFile = source,
+                    force = forceRegenerate,
                 ).getOrThrow()
             }
             val jobId = job.jobId
@@ -831,8 +858,9 @@ class KaraokePrepManager(
             readCachedPitchTrack(accPcm, vocPcm, pitchJson, cacheDir)
         }
         if (cachedPitch != null) {
+            val pitchTrack = upgradeLegacyPitchTrackIfNeeded(cachedPitch, pitchJson, config, stemKey)
             withContext(Dispatchers.IO) { touchCacheDir(cacheDir) }
-            finishReadyLocal(track, songKey, stemKey, accPcm, vocPcm, cachedPitch, KaraokeStemOrigin.CACHE, "本机缓存命中")
+            finishReadyLocal(track, songKey, stemKey, accPcm, vocPcm, pitchTrack, KaraokeStemOrigin.CACHE, "本机缓存命中")
             return
         }
 
@@ -1223,6 +1251,40 @@ class KaraokePrepManager(
             if (!ready || !isAiStemCacheDir(cacheDir)) return@withContext null
             runCatching { PrepJson.decodeFromString<PitchTrack>(Files.readString(pitchJson)) }.getOrNull()
         }
+
+    /**
+     * Upgrades cached legacy v1 pitch tracks: prefers a fresh v2 `pitch.json`
+     * from the server when configured, otherwise smooths the local v1 bars and
+     * writes the upgraded JSON back to the cache.
+     */
+    private suspend fun upgradeLegacyPitchTrackIfNeeded(
+        pitchTrack: PitchTrack,
+        pitchJson: Path,
+        config: KaraokeServerConfig,
+        stemKey: String,
+    ): PitchTrack {
+        if (pitchTrack.version >= 2) return pitchTrack
+        var base = pitchTrack
+        if (config.isConfigured) {
+            val refreshed = withContext(Dispatchers.IO) {
+                runCatching {
+                    serverClient.downloadStemAsset(config, stemKey, "pitch.json", pitchJson).getOrThrow()
+                    PrepJson.decodeFromString<PitchTrack>(Files.readString(pitchJson))
+                }.getOrNull()
+            }
+            if (refreshed != null) {
+                if (refreshed.version >= 2) return refreshed
+                base = refreshed
+            }
+        }
+        val smoothed = smoothPitchTrack(base)
+        withContext(Dispatchers.IO) {
+            runCatching {
+                Files.writeString(pitchJson, PrepJson.encodeToString(smoothed), Charsets.UTF_8)
+            }
+        }
+        return smoothed
+    }
 
     private fun deleteCachedStems(accPcm: Path, vocPcm: Path, pitchJson: Path) {
         listOf(accPcm, vocPcm, pitchJson).forEach { path -> runCatching { Files.deleteIfExists(path) } }

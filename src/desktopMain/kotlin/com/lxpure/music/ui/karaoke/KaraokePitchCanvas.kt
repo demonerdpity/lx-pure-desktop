@@ -38,6 +38,46 @@ import kotlin.math.roundToInt
 
 internal enum class PitchHitQuality { PERFECT, GOOD, MISS, IDLE }
 
+/**
+ * Buffers live sung MIDI samples for the desktop pitch canvas, applying a tiny
+ * 3-sample median filter so the cursor and trail move smoothly without jitter.
+ */
+internal class PitchCanvasHolder {
+    private val window = ArrayDeque<Float>(3)
+    private val trail = ArrayList<Pair<Long, Float>>()
+
+    fun reset() {
+        window.clear()
+        trail.clear()
+    }
+
+    fun push(positionMs: Long, rawMidi: Float?): Pair<List<Pair<Long, Float>>, Float?> {
+        if (rawMidi == null) {
+            window.clear()
+            prune(positionMs)
+            return trail.toList() to null
+        }
+        window.addLast(rawMidi)
+        if (window.size > 3) window.removeFirst()
+        val sorted = window.sorted()
+        val filtered = when (sorted.size) {
+            1 -> sorted[0]
+            2 -> (sorted[0] + sorted[1]) * 0.5f
+            else -> sorted[1]
+        }
+        trail.add(positionMs to filtered)
+        while (trail.size > 64) trail.removeAt(0)
+        prune(positionMs)
+        return trail.toList() to filtered
+    }
+
+    private fun prune(positionMs: Long) {
+        while (trail.isNotEmpty() && positionMs - trail.first().first > 1_500L) {
+            trail.removeAt(0)
+        }
+    }
+}
+
 internal fun formatKaraokeScore(score: Float): String =
     String.format(Locale.US, "%,d", score.roundToInt().coerceAtLeast(0))
 

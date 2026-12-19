@@ -6,11 +6,10 @@ import com.lxpure.music.core.musicsdk.asJsonObjectOrNull
 import com.lxpure.music.core.musicsdk.asStringOrNull
 import com.lxpure.music.core.musicsdk.awaitResponse
 import com.lxpure.music.core.userapi.DesktopSourceHttp
-import java.net.Proxy
+import java.net.ProxySelector
 import java.net.URI
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
-import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -44,7 +43,11 @@ internal class DesktopReleaseLookup(
             page.pathSegments!=listOf(OWNER,REPOSITORY,"releases","tag",tag)) return Result.NoPublicRelease
         val assets=map["assets"].asJsonArrayOrNull().orEmpty()
         val version=remote.joinToString(".")
-        val names=setOf("LXPureDeskKotlin-$version-win-x64-Setup.exe","LXPureDeskKotlin-$version.exe")
+        val names=setOf(
+            "LXPureDesk-$version-Setup.exe",
+            "LXPureDeskKotlin-$version-win-x64-Setup.exe",
+            "LXPureDeskKotlin-$version.exe"
+        )
         if(assets.none { it.asJsonObjectOrNull()?.get("name").asStringOrNull() in names })return Result.NoPublicRelease
         return Result.Available(tag,page.toUri())
     }
@@ -60,10 +63,9 @@ internal class DesktopReleaseLookup(
     }
 }
 private object DesktopReleaseHttp {
-    val client=OkHttpClient.Builder().proxy(Proxy.NO_PROXY).dns(object:Dns {
-        override fun lookup(hostname:String)=DesktopSourceHttp.requirePublicSourceAddresses(Dns.SYSTEM.lookup(hostname))
-    }).connectTimeout(4000L,TimeUnit.MILLISECONDS).callTimeout(9000L,TimeUnit.MILLISECONDS)
-        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+    val client=OkHttpClient.Builder().proxySelector(ProxySelector.getDefault())
+        .connectTimeout(10_000L,TimeUnit.MILLISECONDS).callTimeout(15_000L,TimeUnit.MILLISECONDS)
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(true).build()
 }
 private suspend fun readLatestDesktopRelease():Pair<Int,String?> {
     val path="https://api.github.com/repos/"+DesktopReleaseLookup.OWNER+"/"+DesktopReleaseLookup.REPOSITORY+"/releases/latest"
