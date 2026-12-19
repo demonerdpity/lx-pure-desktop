@@ -165,7 +165,7 @@ class KaraokeLocalStore(private val rootDir: Path) {
 
     fun modelsDir(): Path = ensureDir(rootDir.resolve("models"))
 
-    fun localAiModelPath(): Path = modelsDir().resolve("UVR_MDXNET_KARA_2.onnx")
+    fun localAiModelPath(): Path = modelsDir().resolve("UVR-MDX-NET-Inst_HQ_3.onnx")
 
     fun stemCachePath(stemKey: String): Path =
         rootDir.resolve("stems-cache").resolve(sanitizeKey(stemKey))

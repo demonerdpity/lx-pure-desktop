@@ -228,6 +228,12 @@ internal fun DesktopKaraokeScreen(
             }
         )
     }
+    var useLocalAiForPrep by remember {
+        mutableStateOf(runCatching { store.loadConfig().useLocalAiCompute }.getOrDefault(false))
+    }
+    var autoUploadForPrep by remember {
+        mutableStateOf(runCatching { store.loadConfig().autoUploadLocalStems }.getOrDefault(false))
+    }
     var hasStartedPrep by remember(track.id, stemKey) { mutableStateOf(autoEnterAi) }
     var showConfigDialog by remember { mutableStateOf(false) }
     var fastStems by remember(track.id, stemKey) { mutableStateOf<PreparedKaraokeStems?>(null) }
@@ -758,44 +764,52 @@ internal fun DesktopKaraokeScreen(
                     }
 
                     val startAiPrep: (Boolean) -> Unit = { force ->
-                        hasStartedPrep = true
-                        prepError = null
-                        if (force) prepared = null
-                        if (prepManager != null) {
-                            prepManager.startOrReuse(
-                                track = track,
-                                forceRegenerate = force,
-                                sourceAudioProvider = sourceAudioPathProvider,
-                            )
+                        val local = useLocalAiForPrep
+                        val cfg = runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
+                        if (!local && !cfg.isConfigured) {
+                            showConfigDialog = true
                         } else {
-                            prepared = null
-                            prepOrigin = null
-                            cloudUploaded = false
-                            cloudUploadState = null
-                            prepProgress = 0.02f
-                            prepStep = "读取本曲配置与缓存…"
-                            scope.launch {
-                                try {
-                                    val preparedStems = prepareKaraokeStems(
-                                        track = track,
-                                        songKey = songKey,
-                                        stemKey = stemKey,
-                                        store = store,
-                                        serverClient = serverClient,
-                                        sourceAudioPathProvider = sourceAudioPathProvider,
-                                        onProgress = { step, progress ->
-                                            prepStep = step
-                                            prepProgress = progress.coerceIn(0f, 1f)
-                                        },
-                                    )
-                                    prepared = preparedStems
-                                    preparedStems.tempDir?.let { guard.offlineDir = it }
-                                    prepStep = "准备就绪"
-                                    prepProgress = 1f
-                                } catch (cancel: CancellationException) {
-                                    throw cancel
-                                } catch (error: Throwable) {
-                                    prepError = error.message?.takeIf { it.isNotBlank() } ?: "伴奏准备失败"
+                            hasStartedPrep = true
+                            prepError = null
+                            if (force) prepared = null
+                            if (prepManager != null) {
+                                prepManager.startOrReuse(
+                                    track = track,
+                                    forceRegenerate = force,
+                                    overrideUseLocalAi = local,
+                                    overrideAutoUpload = if (local) autoUploadForPrep else null,
+                                    sourceAudioProvider = sourceAudioPathProvider,
+                                )
+                            } else {
+                                prepared = null
+                                prepOrigin = null
+                                cloudUploaded = false
+                                cloudUploadState = null
+                                prepProgress = 0.02f
+                                prepStep = "读取本曲配置与缓存…"
+                                scope.launch {
+                                    try {
+                                        val preparedStems = prepareKaraokeStems(
+                                            track = track,
+                                            songKey = songKey,
+                                            stemKey = stemKey,
+                                            store = store,
+                                            serverClient = serverClient,
+                                            sourceAudioPathProvider = sourceAudioPathProvider,
+                                            onProgress = { step, progress ->
+                                                prepStep = step
+                                                prepProgress = progress.coerceIn(0f, 1f)
+                                            },
+                                        )
+                                        prepared = preparedStems
+                                        preparedStems.tempDir?.let { guard.offlineDir = it }
+                                        prepStep = "准备就绪"
+                                        prepProgress = 1f
+                                    } catch (cancel: CancellationException) {
+                                        throw cancel
+                                    } catch (error: Throwable) {
+                                        prepError = error.message?.takeIf { it.isNotBlank() } ?: "伴奏准备失败"
+                                    }
                                 }
                             }
                         }
@@ -924,6 +938,36 @@ internal fun DesktopKaraokeScreen(
                                             }
                                         }
                                     } else {
+                                        if (!hasStartedPrep || stems != null || prepError != null) {
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    KaraokePresetPill(
+                                                        text = "本机电脑 AI",
+                                                        selected = useLocalAiForPrep,
+                                                        onClick = { useLocalAiForPrep = true },
+                                                    )
+                                                    KaraokePresetPill(
+                                                        text = "服务端 AI",
+                                                        selected = !useLocalAiForPrep,
+                                                        onClick = { useLocalAiForPrep = false },
+                                                    )
+                                                }
+                                                if (useLocalAiForPrep && serverConfig.isConfigured) {
+                                                    KaraokePresetPill(
+                                                        text = "解析后上传云端缓存",
+                                                        selected = autoUploadForPrep,
+                                                        onClick = { autoUploadForPrep = !autoUploadForPrep },
+                                                    )
+                                                }
+                                            }
+                                        }
                                         when {
                                             !hasStartedPrep -> {
                                                 Text(
@@ -939,10 +983,7 @@ internal fun DesktopKaraokeScreen(
                                                     textAlign = TextAlign.Center,
                                                 )
                                                 KaraokePrimaryButton(
-                                                    onClick = {
-                                                        val cfg = runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
-                                                        if (!cfg.isKaraokeReady) showConfigDialog = true else startAiPrep(false)
-                                                    },
+                                                    onClick = { startAiPrep(false) },
                                                     modifier = Modifier.height(52.dp).widthIn(min = 220.dp),
                                                 ) {
                                                     Text("准备 AI 伴奏", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -1420,12 +1461,6 @@ internal fun DesktopKaraokeScreen(
                             onLineClick = onRerecordLine,
                             modifier = Modifier.fillMaxSize(),
                         )
-                        if (scrollPaused) {
-                            KaraokeFloatingPill(
-                                text = "点击任意歌词，从该句回退重录",
-                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
-                            )
-                        }
                         rewindToast?.let { toast ->
                             KaraokeFloatingPill(
                                 text = toast,
@@ -2117,7 +2152,7 @@ internal fun DesktopKaraokeScreen(
                 },
                 text = {
                     Text(
-                        text = "在「设置 → K 歌服务」配置服务端地址与令牌，或开启本机电脑 AI 算力后即可生成 AI 伴奏。",
+                        text = "在「设置 → K 歌服务」配置服务端地址与令牌，或切换为本机电脑 AI 后即可生成 AI 伴奏。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.White.copy(alpha = 0.78f),
                     )
@@ -2131,8 +2166,11 @@ internal fun DesktopKaraokeScreen(
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { showConfigDialog = false }) {
-                        Text("暂不", color = Color.White.copy(alpha = 0.72f))
+                    TextButton(onClick = {
+                        showConfigDialog = false
+                        useLocalAiForPrep = true
+                    }) {
+                        Text("或切换为本机电脑 AI", color = Color.White.copy(alpha = 0.78f))
                     }
                 },
             )

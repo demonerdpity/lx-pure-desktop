@@ -112,12 +112,15 @@ class KaraokePrepManager(
     fun startOrReuse(
         track: Track,
         forceRegenerate: Boolean = false,
+        overrideUseLocalAi: Boolean? = null,
+        overrideAutoUpload: Boolean? = null,
         sourceAudioProvider: suspend () -> Path?,
     ) {
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
         val config = runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
-        if (!config.isKaraokeReady) {
+        val useLocalAi = overrideUseLocalAi ?: config.useLocalAiCompute
+        if (!config.isConfigured && !useLocalAi) {
             cancelForeground()
             _activeJob.value = DesktopKaraokePrepState(
                 track = track,
@@ -176,6 +179,8 @@ class KaraokePrepManager(
                     sourceAudioProvider = sourceAudioProvider,
                     publish = publish,
                     forceRegenerate = forceRegenerate,
+                    overrideUseLocalAi = overrideUseLocalAi,
+                    overrideAutoUpload = overrideAutoUpload,
                 )
                 if (!isActive) throw CancellationException("伴奏准备已取消")
                 _activeJob.value = ready
@@ -188,7 +193,8 @@ class KaraokePrepManager(
                     val config = withContext(Dispatchers.IO) {
                         runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
                     }
-                    if (config.isConfigured && config.autoUploadLocalStems) {
+                    val autoUpload = overrideAutoUpload ?: config.autoUploadLocalStems
+                    if (config.isConfigured && autoUpload) {
                         uploadActiveStemsToCloud()
                     }
                 }
@@ -301,6 +307,8 @@ class KaraokePrepManager(
         sourceAudioProvider: suspend () -> Path?,
         publish: (DesktopKaraokePrepState) -> Unit,
         forceRegenerate: Boolean = false,
+        overrideUseLocalAi: Boolean? = null,
+        @Suppress("UNUSED_PARAMETER") overrideAutoUpload: Boolean? = null,
     ): DesktopKaraokePrepState {
         val cacheDir = store.stemCachePath(stemKey)
         val accPcm = cacheDir.resolve("acc.pcm")
@@ -329,7 +337,8 @@ class KaraokePrepManager(
         val config = withContext(Dispatchers.IO) {
             runCatching { store.loadConfig() }.getOrDefault(KaraokeServerConfig())
         }
-        if (!config.isKaraokeReady) {
+        val useLocalAi = overrideUseLocalAi ?: config.useLocalAiCompute
+        if (!config.isConfigured && !useLocalAi) {
             error(KARAOKE_NOT_CONFIGURED_MESSAGE)
         }
 
@@ -369,7 +378,7 @@ class KaraokePrepManager(
         }
 
         // Cloud-cached stems are a cache hit: download them directly even when local AI is enabled.
-        if (!forceRegenerate && config.isConfigured && config.useLocalAiCompute) {
+        if (!forceRegenerate && config.isConfigured && useLocalAi) {
             val cloudReady = withContext(Dispatchers.IO) {
                 runCatching { serverClient.checkStem(config, stemKey).getOrThrow().ready }.getOrDefault(false)
             }
@@ -397,7 +406,7 @@ class KaraokePrepManager(
             }
         }
 
-        if (config.useLocalAiCompute) {
+        if (useLocalAi) {
             try {
                 return prepareLocalAi(track, cacheDir, accPcm, vocPcm, pitchJson, sourceAudioProvider, emitter)
             } catch (cancel: CancellationException) {

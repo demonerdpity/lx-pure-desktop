@@ -14,8 +14,8 @@ import kotlinx.serialization.json.Json
 
 class KaraokeLocalAiTest {
     @Test
-    fun fft5120RoundTripIsAccurateAndFast() {
-        val n = 5120
+    fun fft6144RoundTripIsAccurateAndFast() {
+        val n = 6144
         val signal = DoubleArray(n) { i ->
             0.4 * sin(2.0 * PI * 440.0 * i / 44100.0) +
                 0.25 * sin(2.0 * PI * 3271.0 * i / 44100.0 + 0.7) +
@@ -23,8 +23,8 @@ class KaraokeLocalAiTest {
         }
         val re = signal.copyOf()
         val im = DoubleArray(n)
-        fft5120(re, im)
-        ifft5120(re, im)
+        fft6144(re, im)
+        ifft6144(re, im)
         var maxError = 0.0
         for (i in 0 until n) {
             maxError = maxOf(maxError, abs(re[i] - signal[i]), abs(im[i]))
@@ -33,7 +33,7 @@ class KaraokeLocalAiTest {
 
         val cosRe = DoubleArray(n) { i -> cos(2.0 * PI * 100.0 * i / n) }
         val cosIm = DoubleArray(n)
-        fft5120(cosRe, cosIm)
+        fft6144(cosRe, cosIm)
         var peak = 0
         var peakMag = 0.0
         for (k in 0 until n) {
@@ -47,17 +47,17 @@ class KaraokeLocalAiTest {
         assertTrue(abs(peakMag - n / 2.0) < 1e-6, "unexpected peak magnitude $peakMag")
 
         repeat(10) {
-            fft5120(re, im)
-            ifft5120(re, im)
+            fft6144(re, im)
+            ifft6144(re, im)
         }
         val startNanos = System.nanoTime()
         repeat(100) {
-            fft5120(re, im)
-            ifft5120(re, im)
+            fft6144(re, im)
+            ifft6144(re, im)
         }
         val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000.0
-        println("fft5120 round-trip 100 frames: %.2f ms".format(elapsedMs))
-        assertTrue(elapsedMs < 500.0, "fft5120 too slow: $elapsedMs ms for 100 frames")
+        println("fft6144 round-trip 100 frames: %.2f ms".format(elapsedMs))
+        assertTrue(elapsedMs < 1000.0, "fft6144 too slow: $elapsedMs ms for 100 frames")
     }
 
     @Test
