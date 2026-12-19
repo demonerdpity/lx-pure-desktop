@@ -21,9 +21,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -99,6 +102,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -120,6 +124,10 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -1922,14 +1930,33 @@ private fun ImmersiveLyricsView(
     val animationsActive = LocalAnimationsActive.current
     val isDragged by listState.interactionSource.collectIsDraggedAsState()
     var userScrollCooldown by remember { mutableStateOf(false) }
+    var scrollInteractionSeq by remember { mutableIntStateOf(0) }
+    var lastScrollMark by remember { mutableStateOf<kotlin.time.TimeMark?>(null) }
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
+    val currentOnSeekTo by rememberUpdatedState(onSeekTo)
 
     LaunchedEffect(state.currentTrack?.id) {
         userScrollCooldown = false
-        listState.scrollToItem(0)
+        lastScrollMark = null
+        isProgrammaticScroll = true
+        try {
+            listState.scrollToItem(0)
+        } finally {
+            isProgrammaticScroll = false
+        }
     }
 
-    LaunchedEffect(isDragged) {
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress && !isProgrammaticScroll) {
+            lastScrollMark = kotlin.time.TimeSource.Monotonic.markNow()
+            userScrollCooldown = true
+            scrollInteractionSeq++
+        }
+    }
+
+    LaunchedEffect(isDragged, scrollInteractionSeq) {
         if (isDragged) {
+            lastScrollMark = kotlin.time.TimeSource.Monotonic.markNow()
             userScrollCooldown = true
         } else if (userScrollCooldown) {
             delay(3_500L)
@@ -1968,26 +1995,33 @@ private fun ImmersiveLyricsView(
 
         LaunchedEffect(activeIdx, anchorOffsetPx, isDragged, userScrollCooldown, animationsActive) {
             if (isDragged || userScrollCooldown) return@LaunchedEffect
-            if (activeIdx in lines.indices) {
-                if (animationsActive) {
-                    listState.animateScrollToItem(
-                        index = activeIdx,
-                        scrollOffset = anchorOffsetPx
-                    )
-                } else {
-                    listState.scrollToItem(
-                        index = activeIdx,
-                        scrollOffset = anchorOffsetPx
-                    )
+            isProgrammaticScroll = true
+            try {
+                if (activeIdx in lines.indices) {
+                    if (animationsActive) {
+                        listState.animateScrollToItem(
+                            index = activeIdx,
+                            scrollOffset = anchorOffsetPx
+                        )
+                    } else {
+                        listState.scrollToItem(
+                            index = activeIdx,
+                            scrollOffset = anchorOffsetPx
+                        )
+                    }
+                } else if (activeIdx < 0 && lines.isNotEmpty()) {
+                    if (animationsActive) {
+                        listState.animateScrollToItem(index = 0)
+                    } else {
+                        listState.scrollToItem(index = 0)
+                    }
                 }
-            } else if (activeIdx < 0 && lines.isNotEmpty()) {
-                if (animationsActive) {
-                    listState.animateScrollToItem(index = 0)
-                } else {
-                    listState.scrollToItem(index = 0)
-                }
+            } finally {
+                isProgrammaticScroll = false
             }
         }
+
+        val isBrowsingLyrics = isDragged || userScrollCooldown
 
         LazyColumn(
             state = listState,
@@ -1998,6 +2032,18 @@ private fun ImmersiveLyricsView(
             verticalArrangement = Arrangement.spacedBy(if (centered) 24.dp else 20.dp),
             modifier = Modifier
                 .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.type == PointerEventType.Scroll) {
+                                lastScrollMark = kotlin.time.TimeSource.Monotonic.markNow()
+                                userScrollCooldown = true
+                                scrollInteractionSeq++
+                            }
+                        }
+                    }
+                }
                 .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                 .drawWithContent {
                     drawContent()
@@ -2024,7 +2070,8 @@ private fun ImmersiveLyricsView(
                 )
                 val targetAlpha = when {
                     isActive -> 1.0f
-                    hovered -> 0.90f
+                    hovered -> 0.92f
+                    isBrowsingLyrics -> 0.66f
                     distance == 1 -> 0.50f
                     distance == 2 -> 0.30f
                     else -> 0.18f
@@ -2035,7 +2082,7 @@ private fun ImmersiveLyricsView(
                     label = "lrcAlpha"
                 )
                 val targetBlur = when {
-                    !animationsActive || isActive || hovered -> 0.dp
+                    !animationsActive || isActive || hovered || isBrowsingLyrics -> 0.dp
                     distance == 1 -> 0.7.dp
                     distance == 2 -> 1.6.dp
                     else -> 2.6.dp
@@ -2069,12 +2116,40 @@ private fun ImmersiveLyricsView(
                             if (hovered) Color.White.copy(alpha = if (isActive) 0.10f else 0.08f)
                             else Color.Transparent
                         )
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = null
-                        ) {
-                            userScrollCooldown = false
-                            onSeekTo(line.timeMs)
+                        .hoverable(interactionSource = interactionSource)
+                        .pointerInput(line.timeMs) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) {
+                                    return@awaitEachGesture
+                                }
+                                val startPos = down.position
+                                val startScrollSeq = scrollInteractionSeq
+                                val slop = viewConfiguration.touchSlop
+                                var dragged = false
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (change.isConsumed || (change.position - startPos).getDistance() > slop) {
+                                        dragged = true
+                                    }
+                                    if (!change.pressed) {
+                                        val recentlyScrolled = lastScrollMark?.let {
+                                            it.elapsedNow().inWholeMilliseconds < 220L
+                                        } == true
+                                        if (!dragged &&
+                                            !listState.isScrollInProgress &&
+                                            !isDragged &&
+                                            scrollInteractionSeq == startScrollSeq &&
+                                            !recentlyScrolled
+                                        ) {
+                                            userScrollCooldown = false
+                                            currentOnSeekTo(line.timeMs)
+                                        }
+                                        break
+                                    }
+                                }
+                            }
                         }
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                         .then(if (blurRadius > 0.1.dp) Modifier.blur(blurRadius) else Modifier)
