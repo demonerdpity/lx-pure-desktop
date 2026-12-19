@@ -42,7 +42,13 @@ internal object LxTrackMatch {
         val resolvedArtistNames = primary.artistNames.ifEmpty {
             alternates.firstOrNull { it.artistNames.isNotEmpty() }?.artistNames.orEmpty()
         }
-        return primary.copy(alternates = alternates, artistNames = resolvedArtistNames)
+        val resolvedCoverUrl = primary.coverUrl?.takeIf { it.isNotBlank() }
+            ?: alternates.firstNotNullOfOrNull { it.coverUrl?.takeIf { url -> url.isNotBlank() } }
+        return primary.copy(
+            alternates = alternates,
+            artistNames = resolvedArtistNames,
+            coverUrl = resolvedCoverUrl
+        )
     }
 
     internal fun normalizeText(str: String): String =

@@ -60,11 +60,20 @@ internal class MobilePublicNetEaseProvider(private val transport:MobilePublicTra
         val root=read("/api/album/$id",emptyList())
         val album=root["album"].asJsonObjectOrNull()?:return null
         val name=FormatUtils.decodeHtml(album["name"].asStringOrNull()).takeIf{it.isNotBlank()}?:return null
+        val albumCover=album["picUrl"].asStringOrNull().orEmpty().replace("http://","https://")
         val tracks=root["songs"].asJsonArrayOrNull().orEmpty()
-            .mapNotNull{it.asJsonObjectOrNull()?.let{song->parseSongObj(normalizeSongKeys(song),song["privilege"].asJsonObjectOrNull())}}
+            .mapNotNull{it.asJsonObjectOrNull()?.let{song->
+                parseSongObj(normalizeSongKeys(song),song["privilege"].asJsonObjectOrNull())?.let{parsed->
+                    parsed.copy(
+                        album=parsed.album.ifBlank{name},
+                        albumId=parsed.albumId?.takeIf(String::isNotBlank)?:id,
+                        coverUrl=parsed.coverUrl?.takeIf(String::isNotBlank)?:albumCover.takeIf(String::isNotBlank)
+                    )
+                }
+            }}
             .distinctBy(Track::id)
         val playlist=OnlinePlaylist(id=id,name=name,
-            coverUrl=album["picUrl"].asStringOrNull().orEmpty().replace("http://","https://"),
+            coverUrl=albumCover,
             author=album["artist"].asJsonObjectOrNull()?.get("name").asStringOrNull().orEmpty(),
             playCount="",
             description=FormatUtils.decodeHtml(album["description"].asStringOrNull()),

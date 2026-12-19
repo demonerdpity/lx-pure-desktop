@@ -832,9 +832,9 @@ fun main(args: Array<String>) {
 }
 
 private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-luna.douyinpic.com","p6-luna.douyinpic.com",
-    "p1.music.126.net","p2.music.126.net","p3.music.126.net","p4.music.126.net",
+    "p1.music.126.net","p2.music.126.net","p3.music.126.net","p4.music.126.net","p5.music.126.net","p6.music.126.net",
     "img1.kuwo.cn","img2.kuwo.cn","img3.kuwo.cn","img4.kuwo.cn","kwimg1.kuwo.cn","kwimg2.kuwo.cn",
-    "kwimg3.kuwo.cn","kwimg4.kuwo.cn")
+    "kwimg3.kuwo.cn","kwimg4.kuwo.cn","imge.kugou.com","imgessl.kugou.com")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun DesktopApp(session: DesktopSession, syncHost:DesktopSyncHost?,

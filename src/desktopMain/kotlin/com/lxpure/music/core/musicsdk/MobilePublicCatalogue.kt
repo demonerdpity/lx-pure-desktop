@@ -129,7 +129,11 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
                 suspendRunCatching{qq.getAlbumDetail(txAlbumMid)}.getOrNull()
             else -> null
         }
-        if(direct!=null && direct.tracks.isNotEmpty())return direct
+        if(direct!=null && direct.tracks.isNotEmpty()) {
+            val cover=direct.playlist.coverUrl.takeIf{it.isNotBlank()}?:track.coverUrl?.takeIf{it.isNotBlank()}
+            val filled=if(cover!=null) direct.tracks.map{if(it.coverUrl.isNullOrBlank()) it.copy(coverUrl=cover) else it} else direct.tracks
+            return MobilePlaylistDetail(direct.playlist.copy(coverUrl=cover.orEmpty(),trackCount=filled.size),filled)
+        }
 
         val primaryArtist=ArtistParser.extractArtists(track).firstOrNull().orEmpty()
         val query="${track.album} $primaryArtist".trim()
@@ -150,8 +154,16 @@ internal class MobilePublicCatalogue(private val transport:MobilePublicTransport
         }
         var picked=candidates.filter(::exactAlbum)
         if(picked.size<2)picked=(picked+candidates.filter(::keywordMatch)).distinctBy(Track::id)
-        val tracks=(listOf(track)+picked).distinctBy(Track::id)
-        return MobilePlaylistDetail(albumPlaylistMeta(track,tracks),tracks)
+        val dedupedPicked=picked.filter{candidate->
+            candidate.id!=track.id && !LxTrackMatch.isTrackMatch(track,candidate)
+        }
+        val rawTracks=(listOf(track)+dedupedPicked).distinctBy(Track::id)
+        val meta=albumPlaylistMeta(track,rawTracks)
+        val fallbackCover=meta.coverUrl.takeIf{it.isNotBlank()}
+        val tracks=if(fallbackCover!=null) {
+            rawTracks.map{if(it.coverUrl.isNullOrBlank()) it.copy(coverUrl=fallbackCover) else it}
+        } else rawTracks
+        return MobilePlaylistDetail(meta.copy(trackCount=tracks.size),tracks)
     }
 
     private fun albumPlaylistMeta(track:Track,tracks:List<Track>):OnlinePlaylist {
