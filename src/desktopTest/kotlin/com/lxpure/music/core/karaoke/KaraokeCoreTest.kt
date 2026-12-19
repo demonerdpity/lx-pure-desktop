@@ -76,6 +76,82 @@ class KaraokeCoreTest {
     }
 
     @Test
+    fun pitchV2SegmenterAbsorbsVibratoDropsSpikesBridgesGapsAndGatesBleed() {
+        // Vibrato around 60 with amplitude 0.3 must stay in one integer-MIDI bar.
+        val vibratoMidi = List(20) { i -> 60f + 0.3f * sin(i * 0.9).toFloat() }
+        val vibratoBars = segmentPitchFramesToBars(vibratoMidi, List(20) { 0.1f })
+        assertEquals(1, vibratoBars.size)
+        assertEquals(60f, vibratoBars.single().midi)
+        assertEquals(0L, vibratoBars.single().startMs)
+        assertEquals(400L, vibratoBars.single().endMs)
+
+        // A 4-frame (80 ms) excursion to 67 is shorter than 140 ms and must be dropped.
+        val spikeMidi = MutableList<Float?>(40) { 60f }
+        for (i in 8..11) spikeMidi[i] = 67f
+        val spikeBars = segmentPitchFramesToBars(spikeMidi, List(40) { 0.1f })
+        assertTrue(spikeBars.all { it.midi == 60f }, "bars=$spikeBars")
+        assertTrue(spikeBars.none { it.midi == 67f }, "bars=$spikeBars")
+
+        // Two same-note runs separated by an 80 ms (<=100 ms) unvoiced gap merge.
+        val gapMidi = MutableList<Float?>(34) { i -> if (i in 15..18) null else 60f }
+        val gapBars = segmentPitchFramesToBars(gapMidi, List(34) { 0.1f })
+        assertEquals(1, gapBars.size, "bars=$gapBars")
+        assertEquals(60f, gapBars.single().midi)
+        assertEquals(0L, gapBars.single().startMs)
+        assertEquals(680L, gapBars.single().endMs)
+
+        // Quiet bleed below the adaptive RMS gate produces no bars.
+        val bleedBars = segmentPitchFramesToBars(List(20) { 60f }, List(20) { 0.005f })
+        assertTrue(bleedBars.isEmpty(), "bars=$bleedBars")
+    }
+
+    @Test
+    fun smoothPitchTrackUpgradesLegacyV1Bars() {
+        val legacy = PitchTrack(
+            version = 1,
+            bars = listOf(
+                PitchBar(0, 60, 59.7f),
+                PitchBar(80, 180, 60.2f),
+                PitchBar(260, 420, 64.6f),
+                PitchBar(500, 560, 70.2f),
+            ),
+        )
+        val smoothed = smoothPitchTrack(legacy)
+        assertEquals(2, smoothed.version)
+        assertEquals(
+            listOf(PitchBar(0, 180, 60f), PitchBar(260, 420, 65f)),
+            smoothed.bars,
+        )
+        val alreadyV2 = PitchTrack(version = 2, bars = listOf(PitchBar(0, 200, 60.4f)))
+        assertEquals(alreadyV2, smoothPitchTrack(alreadyV2))
+    }
+
+    @Test
+    fun scorerRewindDropsFutureFramesAndRestoresTrailingCombo() {
+        val scorer = KaraokeScorer(PitchTrack(bars = listOf(PitchBar(0L, 2000L, 69f))))
+        for (position in listOf(0L, 100L, 200L)) {
+            assertEquals(PitchVerdict.PERFECT, scorer.evaluateFrame(position, 69f).verdict)
+        }
+        assertEquals(PitchVerdict.MISS, scorer.evaluateFrame(300L, 75f).verdict)
+        assertEquals(PitchVerdict.PERFECT, scorer.evaluateFrame(400L, 69f).verdict)
+        assertEquals(2, scorer.evaluateFrame(500L, 69f).combo)
+
+        // Rewinding to 300 removes frames >= 300; the three leading PERFECT frames remain.
+        scorer.rewindTo(300L)
+        assertEquals(4, scorer.evaluateFrame(300L, 69f).combo)
+
+        // A trailing MISS keeps combo at 0; rewinding past that MISS restores the hit streak.
+        val fresh = KaraokeScorer(PitchTrack(bars = listOf(PitchBar(0L, 2000L, 69f))))
+        for (position in listOf(0L, 100L, 200L)) fresh.evaluateFrame(position, 69f)
+        assertEquals(PitchVerdict.MISS, fresh.evaluateFrame(300L, 75f).verdict)
+        fresh.rewindTo(400L)
+        assertEquals(1, fresh.evaluateFrame(400L, 69f).combo)
+        fresh.rewindTo(300L)
+        assertEquals(4, fresh.evaluateFrame(300L, 69f).combo)
+        assertEquals(100f, fresh.summary().pitchScore, 0.001f)
+    }
+
+    @Test
     fun offlineSeparationAndMixWriteValidWav() {
         val dir = Files.createTempDirectory("karaoke-dsp-test")
         try {

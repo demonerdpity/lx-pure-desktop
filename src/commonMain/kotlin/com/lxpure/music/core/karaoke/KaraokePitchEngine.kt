@@ -3,6 +3,7 @@ package com.lxpure.music.core.karaoke
 import kotlin.math.abs
 import kotlin.math.log2
 import kotlin.math.min
+import kotlin.math.round
 import kotlin.math.sqrt
 
 /** Pure-Kotlin YIN monophonic pitch detector tuned for the human vocal range. */
@@ -200,4 +201,167 @@ class KaraokeScorer(private val pitchTrack: PitchTrack) {
             grade = karaokeGrade(total),
         )
     }
+
+    /** Drops frames at or after [positionMs] (for rewind) and restores the trailing combo. */
+    fun rewindTo(positionMs: Long) {
+        frames.removeAll { it.positionMs >= positionMs }
+        combo = 0
+        for (i in frames.indices.reversed()) {
+            if (frames[i].pitchPoints > 0f) combo++ else break
+        }
+    }
+}
+
+private fun medianOf(values: List<Float>): Float {
+    if (values.isEmpty()) return 0f
+    val sorted = values.sorted()
+    val mid = sorted.size / 2
+    return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) * 0.5f
+}
+
+/**
+ * Pitch v2 frame segmentation: adaptive RMS noise gate, ±12 semitone octave-glitch
+ * correction against ±4-frame neighbors, 7-frame median filter, integer MIDI
+ * quantization with 3-frame / 0.65-semitone hysteresis lock, 100 ms same-note gap
+ * bridge, and a 140 ms minimum bar duration.
+ */
+internal fun segmentPitchFramesToBars(
+    rawMidis: List<Float?>,
+    rawRms: List<Float>,
+    hopMs: Int = 20,
+): List<PitchBar> {
+    if (rawMidis.isEmpty()) return emptyList()
+
+    val rmsThreshold = maxOf(0.015f, medianOf(rawRms) * 0.22f)
+    val gated = ArrayList<Float?>(rawMidis.size)
+    for (i in rawMidis.indices) {
+        val rms = rawRms.getOrElse(i) { 0f }
+        gated += rawMidis[i]?.takeIf { rms >= rmsThreshold }
+    }
+
+    val corrected = ArrayList<Float?>(gated.size)
+    for (i in gated.indices) {
+        val midi = gated[i]
+        if (midi == null) {
+            corrected += null
+            continue
+        }
+        val neighbors = listOfNotNull(gated.getOrNull(i - 4), gated.getOrNull(i + 4))
+        val firstDiff = neighbors.firstOrNull()?.let { midi - it }
+        val octaveOff = firstDiff != null && abs(firstDiff) in 10.5f..13.5f &&
+            neighbors.all { neighbor ->
+                val diff = midi - neighbor
+                abs(diff) in 10.5f..13.5f && (diff > 0f) == (firstDiff > 0f)
+            }
+        corrected += if (octaveOff) midi - (if (firstDiff!! > 0f) 12f else -12f) else midi
+    }
+
+    val smoothed = ArrayList<Float?>(corrected.size)
+    for (i in corrected.indices) {
+        val window = ArrayList<Float>(7)
+        for (offset in -3..3) {
+            corrected.getOrNull(i + offset)?.let { window += it }
+        }
+        if (window.size >= 4) {
+            window.sort()
+            smoothed += window[window.size / 2]
+        } else {
+            smoothed += null
+        }
+    }
+
+    val locked = ArrayList<Int?>(smoothed.size)
+    var lock: Int? = null
+    var candidate: Int? = null
+    var candidateFrames = 0
+    for (value in smoothed) {
+        if (value == null) {
+            locked += null
+            lock = null
+            candidate = null
+            candidateFrames = 0
+            continue
+        }
+        val current = lock
+        if (current == null) {
+            lock = round(value).toInt()
+            locked += lock
+            continue
+        }
+        if (abs(value - current) <= 0.65f) {
+            candidate = null
+            candidateFrames = 0
+            locked += current
+            continue
+        }
+        val quantized = round(value).toInt()
+        if (quantized == current) {
+            candidate = null
+            candidateFrames = 0
+            locked += current
+            continue
+        }
+        if (quantized == candidate) {
+            candidateFrames++
+        } else {
+            candidate = quantized
+            candidateFrames = 1
+        }
+        if (candidateFrames >= 3) {
+            lock = quantized
+            candidate = null
+            candidateFrames = 0
+        }
+        locked += lock
+    }
+
+    val segments = ArrayList<IntArray>() // [midi, startFrame, endFrameExclusive]
+    var index = 0
+    while (index < locked.size) {
+        val note = locked[index]
+        if (note == null) {
+            index++
+            continue
+        }
+        var end = index + 1
+        while (end < locked.size && locked[end] == note) end++
+        segments += intArrayOf(note, index, end)
+        index = end
+    }
+
+    val merged = ArrayList<IntArray>()
+    for (segment in segments) {
+        val last = merged.lastOrNull()
+        if (last != null && last[0] == segment[0] && (segment[1] - last[2]) * hopMs <= 100) {
+            last[2] = maxOf(last[2], segment[2])
+        } else {
+            merged += segment.copyOf()
+        }
+    }
+
+    return merged.mapNotNull { segment ->
+        val startMs = segment[1].toLong() * hopMs
+        val endMs = segment[2].toLong() * hopMs
+        if (endMs - startMs < 140L) null else PitchBar(startMs = startMs, endMs = endMs, midi = segment[0].toFloat())
+    }
+}
+
+/**
+ * Upgrades legacy v1 pitch tracks: snaps bars to integer MIDI, merges adjacent
+ * same-note bars with gaps up to 100 ms, and drops bars shorter than 140 ms.
+ */
+fun smoothPitchTrack(track: PitchTrack): PitchTrack {
+    if (track.version >= 2 || track.bars.isEmpty()) return track
+    val merged = ArrayList<PitchBar>()
+    for (bar in track.bars) {
+        val snapped = round(bar.midi)
+        val last = merged.lastOrNull()
+        if (last != null && last.midi == snapped && bar.startMs <= last.endMs + 100L) {
+            merged[merged.size - 1] = last.copy(endMs = maxOf(last.endMs, bar.endMs))
+        } else {
+            merged += PitchBar(startMs = bar.startMs, endMs = bar.endMs, midi = snapped)
+        }
+    }
+    val bars = merged.filter { it.endMs - it.startMs >= 140L }
+    return track.copy(version = 2, bars = bars)
 }

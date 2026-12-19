@@ -203,14 +203,18 @@ fun extractLocalPitchTrack(
     var writePos = 0
     var totalSamples = 0L
     var sinceEmit = 0
-    val times = ArrayList<Long>()
     val rawMidi = ArrayList<Float?>()
+    val rawRms = ArrayList<Float>()
 
     fun emitFrame() {
         for (i in 0 until frameSize) frame[i] = ring[(writePos + i) % frameSize]
+        var energy = 0.0
+        for (i in 0 until frameSize) {
+            val v = frame[i]
+            energy += v * v
+        }
+        rawRms += sqrt(energy / frameSize).toFloat()
         rawMidi += detector.detectMidi(frame)
-        val centerSamples = totalSamples - frameSize / 2
-        times += max(0L, centerSamples * 1000L / sampleRate)
         sinceEmit = 0
     }
 
@@ -240,63 +244,8 @@ fun extractLocalPitchTrack(
         }
     }
 
-    // 5-frame median smoothing, requiring at least 3 valid frames in the window.
-    val smoothed = ArrayList<Float?>(rawMidi.size)
-    for (i in rawMidi.indices) {
-        val window = ArrayList<Float>(5)
-        for (offset in -2..2) {
-            val j = i + offset
-            if (j in rawMidi.indices) rawMidi[j]?.let { window += it }
-        }
-        if (window.size >= 3) {
-            window.sort()
-            smoothed += window[window.size / 2]
-        } else {
-            smoothed += null
-        }
-    }
-
-    // Merge same-pitch segments and drop fragments shorter than 80ms.
-    val bars = ArrayList<PitchBar>()
-    var segmentStart = -1
-    var segmentSum = 0.0
-    var segmentCount = 0
-
-    fun closeSegment(endIndex: Int) {
-        if (segmentStart < 0) return
-        val startMs = times[segmentStart]
-        val endMs = times[endIndex] + hopMs
-        if (endMs - startMs >= 80L && segmentCount > 0) {
-            bars += PitchBar(startMs = startMs, endMs = endMs, midi = (segmentSum / segmentCount).toFloat())
-        }
-        segmentStart = -1
-        segmentSum = 0.0
-        segmentCount = 0
-    }
-
-    for (i in smoothed.indices) {
-        val midi = smoothed[i]
-        if (midi == null) {
-            closeSegment(i - 1)
-            continue
-        }
-        if (segmentStart < 0) {
-            segmentStart = i
-            segmentSum = midi.toDouble()
-            segmentCount = 1
-        } else if (abs(midi - (segmentSum / segmentCount).toFloat()) <= 0.5f) {
-            segmentSum += midi
-            segmentCount++
-        } else {
-            closeSegment(i - 1)
-            segmentStart = i
-            segmentSum = midi.toDouble()
-            segmentCount = 1
-        }
-    }
-    if (segmentStart >= 0) closeSegment(smoothed.size - 1)
-
-    return PitchTrack(version = 1, sampleRate = sampleRate, hopMs = hopMs, bars = bars)
+    val bars = segmentPitchFramesToBars(rawMidi, rawRms, hopMs)
+    return PitchTrack(version = 2, sampleRate = sampleRate, hopMs = hopMs, bars = bars)
 }
 
 private class MonoF32Reader(path: Path) : Closeable {

@@ -8,7 +8,10 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
+#include <io.h>
 #include <wchar.h>
+#else
+#include <unistd.h>
 #endif
 
 #define LX_KARAOKE_RATE 44100
@@ -39,11 +42,11 @@ static FILE* lx_karaoke_open_file(const char* path, int write) {
     wchar_t* wide = lx_karaoke_utf8_to_wide(path);
     if (!wide) return NULL;
     FILE* file = NULL;
-    if (_wfopen_s(&file, wide, write ? L"wb" : L"rb") != 0) file = NULL;
+    if (_wfopen_s(&file, wide, write ? L"wb+" : L"rb") != 0) file = NULL;
     free(wide);
     return file;
 #else
-    return fopen(path, write ? "wb" : "rb");
+    return fopen(path, write ? "wb+" : "rb");
 #endif
 }
 
@@ -52,6 +55,25 @@ static int lx_karaoke_seek_file(FILE* file, ma_int64 byte_offset) {
     return _fseeki64(file, byte_offset, SEEK_SET);
 #else
     return fseeko(file, (off_t)byte_offset, SEEK_SET);
+#endif
+}
+
+static ma_int64 lx_karaoke_file_bytes(FILE* file) {
+#ifdef _WIN32
+    if (_fseeki64(file, 0, SEEK_END) != 0) return -1;
+    return _ftelli64(file);
+#else
+    if (fseeko(file, 0, SEEK_END) != 0) return -1;
+    return (ma_int64)ftello(file);
+#endif
+}
+
+static void lx_karaoke_truncate_file(FILE* file, ma_int64 byte_len) {
+    fflush(file);
+#ifdef _WIN32
+    (void)_chsize_s(_fileno(file), byte_len);
+#else
+    (void)ftruncate(fileno(file), (off_t)byte_len);
 #endif
 }
 
@@ -177,6 +199,7 @@ typedef struct lx_karaoke {
     ma_uint64 rec_frames;
 
     MA_ATOMIC(8, ma_uint64) frame_cursor;
+    MA_ATOMIC(8, ma_uint64) mic_seek_frame;
     MA_ATOMIC(4, ma_uint32) acc_gain_bits;
     MA_ATOMIC(4, ma_uint32) voc_gain_bits;
     MA_ATOMIC(4, ma_uint32) reverb_wet_bits;
@@ -329,12 +352,39 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
     ma_atomic_compare_exchange_strong_64(&p->frame_cursor, &expected, start + (ma_uint64)frame_count);
 }
 
+static void lx_karaoke_apply_mic_seek(lx_karaoke* p) {
+    const ma_uint64 pending = ma_atomic_exchange_64(&p->mic_seek_frame, UINT64_MAX);
+    if (pending == UINT64_MAX || !p->mic_out) return;
+    const ma_int64 target_bytes = (ma_int64)pending * (ma_int64)sizeof(float);
+    fflush(p->mic_out);
+    const ma_int64 cur_bytes = lx_karaoke_file_bytes(p->mic_out);
+    if (cur_bytes < 0) return;
+    if (target_bytes < cur_bytes) {
+        lx_karaoke_truncate_file(p->mic_out, target_bytes);
+        lx_karaoke_seek_file(p->mic_out, target_bytes);
+    } else if (target_bytes > cur_bytes) {
+        static const char zeros[4096] = {0};
+        ma_int64 remaining = target_bytes - cur_bytes;
+        while (remaining > 0) {
+            const size_t chunk = remaining > (ma_int64)sizeof(zeros) ? sizeof(zeros) : (size_t)remaining;
+            if (fwrite(zeros, 1, chunk, p->mic_out) != chunk) break;
+            remaining -= (ma_int64)chunk;
+        }
+        lx_karaoke_seek_file(p->mic_out, target_bytes);
+    } else {
+        lx_karaoke_seek_file(p->mic_out, target_bytes);
+    }
+}
+
 static void lx_karaoke_capture_callback(ma_device* device, void* output, const void* input, ma_uint32 frame_count) {
     (void)output;
     lx_karaoke* p = (lx_karaoke*)device->pUserData;
     const float* samples = (const float*)input;
     if (!p || !samples || frame_count == 0) return;
-    if (p->mic_out) fwrite(samples, sizeof(float), frame_count, p->mic_out);
+    if (p->mic_out) {
+        lx_karaoke_apply_mic_seek(p);
+        fwrite(samples, sizeof(float), frame_count, p->mic_out);
+    }
     ma_uint32 written = ma_atomic_load_32(&p->mic_written);
     for (ma_uint32 i = 0; i < frame_count; i++) {
         p->mic_ring[written % LX_KARAOKE_MIC_RING] = samples[i];
@@ -443,6 +493,7 @@ static void lx_karaoke_init_defaults(lx_karaoke* p, int mode, int silent) {
     lx_karaoke_store_wet(&p->reverb_wet_bits, 0.0f);
     ma_atomic_store_i32(&p->rec_offset_frames, 0);
     ma_atomic_store_64(&p->frame_cursor, 0);
+    ma_atomic_store_64(&p->mic_seek_frame, UINT64_MAX);
     ma_atomic_store_32(&p->mic_written, 0);
     ma_atomic_store_32(&p->mic_popped, 0);
 }
@@ -592,6 +643,7 @@ LX_EXPORT int lx_karaoke_seek_ms(void* handle, int64_t ms) {
         if (frame > p->total_frames) frame = p->total_frames;
     }
     ma_atomic_store_64(&p->frame_cursor, frame);
+    ma_atomic_store_64(&p->mic_seek_frame, frame);
     return 0;
 }
 
