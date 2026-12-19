@@ -292,7 +292,9 @@ fun TrackActionSheet(
     onDownload: () -> Unit,
     onRemoveFromPlaylist: (() -> Unit)? = null,
     onMoveWithinPlaylist: ((Int) -> Unit)? = null,
-    onPrepareKaraoke: (() -> Unit)? = null
+    onPrepareKaraoke: (() -> Unit)? = null,
+    isInKaraokePlaylist: Boolean = false,
+    onToggleKaraokePlaylist: (() -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     DesktopActionDialog(onDismiss = onDismiss) {
@@ -334,6 +336,15 @@ fun TrackActionSheet(
             if (onPrepareKaraoke != null) {
                 SheetActionRow(Icons.Rounded.Mic, "提前准备 K 歌伴奏") {
                     onPrepareKaraoke(); onDismiss()
+                }
+            }
+            if (onToggleKaraokePlaylist != null) {
+                SheetActionRow(
+                    icon = Icons.Rounded.Mic,
+                    label = if (isInKaraokePlaylist) "移出卡拉OK歌单" else "加入卡拉OK歌单（排队解析）",
+                    iconTint = if (isInKaraokePlaylist) lxColors.danger else lxColors.textPrimary
+                ) {
+                    onToggleKaraokePlaylist(); onDismiss()
                 }
             }
             SheetActionRow(

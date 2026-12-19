@@ -20,6 +20,7 @@ class KaraokeLocalStore(private val rootDir: Path) {
     private val configFile: Path get() = rootDir.resolve("karaoke-config.json")
     private val recordsFile: Path get() = rootDir.resolve("karaoke-records.json")
     private val latencyFile: Path get() = rootDir.resolve("karaoke-latency.json")
+    private val playlistFile: Path get() = rootDir.resolve("karaoke-playlist.json")
 
     private inline fun <reified T> readJsonOrNull(file: Path): T? {
         if (!Files.isRegularFile(file)) return null
@@ -89,6 +90,60 @@ class KaraokeLocalStore(private val rootDir: Path) {
         if (path.isNullOrBlank()) return
         if (records.any { !it.deleted && it.localAudioPath == path }) return
         runCatching { Files.deleteIfExists(Path.of(path)) }
+    }
+
+    @Synchronized
+    fun listPlaylist(): List<KaraokePlaylistItem> =
+        loadPlaylistInternal()
+            .filterNot { it.deleted }
+            .sortedByDescending { it.addedAt }
+
+    private fun loadPlaylistInternal(): List<KaraokePlaylistItem> =
+        readJsonOrNull<List<KaraokePlaylistItem>>(playlistFile).orEmpty()
+
+    private fun writePlaylist(items: List<KaraokePlaylistItem>) {
+        writeJson(playlistFile, json.encodeToString(items))
+    }
+
+    @Synchronized
+    fun addToPlaylist(item: KaraokePlaylistItem) {
+        val now = System.currentTimeMillis()
+        val normalized = item.copy(
+            addedAt = if (item.addedAt <= 0L) now else item.addedAt,
+            updatedAt = if (item.updatedAt <= 0L) now else item.updatedAt,
+        )
+        val updated = loadPlaylistInternal().filterNot { it.songKey == normalized.songKey } + normalized
+        writePlaylist(updated)
+    }
+
+    @Synchronized
+    fun removeFromPlaylist(songKey: String) {
+        val existing = loadPlaylistInternal()
+        val target = existing.firstOrNull { it.songKey == songKey } ?: return
+        if (target.deleted) return
+        val tombstone = target.copy(
+            deleted = true,
+            updatedAt = maxOf(System.currentTimeMillis(), target.updatedAt + 1L),
+        )
+        writePlaylist(existing.map { if (it.songKey == songKey) tombstone else it })
+    }
+
+    /** Merges server playlist rows by `updatedAt` (last write wins) and returns active items. */
+    @Synchronized
+    fun mergeRemotePlaylist(remoteItems: List<KaraokePlaylistItem>): List<KaraokePlaylistItem> {
+        val merged = loadPlaylistInternal().associateBy { it.songKey }.toMutableMap()
+        for (remote in remoteItems) {
+            val local = merged[remote.songKey]
+            merged[remote.songKey] = when {
+                local == null -> remote
+                remote.updatedAt > local.updatedAt -> remote
+                remote.updatedAt == local.updatedAt && remote.stemReady && !local.stemReady ->
+                    local.copy(stemReady = true)
+                else -> local
+            }
+        }
+        writePlaylist(merged.values.toList())
+        return merged.values.filterNot { it.deleted }.sortedByDescending { it.addedAt }
     }
 
     private fun loadLatencyProfilesInternal(): List<LatencyProfile> =

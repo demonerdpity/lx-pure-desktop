@@ -94,7 +94,13 @@ import com.lxpure.music.core.sync.emptyLxSnapshot
 import com.lxpure.music.ui.settings.DesktopOriginalSettingsScreen
 import com.lxpure.music.core.karaoke.DesktopKaraokePrepState
 import com.lxpure.music.core.karaoke.KaraokeLocalStore
+import com.lxpure.music.core.karaoke.KaraokePlaylistItem
 import com.lxpure.music.core.karaoke.KaraokePrepManager
+import com.lxpure.music.core.karaoke.KaraokeQueueItemStatus
+import com.lxpure.music.core.karaoke.KaraokeQueueProgress
+import com.lxpure.music.core.karaoke.karaokeSongKey
+import com.lxpure.music.core.karaoke.karaokeStemKey
+import com.lxpure.music.ui.karaoke.DesktopKaraokePlaylistPane
 import com.lxpure.music.ui.karaoke.DesktopKaraokeScreen
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
@@ -636,6 +642,9 @@ fun main(args: Array<String>) {
             val karaokePrepManager = remember(karaokeStore) {
                 karaokeStore?.let { KaraokePrepManager(it) }
             }
+            LaunchedEffect(karaokePrepManager) {
+                karaokePrepManager?.loadAndSyncPlaylist { session.resolveAudioPathForKaraoke(it) }
+            }
             DisposableEffect(karaokePrepManager) {
                 onDispose { karaokePrepManager?.close() }
             }
@@ -923,6 +932,14 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     val notice by session.notice.collectAsState()
     val karaokePrepFlow=remember(karaokePrepManager){karaokePrepManager?.activeJob?:MutableStateFlow<DesktopKaraokePrepState?>(null)}
     val karaokePrep by karaokePrepFlow.collectAsState()
+    val karaokePlaylistFlow=remember(karaokePrepManager){karaokePrepManager?.playlistItems?:MutableStateFlow<List<KaraokePlaylistItem>>(emptyList())}
+    val karaokePlaylist by karaokePlaylistFlow.collectAsState()
+    val karaokeStatusFlow=remember(karaokePrepManager){karaokePrepManager?.queueStatuses?:MutableStateFlow<Map<String,KaraokeQueueProgress>>(emptyMap())}
+    val karaokeStatuses by karaokeStatusFlow.collectAsState()
+    val karaokeReadyCount=karaokePlaylist.count { item ->
+        val status=karaokeStatuses[karaokeStemKey(item.songKey,item.durationMs)]?.status
+        status==KaraokeQueueItemStatus.READY_LOCAL || status==KaraokeQueueItemStatus.READY_CLOUD || (status==null && item.stemReady)
+    }
     val pending=rememberCoroutineScope()
     val snackbar=remember{SnackbarHostState()}
     fun showMusicNotice(message:String?) {
@@ -1495,6 +1512,27 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                         if(state.currentTrack?.id==id)alert="请先切换到其他曲目，再移除此离线文件。"
                         else downloads?.remove(id,false)
                     })
+            } else if (collection == "卡拉OK歌单") {
+                val manager = karaokePrepManager
+                DesktopKaraokePlaylistPane(
+                    items = karaokePlaylist,
+                    statuses = karaokeStatuses,
+                    onBack = { selectDestination(DesktopDestination.Library) },
+                    onSing = { item ->
+                        val track = manager?.decodeTrack(item)
+                        if (track != null) {
+                            session.pauseIfPlaying()
+                            onOpenKaraoke?.invoke(track)
+                        }
+                    },
+                    onRemove = { item ->
+                        manager?.removeFromKaraokePlaylist(item.songKey)
+                        showMusicNotice("已从卡拉OK歌单移除《${item.title}》")
+                    },
+                    onSyncOrRetry = {
+                        manager?.retryUnreadyInPlaylist { session.resolveAudioPathForKaraoke(it) }
+                        showMusicNotice("正在同步云端歌单并解析未就绪伴奏…")
+                    })
             } else if(collection!=null) {
                 val label=requireNotNull(collection)
                 val origin=collectionOrigin(label)
@@ -1554,7 +1592,8 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                             }
                             if(filter.isBlank()) item {
                                 DesktopLibraryTiles((localFavorites.size+remoteFavorites.size),localTracks.size,profile.recent.size,
-                                    downloadRows.count { it.status==DownloadStatus.COMPLETED }) { name ->
+                                    downloadRows.count { it.status==DownloadStatus.COMPLETED },
+                                    karaokeCount=karaokePlaylist.size,karaokeReady=karaokeReadyCount) { name ->
                                     collection=name;filter=""
                                 }
                             }
@@ -1798,6 +1837,19 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                     {
                         manager.startOrReuse(track) { session.resolveAudioPathForKaraoke(track) }
                         showMusicNotice("已在后台准备《${track.title}》K 歌伴奏")
+                    }
+                },
+                isInKaraokePlaylist=karaokePlaylist.any { it.songKey==karaokeSongKey(track.title,track.artist) },
+                onToggleKaraokePlaylist=karaokePrepManager?.let { manager ->
+                    {
+                        val songKey=karaokeSongKey(track.title,track.artist)
+                        if(karaokePlaylist.any { it.songKey==songKey }) {
+                            manager.removeFromKaraokePlaylist(songKey)
+                            showMusicNotice("已从卡拉OK歌单移除《${track.title}》")
+                        } else {
+                            manager.addToKaraokePlaylist(track) { session.resolveAudioPathForKaraoke(it) }
+                            showMusicNotice("已加入卡拉OK歌单，正在后台排队解析…")
+                        }
                     }
                 })
             }

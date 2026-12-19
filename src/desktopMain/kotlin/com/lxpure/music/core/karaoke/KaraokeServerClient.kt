@@ -17,6 +17,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -395,6 +397,52 @@ class KaraokeServerClient(
             .build()
         val response = json.decodeFromString<LatencyProfileResponse>(executeForBody(request))
         response.profile ?: throw IllegalStateException("Karaoke 服务未返回延迟档案")
+    }
+
+    /** GET /api/v1/playlist?since=<ms>; returns playlist rows (deleted tombstones included). */
+    suspend fun pullPlaylist(
+        config: KaraokeServerConfig,
+        since: Long = 0L,
+    ): Result<List<KaraokePlaylistItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = apiUrl(config, "playlist").newBuilder()
+                .addQueryParameter("since", since.coerceAtLeast(0L).toString())
+                .build()
+            val request = requestBuilder(config, url).get().build()
+            val root = json.parseToJsonElement(executeForBody(request))
+            val array = when (root) {
+                is JsonArray -> root
+                is JsonObject -> (root["items"] ?: root["playlist"] ?: root["songs"]) as? JsonArray
+                else -> null
+            } ?: JsonArray(emptyList())
+            array.map { json.decodeFromString(KaraokePlaylistItem.serializer(), it.toString()) }
+        }
+    }
+
+    /** POST /api/v1/playlist with a JSON-encoded playlist row. */
+    suspend fun pushPlaylistItem(
+        config: KaraokeServerConfig,
+        item: KaraokePlaylistItem,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = json.encodeToString(item)
+                .toRequestBody("application/json; charset=utf-8".toMediaType())
+            val request = requestBuilder(config, apiUrl(config, "playlist")).post(body).build()
+            executeForBody(request)
+            Unit
+        }
+    }
+
+    /** DELETE /api/v1/playlist/{songKey} (server writes a soft-delete tombstone). */
+    suspend fun deletePlaylistItem(
+        config: KaraokeServerConfig,
+        songKey: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val request = requestBuilder(config, apiUrl(config, "playlist", songKey)).delete().build()
+            executeForBody(request)
+            Unit
+        }
     }
 
     companion object {
