@@ -7,7 +7,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -36,10 +35,6 @@ import com.lxpure.music.ui.theme.LocalLxColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.awt.FileDialog
-import java.awt.Frame
-import javax.swing.JFileChooser
-import javax.swing.filechooser.FileNameExtensionFilter
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun DesktopSourceScreen(library:DesktopSourceLibrary,onBack:()->Unit) {
@@ -87,7 +82,6 @@ import javax.swing.filechooser.FileNameExtensionFilter
     }
     Column(Modifier.fillMaxSize(), verticalArrangement=Arrangement.spacedBy(14.dp)) {
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-            IconButton(onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack,"返回设置") }
             Text("自定义音源管理",style=MaterialTheme.typography.headlineMedium,
                 maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f))
             IconButton({export=emptySet()},enabled=entries.isNotEmpty()&&!saving) {
@@ -116,14 +110,9 @@ import javax.swing.filechooser.FileNameExtensionFilter
                     ImportActionTile(Icons.Rounded.Link,"在线链接","粘贴 .js / .json",!saving,
                         {remote="";linkError=null;showUrl=true},tile)
                     ImportActionTile(Icons.Rounded.FolderOpen,"本地文件","选择 .js / .json",!saving,{
-                        val chooser=JFileChooser().apply {
-                            dialogTitle="选择音源文件"
-                            isMultiSelectionEnabled=true
-                            fileSelectionMode=JFileChooser.FILES_ONLY
-                            fileFilter=FileNameExtensionFilter("音源脚本 (*.js, *.json)","js","json")
-                        }
-                        val paths=if(chooser.showOpenDialog(null)==JFileChooser.APPROVE_OPTION)
-                            chooser.selectedFiles.orEmpty().take(30).map{it.toPath()} else emptyList()
+                        val paths=DesktopNativeDialogs.openFiles(
+                            null,"选择音源文件","音源脚本 (*.js, *.json)","*.js;*.json",multiSelect=true
+                        ).take(30)
                         if(paths.isNotEmpty())scope.launch {
                             saving=true
                             val result=withContext(Dispatchers.IO){runCatching{
@@ -229,10 +218,9 @@ import javax.swing.filechooser.FileNameExtensionFilter
                     }
                 }
             }},confirmButton={TextButton({
-                val chosen=FileDialog(null as Frame?,"保存音源包",FileDialog.SAVE).apply {
-                    file=LxScriptParser.defaultExportFileName()
-                    isVisible=true
-                }.files.firstOrNull()?.toPath()
+                val chosen=DesktopNativeDialogs.saveFile(
+                    null,"保存音源包",LxScriptParser.defaultExportFileName(),"洛雪音源包 (*.json)","*.json"
+                )
                 if(chosen!=null) scope.launch {
                     saving=true
                     val result=withContext(Dispatchers.IO) {runCatching {library.writeExport(chosen,checked)}}

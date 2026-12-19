@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,12 +22,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -80,24 +79,28 @@ internal fun DesktopOriginalSettingsScreen(
     val lxColors = LocalLxColors.current
     val readyCount = sources.count { it.enabled && it.status == UserApiRuntimeStatus.READY }
 
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
     Column(
         modifier = Modifier
-            .fillMaxSize()
+            .widthIn(max = 760.dp)
+            .fillMaxWidth()
+            .fillMaxHeight()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = lxColors.textPrimary)
-            }
-            Text("设置", style = MaterialTheme.typography.titleLarge, color = lxColors.textPrimary)
+            Text("设置", style = MaterialTheme.typography.headlineMedium, color = lxColors.textPrimary)
         }
 
         LazyColumn(
-            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 6.dp, bottom = bottomPadding),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = bottomPadding),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // 1. Featured Custom Source Entry
@@ -377,6 +380,7 @@ internal fun DesktopOriginalSettingsScreen(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -392,7 +396,7 @@ private fun SettingsGroup(
             color = lxColors.textTertiary,
             modifier = Modifier.padding(horizontal = 4.dp)
         )
-        GlassCard(cornerRadius = 18.dp) {
+        GlassCard(cornerRadius = 16.dp) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 content()
             }

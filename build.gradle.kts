@@ -55,10 +55,12 @@ compose.desktop {
             vendor = "LX Pure Desk contributors"
             modules("java.desktop", "java.logging", "java.net.http", "java.sql", "jdk.crypto.ec", "jdk.unsupported")
             windows {
+                iconFile.set(project.file("src/desktopMain/resources/lx/app-icon.ico"))
                 perUserInstall = true
-                dirChooser = false
-                menuGroup = "LX Pure Desk"
-                shortcut = false
+                dirChooser = true
+                menuGroup = "轻雪音乐"
+                shortcut = true
+                menu = true
             }
         }
     }

@@ -2,8 +2,12 @@ package com.lxpure.music.ui.discover
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,13 +19,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -51,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -187,10 +192,8 @@ internal fun DiscoverScreen(
     }
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(top = 12.dp, bottom = bottomPadding),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 16.dp, bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(22.dp)
     ) {
         item {
@@ -277,49 +280,11 @@ internal fun DiscoverScreen(
                     }
                 } else {
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 18.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         itemsIndexed(hotPlaylists, key = { idx, p -> "${p.source.code}_${p.id}_$idx" }) { _, playlist ->
-                            Column(
-                                modifier = Modifier
-                                    .width(152.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .clickable { onOpenPlaylist(playlist) }
-                            ) {
-                                Box {
-                                    AlbumArtwork(
-                                        url = playlist.coverUrl,
-                                        contentDescription = playlist.name,
-                                        size = 152.dp,
-                                        cornerRadius = 18.dp
-                                    )
-                                    if (playlist.playCount.isNotBlank()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.TopEnd)
-                                                .padding(8.dp)
-                                                .clip(RoundedCornerShape(50))
-                                                .background(Color.Black.copy(alpha = 0.55f))
-                                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                                        ) {
-                                            Text(
-                                                text = playlist.playCount,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color.White
-                                            )
-                                        }
-                                    }
-                                }
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    text = playlist.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = lxColors.textPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            FeaturedPlaylistCard(playlist) { onOpenPlaylist(playlist) }
                         }
                     }
                 }
@@ -345,43 +310,10 @@ internal fun DiscoverScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         pair.forEach { board ->
-                            val accent = Color(board.accentHex)
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(88.dp)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(
-                                        Brush.linearGradient(
-                                            listOf(
-                                                accent.copy(alpha = if (lxColors.isDark) 0.34f else 0.20f),
-                                                lxColors.surfaceElevated
-                                            )
-                                        )
-                                    )
-                                    .clickable { onOpenLeaderboard(board) }
-                                    .padding(16.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.align(Alignment.CenterStart),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Text(
-                                        text = board.name,
-                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = lxColors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = board.subtitle,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = lxColors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
+                            LeaderboardCard(
+                                board = board,
+                                modifier = Modifier.weight(1f)
+                            ) { onOpenLeaderboard(board) }
                         }
                         if (pair.size == 1) {
                             Spacer(Modifier.weight(1f))
@@ -389,6 +321,143 @@ internal fun DiscoverScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FeaturedPlaylistCard(
+    playlist: OnlinePlaylist,
+    onClick: () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val elevation by animateFloatAsState(
+        targetValue = if (hovered) 14f else 0f,
+        label = "featuredPlaylistElevation"
+    )
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        modifier = Modifier
+            .width(160.dp)
+            .shadow(elevation.dp, shape, clip = false)
+            .clip(shape)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+    ) {
+        Box {
+            AlbumArtwork(
+                url = playlist.coverUrl,
+                contentDescription = playlist.name,
+                size = 160.dp,
+                cornerRadius = 16.dp
+            )
+            if (hovered) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .clip(shape)
+                        .background(Color.White.copy(alpha = if (lxColors.isDark) 0.07f else 0.12f))
+                )
+            }
+            if (playlist.playCount.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = playlist.playCount,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White
+                    )
+                }
+            }
+            if (hovered) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .size(36.dp)
+                        .shadow(8.dp, CircleShape)
+                        .clip(CircleShape)
+                        .background(lxColors.accent),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "播放歌单",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = playlist.name,
+            style = MaterialTheme.typography.titleMedium,
+            color = lxColors.textPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun LeaderboardCard(
+    board: LeaderboardItem,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val accent = Color(board.accentHex)
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = modifier
+            .height(88.dp)
+            .clip(shape)
+            .background(
+                Brush.linearGradient(
+                    listOf(
+                        accent.copy(alpha = if (lxColors.isDark) 0.34f else 0.20f),
+                        lxColors.surfaceElevated
+                    )
+                )
+            )
+            .border(
+                BorderStroke(
+                    1.dp,
+                    if (hovered) accent.copy(alpha = 0.75f) else lxColors.hairline
+                ),
+                shape
+            )
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(16.dp)
+    ) {
+        Column(
+            modifier = Modifier.align(Alignment.CenterStart),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = board.name,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = lxColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = board.subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = lxColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -465,7 +534,7 @@ internal fun OnlinePlaylistDetailScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
+            .padding(top = 8.dp)
     ) {
         Row(
             modifier = Modifier
@@ -551,20 +620,24 @@ internal fun OnlinePlaylistDetailScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                                    .padding(horizontal = 24.dp, vertical = 18.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                AlbumArtwork(
-                                    url = res.playlist.coverUrl.ifBlank { coverUrl },
-                                    contentDescription = res.playlist.name,
-                                    size = 98.dp,
-                                    cornerRadius = 18.dp
-                                )
-                                Spacer(Modifier.width(16.dp))
+                                Box(
+                                    modifier = Modifier.shadow(16.dp, RoundedCornerShape(16.dp), clip = false)
+                                ) {
+                                    AlbumArtwork(
+                                        url = res.playlist.coverUrl.ifBlank { coverUrl },
+                                        contentDescription = res.playlist.name,
+                                        size = 140.dp,
+                                        cornerRadius = 16.dp
+                                    )
+                                }
+                                Spacer(Modifier.width(20.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = res.playlist.name,
-                                        style = MaterialTheme.typography.titleLarge,
+                                        style = MaterialTheme.typography.headlineMedium,
                                         color = lxColors.textPrimary,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
@@ -578,8 +651,8 @@ internal fun OnlinePlaylistDetailScreen(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = lxColors.textSecondary
                                     )
-                                    Spacer(Modifier.height(10.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Spacer(Modifier.height(14.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Button(
                                             enabled = res.tracks.isNotEmpty(),
                                             onClick = { if (res.tracks.isNotEmpty()) onPlayTracks(res.tracks, 0) },
@@ -588,11 +661,11 @@ internal fun OnlinePlaylistDetailScreen(
                                                 containerColor = lxColors.accent,
                                                 contentColor = onPrimaryColor
                                             ),
-                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                                            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp)
                                         ) {
-                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("播放全部", style = MaterialTheme.typography.labelMedium)
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("播放全部", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold))
                                         }
                                         OutlinedButton(
                                             onClick = {
@@ -602,11 +675,12 @@ internal fun OnlinePlaylistDetailScreen(
                                             },
                                             enabled = !isSaved && res.tracks.isNotEmpty(),
                                             shape = RoundedCornerShape(50),
-                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                            border = BorderStroke(1.dp, lxColors.hairline),
+                                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
                                         ) {
-                                            Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(if (isSaved) "已收藏" else "收藏", style = MaterialTheme.typography.labelMedium)
+                                            Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(if (isSaved) "已收藏" else "收藏", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold))
                                         }
                                     }
                                 }

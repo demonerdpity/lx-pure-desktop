@@ -27,6 +27,7 @@ import com.lxpure.music.ui.components.BentoCollectionCard
 import com.lxpure.music.ui.components.AddToPlaylistSheet
 import com.lxpure.music.ui.components.PlaylistSheetEntry
 import com.lxpure.music.ui.components.DesktopArtworkCache
+import com.lxpure.music.ui.components.extractAmbientPalette
 import com.lxpure.music.ui.components.SimpleTextInputDialog
 import com.lxpure.music.ui.discover.DiscoverScreen
 import com.lxpure.music.ui.discover.DiscoverSessionState
@@ -49,9 +50,9 @@ import com.lxpure.music.ui.components.TrackActionSheet
 import com.lxpure.music.ui.components.TrackListItem
 import com.lxpure.music.ui.components.PlaylistLibraryRow
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.WarningAmber
 import com.lxpure.music.core.userapi.DesktopSourceHttp
 import com.lxpure.music.core.userapi.DesktopAudioRanges
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -69,14 +70,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Tray
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import com.lxpure.music.core.player.AmbientPalette
 import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.musicsdk.LxTrackMatch
 import com.lxpure.music.core.player.PlayerState
@@ -112,15 +112,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import java.awt.FileDialog
 import java.net.URI
 import java.awt.Dimension
-import java.awt.Frame
 import java.awt.SystemTray
-import javax.swing.JFileChooser
-import javax.swing.JOptionPane
 import java.awt.GraphicsEnvironment
-import javax.swing.filechooser.FileNameExtensionFilter
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -518,7 +513,39 @@ fun main(args: Array<String>) {
             val notice=(failure as? com.lxpure.music.core.sync.LxSyncException)?.message
                 ?: "本机资料暂时无法安全打开。原有歌单和设置未改动。"
             if(GraphicsEnvironment.isHeadless()) System.err.println(notice)
-            else JOptionPane.showMessageDialog(null,notice,"轻雪音乐",JOptionPane.WARNING_MESSAGE)
+            else application {
+                Window(
+                    onCloseRequest = ::exitApplication,
+                    title = "轻雪音乐",
+                    icon = DesktopAppIcon.rememberPainter(),
+                    resizable = false,
+                    state = rememberWindowState(width = 420.dp, height = 200.dp)
+                ) {
+                    LxPureTheme(ThemeMode.DARK) {
+                        val lx = LocalLxColors.current
+                        Box(Modifier.fillMaxSize().background(lx.background).padding(24.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                Box(
+                                    Modifier.size(42.dp).clip(CircleShape).background(lx.danger.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Rounded.WarningAmber, null, Modifier.size(22.dp), tint = lx.danger)
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("无法打开轻雪音乐", style = MaterialTheme.typography.titleMedium, color = lx.textPrimary)
+                                    Text(notice, style = MaterialTheme.typography.bodyMedium, color = lx.textSecondary)
+                                }
+                            }
+                            Row(Modifier.align(Alignment.BottomEnd)) {
+                                Button(onClick = ::exitApplication) { Text("知道了") }
+                            }
+                        }
+                    }
+                }
+            }
             return
         }
     } else null
@@ -579,6 +606,9 @@ fun main(args: Array<String>) {
             var windowMenu by remember {mutableStateOf(false)}
             val tray=remember { SystemTray.isSupported() }
             val chrome=remember {Platform.isWindows()}
+            val trayState by session.state.collectAsState()
+            val windowPrefs by session.settings.collectAsState()
+            var searchRequest by remember {mutableStateOf(0)}
             LaunchedEffect(sources) {
                 sources?.sources?.drop(1)?.collect {session.invalidatePreloadedSources()}
             }
@@ -590,7 +620,7 @@ fun main(args: Array<String>) {
             LaunchedEffect(appWindow.isMinimized) { windowMinimized=appWindow.isMinimized }
             val windowPlacement=remember {DesktopWindowPlacement()}
             var mountedFrame by remember {mutableStateOf<java.awt.Frame?>(null)}
-            val icon=rememberVectorPainter(Icons.Rounded.MusicNote)
+            val icon=DesktopAppIcon.rememberPainter()
             val closeWindow={windowMenu=false;if(tray)visible=false else exitApplication()}
             val showWindow={
                 appWindow.isMinimized=false
@@ -642,15 +672,16 @@ fun main(args: Array<String>) {
                     Files.writeString(marker,"failed-" + (error::class.simpleName?:"error"))
                 } finally { exitApplication() }
             }
-            if(tray) Tray(icon=icon,tooltip="轻雪音乐",onAction=showWindow) {
-                Item("显示轻雪音乐",onClick=showWindow)
-                Separator()
-                Item("播放／暂停") { session.toggle() }
-                Item("上一首") { session.move(false) }
-                Item("下一首") { session.move(true) }
-                Separator()
-                Item("退出") { exitApplication() }
-            }
+            if(tray) DesktopModernTray(
+                state=trayState,
+                themeMode=windowPrefs.theme,
+                isWindowVisible=visible,
+                onShowWindow=showWindow,
+                onTogglePlayPause={session.toggle()},
+                onPrevious={session.move(false)},
+                onNext={session.move(true)},
+                onQuit={exitApplication()}
+            )
             if (visible) Window(
                 onCloseRequest=closeWindow,title="轻雪音乐",icon=icon,state=appWindow,undecorated=chrome,
                 onPreviewKeyEvent={ event ->
@@ -683,13 +714,18 @@ fun main(args: Array<String>) {
                             windowPlacement.release(frame)
                         }
                     }
-                    val windowPrefs by session.settings.collectAsState()
                     LxPureTheme(windowPrefs.theme) {
                         Box(Modifier.fillMaxSize()) {
                             Column(Modifier.fillMaxSize()) {
-                                DesktopTitleBar(appWindow,windowPlacement,windowMenu,{windowMenu=it},closeWindow)
+                                DesktopTitleBar(appWindow,windowPlacement,windowMenu,{windowMenu=it},closeWindow,
+                                    isDark=LocalLxColors.current.isDark,
+                                    onOpenSearch={searchRequest++},
+                                    onToggleTheme={
+                                        session.setTheme(if(windowPrefs.theme==ThemeMode.LIGHT) ThemeMode.DARK else ThemeMode.LIGHT)
+                                    })
                                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,animationsActive=uiActive)
+                                    DesktopApp(session,host,shortcuts,keyPrefs,sources,downloads,
+                                        animationsActive=uiActive,searchRequest=searchRequest)
                                 }
                             }
                             DesktopResizeOverlay(windowPlacement)
@@ -745,7 +781,7 @@ fun main(args: Array<String>) {
     shortcuts:WindowsHotkeys?, keyPrefs:HotkeyPreferences?,
     sources:com.lxpure.music.core.userapi.DesktopSourceLibrary?,downloads:DesktopDownloads?,
     proofPane:String?=null,proofCloud:LxListPreview?=null,proofSync:LxAutoSync?=null,
-    proofOnDestination:((DesktopDestination)->Unit)?=null,animationsActive:Boolean=true) {
+    proofOnDestination:((DesktopDestination)->Unit)?=null,animationsActive:Boolean=true,searchRequest:Int=0) {
     val localTracks by session.localSongs.collectAsState()
     val profile by session.settings.collectAsState()
     val preference by session.preferredQuality.collectAsState()
@@ -857,6 +893,17 @@ fun main(args: Array<String>) {
         DesktopArtworkCache(sourcesState.filter{it.enabled}.flatMap{it.hosts}.toSet()+official,
             official,runCatching{syncHost?.publicArtworkTransport}.getOrNull(),localFile=localArtworkPaths::get)
     }
+    LaunchedEffect(state.currentTrack?.id,state.currentTrack?.coverUrl) {
+        val coverUrl=state.currentTrack?.coverUrl
+        if(coverUrl.isNullOrBlank()) {
+            session.setAmbientPalette(AmbientPalette())
+            return@LaunchedEffect
+        }
+        val bitmap=runCatching {artwork.image(coverUrl,thumbnail=true)}.getOrNull()
+        val palette=if(bitmap==null) null
+            else withContext(Dispatchers.Default) {runCatching {extractAmbientPalette(bitmap)}.getOrNull()}
+        session.setAmbientPalette(palette ?: AmbientPalette())
+    }
     LaunchedEffect(settings,sources,artwork) {
         if(settings) {
             artworkBytes=artwork.estimatedCacheBytes()
@@ -920,13 +967,8 @@ fun main(args: Array<String>) {
 
     fun pickM3u() {
         if(m3uBusy)return
-        val chooser=JFileChooser().apply {
-            dialogTitle="选择 UTF-8 本地歌单（只导入同目录或子目录的相对音频）"
-            fileFilter=FileNameExtensionFilter("本地歌单 (.m3u、.m3u8)","m3u","m3u8")
-            isAcceptAllFileFilterUsed=false
-        }
-        if(chooser.showOpenDialog(null)!=JFileChooser.APPROVE_OPTION)return
-        val path=chooser.selectedFile?.toPath() ?: return
+        val path=DesktopNativeDialogs.openFiles(null,"选择 M3U 歌单","M3U 歌单 (*.m3u, *.m3u8)",
+            "*.m3u;*.m3u8",multiSelect=false).firstOrNull() ?: return
         m3uBusy=true
         pending.launch {
             val result=withContext(Dispatchers.IO){runCatching {readLocalPlaylist(path)}}
@@ -958,12 +1000,7 @@ fun main(args: Array<String>) {
         downloads.enqueue(track,preference,profile.automaticCrossPlatform)
     }
     fun scanFolder() {
-        val dialog=JFileChooser().apply {
-            dialogTitle="选择本机音乐文件夹";fileSelectionMode=JFileChooser.DIRECTORIES_ONLY
-            isMultiSelectionEnabled=false
-        }
-        if(dialog.showOpenDialog(null)!=JFileChooser.APPROVE_OPTION) return
-        val path=dialog.selectedFile?.toPath() ?: return
+        val path=DesktopNativeDialogs.pickFolder(null,"选择本地音乐文件夹") ?: return
         scanning=true
         pending.launch {
             val result=runCatching {session.scanLocalFolder(path)}
@@ -975,13 +1012,8 @@ fun main(args: Array<String>) {
     }
     fun pickBackup() {
         if(backupBusy || syncHost==null) return
-        val chooser=JFileChooser().apply {
-            dialogTitle="选择洛雪 v2 的歌单备份"
-            fileFilter=FileNameExtensionFilter("洛雪歌单备份 (.lxmc、.json)","lxmc","json")
-            isAcceptAllFileFilterUsed=false
-        }
-        if(chooser.showOpenDialog(null)!=JFileChooser.APPROVE_OPTION) return
-        val path=chooser.selectedFile?.toPath() ?: return
+        val path=DesktopNativeDialogs.openFiles(null,"导入洛雪歌单备份","洛雪歌单 (*.lxmc, *.json)",
+            "*.lxmc;*.json",multiSelect=false).firstOrNull() ?: return
         backupBusy=true
         pending.launch {
             val result=withContext(Dispatchers.IO) { runCatching { readLxPlaylistBackup(path) } }
@@ -993,10 +1025,8 @@ fun main(args: Array<String>) {
         }
     }
     fun pick() {
-        val found=FileDialog(null as Frame?,"选择本地音乐",FileDialog.LOAD).apply {
-            isMultipleMode=true
-            isVisible=true
-        }.files.map { it.toPath() }
+        val found=DesktopNativeDialogs.openFiles(null,"打开本地音频","音频文件",
+            "*.flac;*.mp3;*.wav;*.m4a;*.ogg;*.opus",multiSelect=true)
         if(found.isNotEmpty()) {
             player=true
             pending.launch { session.open(found) }
@@ -1059,6 +1089,48 @@ fun main(args: Array<String>) {
     }
     val expanded=player && state.currentTrack!=null
     if(proofOnDestination!=null) LaunchedEffect(currentDestination) {proofOnDestination(currentDestination)}
+    LaunchedEffect(searchRequest) {
+        if(searchRequest>0) selectDestination(DesktopDestination.Search)
+    }
+    val activeShortcut=if(currentDestination==DesktopDestination.Library) when(collection) {
+        "我喜欢的" -> "favorites"
+        "本地音乐" -> "local"
+        "离线下载" -> "downloads"
+        "最近播放" -> "recent"
+        else -> null
+    } else null
+    val sidebarPlaylists=buildList {
+        userLists.forEach { view ->
+            add(SidebarPlaylistItem(
+                id="user:"+view.id,name=view.title,count=view.tracks.size,
+                selected=currentDestination==DesktopDestination.Library && requestedList==view.id,
+                onClick={
+                    selectDestination(DesktopDestination.Library)
+                    requestedList=view.id
+                }
+            ))
+        }
+        profile.localPlaylists.forEach { list ->
+            add(SidebarPlaylistItem(
+                id="local:"+list.id,name=list.title,count=list.trackIds.size,
+                selected=currentDestination==DesktopDestination.Library && localListId==list.id,
+                onClick={
+                    selectDestination(DesktopDestination.Library)
+                    localListId=list.id
+                }
+            ))
+        }
+        profile.networkPlaylists.forEach { list ->
+            add(SidebarPlaylistItem(
+                id="network:"+list.id,name=list.title,count=list.rows.size,
+                selected=currentDestination==DesktopDestination.Library && networkListId==list.id,
+                onClick={
+                    selectDestination(DesktopDestination.Library)
+                    networkListId=list.id
+                }
+            ))
+        }
+    }
     LxPureTheme(mode) {
         val lx=LocalLxColors.current
         CompositionLocalProvider(LocalContentColor provides lx.textPrimary,LocalDesktopArtwork provides artwork,
@@ -1068,7 +1140,14 @@ fun main(args: Array<String>) {
                 if(key.type==KeyEventType.KeyDown && key.isCtrlPressed && key.key==Key.K) {
                     selectDestination(DesktopDestination.Search);true
                 } else false
-              }.focusable()) {
+              }.focusable(),
+              activeShortcut=activeShortcut,
+              onOpenFavorites={selectDestination(DesktopDestination.Library);collection="我喜欢的"},
+              onOpenLocal={selectDestination(DesktopDestination.Library);collection="本地音乐"},
+              onOpenDownloads={selectDestination(DesktopDestination.Library);collection="离线下载"},
+              onOpenRecent={selectDestination(DesktopDestination.Library);collection="最近播放"},
+              playlists=sidebarPlaylists,
+              onCreatePlaylist=if(syncHost!=null || proofPane=="library") ({naming="new";titleInput=""}) else null) {
           Column(Modifier.fillMaxSize()) {
           Box(Modifier.weight(1f).fillMaxWidth().background(lx.background)) {
             val discoveryPlaylist=mobilePlaylist
@@ -1544,9 +1623,24 @@ fun main(args: Array<String>) {
                 }){Text("建立副本")}},dismissButton={TextButton({backupPreview=null}){Text("取消")}})
             }
             availableRelease?.let { update -> AlertDialog(
-                onDismissRequest={availableRelease=null},title={Text("发现正式版本 "+update.tag)},
-                text={Text("可以到项目的 GitHub Releases 查看说明并手动下载。不会自动下载或安装。")},
-                confirmButton={TextButton({
+                onDismissRequest={availableRelease=null},
+                icon={Icon(Icons.Rounded.DownloadDone,null,Modifier.size(28.dp),tint=lx.accent)},
+                title={Text("发现新版本",style=MaterialTheme.typography.titleLarge)},
+                text={
+                    Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .background(lx.accentSoft).padding(horizontal=12.dp,vertical=10.dp),
+                            verticalAlignment=Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.DownloadDone,null,Modifier.size(18.dp),tint=lx.accent)
+                            Spacer(Modifier.width(8.dp))
+                            Text(update.tag,style=MaterialTheme.typography.titleMedium,
+                                color=lx.textPrimary,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        }
+                        Text("可以到项目的 GitHub Releases 查看更新说明并手动下载。不会自动下载或安装。",
+                            style=MaterialTheme.typography.bodyMedium,color=lx.textSecondary)
+                    }
+                },
+                confirmButton={Button({
                     availableRelease=null
                     pending.launch {
                         if(!withContext(Dispatchers.IO){runCatching{
@@ -1554,7 +1648,7 @@ fun main(args: Array<String>) {
                             desktop.browse(update.page)
                         }.isSuccess}) alert="无法打开浏览器。请在 GitHub 项目的 Releases 查看。"
                     }
-                }){Text("查看正式发布")}},
+                }){Text("前往 Release 下载")}},
                 dismissButton={TextButton({availableRelease=null}){Text("稍后")}}
             ) }
             if(showKeys && shortcuts!=null && keyPrefs!=null) AlertDialog(
@@ -1594,7 +1688,19 @@ fun main(args: Array<String>) {
           }
           if(!expanded && state.currentTrack!=null) FloatingMiniPlayer(state,session.progress,
               onExpand={player=true},onTogglePlayPause={session.toggle()},onNext={session.move(true)},
-              onPrevious={session.move(false)},onOpenQueue={queue=true})
+              onPrevious={session.move(false)},onOpenQueue={queue=true},
+              onSeek={session.seek(it)},
+              volume=profile.gain,
+              onVolumeChange={session.volume(it)},
+              isFavorite=state.currentTrack?.id in favorites || state.currentTrack?.id in loved,
+              onToggleFavorite={
+                  state.currentTrack?.let { track ->
+                      if(privateTrack(track) || track.source==MusicSource.SODA) session.toggleLocalFavorite(track.id)
+                      else if(syncHost!=null) syncEdit { syncHost.ledger.setFavorite(track,track.id !in loved) }
+                  }
+              },
+              onCycleRepeat={session.repeat()},
+              queueCount=state.queue.size)
           }
           }
         }

@@ -61,10 +61,13 @@ internal interface NativeSystemMediaApi:Library {
     fun lx_media_close(handle:Pointer)
 }
 
-private fun loadMediaApi():NativeSystemMediaApi {
+internal fun findLxMediaLibraryPath():Path? {
     val packaged=System.getProperty("compose.application.resources.dir")?.let{Path.of(it).resolve("lxmedia.dll")}
-    val library=sequenceOf(packaged,Path.of("build","native","lxmedia.dll"))
-        .filterNotNull().firstOrNull(Files::isRegularFile) ?:error("Windows 媒体组件未安装。")
+    return sequenceOf(packaged,Path.of("build","native","lxmedia.dll"))
+        .filterNotNull().firstOrNull(Files::isRegularFile)
+}
+private fun loadMediaApi():NativeSystemMediaApi {
+    val library=findLxMediaLibraryPath() ?:error("Windows 媒体组件未安装。")
     return Native.load(library.toAbsolutePath().toString(),NativeSystemMediaApi::class.java)
 }
 private fun Int.asHr()="0x"+toUInt().toString(16).padStart(8,'0').uppercase()

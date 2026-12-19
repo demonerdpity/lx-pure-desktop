@@ -61,7 +61,7 @@ Copy-Item (Join-Path $xiph 'libogg-1.3.6\COPYING') (Join-Path $licenses 'Xiph-li
 Copy-Item (Join-Path $xiph 'libvorbis-1.3.7\COPYING') (Join-Path $licenses 'Xiph-libvorbis.txt')
 Copy-Item (Join-Path $xiph 'opus-1.6.1\COPYING') (Join-Path $licenses 'Xiph-libopus.txt')
 Copy-Item (Join-Path $xiph 'opusfile-0.12\COPYING') (Join-Path $licenses 'Xiph-opusfile.txt')
-$line = 'call "{0}" && cl.exe /nologo /O2 /MT /std:c++20 /EHsc /LD "{1}" /Fo"{2}\lxmedia.obj" /Fe"{2}\lxmedia.dll" /link windowsapp.lib runtimeobject.lib user32.lib /INCREMENTAL:NO' -f $vars,(Join-Path $root 'native\windows_media.cpp'),$native
+$line = 'call "{0}" && cl.exe /nologo /O2 /MT /std:c++20 /EHsc /LD "{1}" /Fo"{2}\lxmedia.obj" /Fe"{2}\lxmedia.dll" /link windowsapp.lib runtimeobject.lib user32.lib ole32.lib uuid.lib dwmapi.lib /INCREMENTAL:NO' -f $vars,(Join-Path $root 'native\windows_media.cpp'),$native
 & cmd.exe /D /S /C $line
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Copy-Item (Join-Path $native 'lxmedia.dll') $res

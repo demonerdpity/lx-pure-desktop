@@ -20,12 +20,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.theme.LocalLxColors
 @Composable
@@ -58,17 +64,30 @@ fun TrackListItem(
     onMoreClick: () -> Unit,
     indexLabel: Int? = null,
     showSourceBadge: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showAlbumColumn: Boolean = false
 ) {
     val lxColors = LocalLxColors.current
     val interactionSource = remember { MutableInteractionSource() }
     val hovered by interactionSource.collectIsHoveredAsState()
+    val currentOnMoreClick by rememberUpdatedState(onMoreClick)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
             .background(if (hovered) lxColors.textPrimary.copy(alpha = 0.05f) else Color.Transparent)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                            event.changes.forEach { it.consume() }
+                            currentOnMoreClick()
+                        }
+                    }
+                }
+            }
             .padding(horizontal = 18.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -96,7 +115,7 @@ fun TrackListItem(
                 size = 48.dp,
                 cornerRadius = 11.dp
             )
-            if (isCurrent && indexLabel == null) {
+            if (hovered || (isCurrent && indexLabel == null)) {
                 Box(
                     modifier = Modifier
                         .size(48.dp)
@@ -104,14 +123,23 @@ fun TrackListItem(
                         .background(Color.Black.copy(alpha = 0.48f)),
                     contentAlignment = Alignment.Center
                 ) {
-                    MiniEqualizerIndicator(isPlaying = isPlaying, color = lxColors.accent)
+                    if (isCurrent) {
+                        MiniEqualizerIndicator(isPlaying = isPlaying, color = lxColors.accent)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
         }
 
         Spacer(Modifier.width(13.dp))
 
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(if (showAlbumColumn) 1.35f else 1f)) {
             Text(
                 text = track.title,
                 style = MaterialTheme.typography.titleMedium,
@@ -147,7 +175,7 @@ fun TrackListItem(
                 }
                 val subtitle = buildString {
                     append(track.artist)
-                    if (track.album.isNotBlank()) {
+                    if (track.album.isNotBlank() && !showAlbumColumn) {
                         append(" · ")
                         append(track.album)
                     }
@@ -162,11 +190,42 @@ fun TrackListItem(
             }
         }
 
-        IconButton(onClick = onMoreClick) {
+        if (showAlbumColumn) {
+            Spacer(Modifier.width(14.dp))
+            Text(
+                text = track.album.ifBlank { track.source.displayName },
+                style = MaterialTheme.typography.bodyMedium,
+                color = lxColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(0.85f)
+            )
+        }
+
+        Box(
+            modifier = Modifier.width(52.dp),
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            Text(
+                text = track.formattedDuration,
+                style = MaterialTheme.typography.bodyMedium,
+                color = lxColors.textTertiary,
+                maxLines = 1,
+                textAlign = TextAlign.End
+            )
+        }
+
+        IconButton(
+            onClick = onMoreClick,
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(50))
+                .background(if (hovered) lxColors.accentSoft else Color.Transparent)
+        ) {
             Icon(
                 imageVector = Icons.Rounded.MoreVert,
                 contentDescription = "更多操作",
-                tint = lxColors.textTertiary,
+                tint = if (hovered) lxColors.accent else lxColors.textSecondary,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -195,7 +254,32 @@ fun SmallPillBadge(
         )
     }
 }
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DesktopActionDialog(
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    val shape = RoundedCornerShape(18.dp)
+    Dialog(onDismissRequest = onDismiss) {
+        Box(modifier = Modifier.padding(14.dp)) {
+            Surface(
+                modifier = Modifier
+                    .widthIn(min = 320.dp, max = 420.dp)
+                    .fillMaxWidth()
+                    .shadow(20.dp, shape, clip = false),
+                shape = shape,
+                color = lxColors.glassSurface,
+                contentColor = lxColors.textPrimary,
+                border = BorderStroke(1.dp, lxColors.hairline),
+                tonalElevation = 0.dp
+            ) {
+                content()
+            }
+        }
+    }
+}
+
 @Composable
 fun TrackActionSheet(
     track: Track,
@@ -210,17 +294,12 @@ fun TrackActionSheet(
     onMoveWithinPlaylist: ((Int) -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = lxColors.surfaceElevated,
-        contentColor = lxColors.textPrimary
-    ) {
-        SyncDialogSystemBars(useLightSystemBars = !lxColors.isDark)
-        Column(modifier = Modifier.padding(bottom = 28.dp)) {
+    DesktopActionDialog(onDismiss = onDismiss) {
+        Column(modifier = Modifier.padding(bottom = 8.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AlbumArtwork(url = track.coverUrl, contentDescription = null, size = 48.dp, cornerRadius = 11.dp)
@@ -241,10 +320,8 @@ fun TrackActionSheet(
                     )
                 }
             }
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 8.dp),
-                color = lxColors.hairline
-            )
+            HorizontalDivider(color = lxColors.hairline)
+            Spacer(Modifier.height(4.dp))
             SheetActionRow(Icons.AutoMirrored.Rounded.PlaylistPlay, "下一首播放") {
                 onPlayNext(); onDismiss()
             }
@@ -292,11 +369,15 @@ private fun SheetActionRow(
     iconTint: Color = LocalLxColors.current.textPrimary,
     onClick: () -> Unit
 ) {
+    val lxColors = LocalLxColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 22.dp, vertical = 14.dp),
+            .background(if (hovered) lxColors.textPrimary.copy(alpha = 0.05f) else Color.Transparent)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(22.dp))
@@ -404,7 +485,6 @@ fun PlaylistLibraryRow(title:String,count:Int,coverUrl:String?,external:Boolean,
 data class PlaylistSheetEntry(val id:String,val name:String,val coverUrl:String?,val sourceUrl:String?,
     val trackCount:Int,val privateOnly:Boolean=false)
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddToPlaylistSheet(
     track: Track,
@@ -418,21 +498,12 @@ fun AddToPlaylistSheet(
     val lxColors = LocalLxColors.current
     var showCreateDialog by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        // Desktop/high-DPI view opens fully so the list is available to a mouse wheel immediately.
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = lxColors.surfaceElevated,
-        contentColor = lxColors.textPrimary
-    ) {
-        SyncDialogSystemBars(
-            useLightSystemBars = !lxColors.isDark && !forceDarkStatusBar
-        )
-        Column(modifier = Modifier.padding(bottom = 28.dp)) {
+    DesktopActionDialog(onDismiss = onDismiss) {
+        Column(modifier = Modifier.padding(bottom = 8.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -485,10 +556,13 @@ fun AddToPlaylistSheet(
                     items(playlists, key = { it.id }) { playlist ->
                         val alreadyIn = playlist.id in containedPlaylistIds
                         val isExternal = !playlist.sourceUrl.isNullOrBlank()
+                        val interactionSource = remember { MutableInteractionSource() }
+                        val hovered by interactionSource.collectIsHoveredAsState()
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
+                                .background(if (hovered) lxColors.textPrimary.copy(alpha = 0.05f) else Color.Transparent)
+                                .clickable(interactionSource = interactionSource, indication = null) {
                                     onSelectPlaylist(playlist)
                                     onDismiss()
                                 }

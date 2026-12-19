@@ -1,6 +1,8 @@
 package com.lxpure.desktop
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -12,11 +14,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropSquare
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.FilterNone
-import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +32,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -129,35 +138,44 @@ internal fun isDesktopWindowMinimized(frame:Frame):Boolean {
 }
 
 @Composable internal fun WindowScope.DesktopTitleBar(
-    state:WindowState,placement:DesktopWindowPlacement,menuVisible:Boolean,onMenu:(Boolean)->Unit,onClose:()->Unit
+    state:WindowState,placement:DesktopWindowPlacement,menuVisible:Boolean,onMenu:(Boolean)->Unit,onClose:()->Unit,
+    isDark:Boolean=true,onOpenSearch:(()->Unit)?=null,onToggleTheme:(()->Unit)?=null
 ) {
     val frame=window as Frame
     SideEffect {if(frame.isShowing)placement.reapplyOnRemount(frame)}
+    LaunchedEffect(frame,isDark,placement.maximized) {
+        DesktopNativeDialogs.applyWindowChrome(frame,isDark,rounded=!placement.maximized)
+    }
     DesktopTitleStrip(placement.maximized,menuVisible,onMenu,{minimizeDesktopWindow(frame,state,true)},
-        {placement.toggle(frame)},onClose) { modifier,content ->
+        {placement.toggle(frame)},onClose,isDark=isDark,onOpenSearch=onOpenSearch,onToggleTheme=onToggleTheme) { modifier,content ->
         Box(modifier.titleDrag(frame,placement)) {content()}
     }
 }
 
 @Composable internal fun DesktopTitleStrip(
     maximized:Boolean,menuVisible:Boolean,onMenu:(Boolean)->Unit,minimize:()->Unit,maximize:()->Unit,onClose:()->Unit,
+    isDark:Boolean=true,onOpenSearch:(()->Unit)?=null,onToggleTheme:(()->Unit)?=null,
     dragArea:@Composable (Modifier,@Composable ()->Unit)->Unit={ modifier,content->Box(modifier){content()} }
 ) {
     val colors=LocalLxColors.current
+    val appIcon=DesktopAppIcon.rememberPainter()
     Column(Modifier.fillMaxWidth().background(colors.surface)) {
-        Row(Modifier.fillMaxWidth().height(40.dp).padding(start=14.dp),
+        Row(Modifier.fillMaxWidth().height(44.dp),
             verticalAlignment=Alignment.CenterVertically) {
             dragArea(Modifier.weight(1f).fillMaxHeight()) {
-                Row(Modifier.fillMaxSize(),
-                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    Box(Modifier.size(24.dp).clip(RoundedCornerShape(8.dp)).background(colors.accent.copy(alpha=.16f)),
-                        contentAlignment=Alignment.Center) {
-                        Icon(Icons.Rounded.MusicNote,null,Modifier.size(15.dp),tint=colors.accent)
+                Box(Modifier.fillMaxSize()) {
+                    Row(Modifier.align(Alignment.CenterStart).padding(start=14.dp),
+                        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Image(appIcon,null,Modifier.size(22.dp))
+                        Text("轻雪音乐",color=colors.textPrimary,
+                            style=MaterialTheme.typography.labelLarge.copy(fontWeight=FontWeight.SemiBold))
                     }
-                    Text("轻雪音乐",color=colors.textPrimary,style=MaterialTheme.typography.labelLarge)
-                    Spacer(Modifier.weight(1f))
+                    if(onOpenSearch!=null) {
+                        TitleSearchPill(onOpenSearch,Modifier.align(Alignment.Center).padding(horizontal=16.dp))
+                    }
                 }
             }
+            if(onToggleTheme!=null) TitleThemeButton(isDark,onToggleTheme)
             Box {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     WindowControlButton(minimize,colors) { tint ->
@@ -182,6 +200,49 @@ internal fun isDesktopWindowMinimized(frame:Frame):Boolean {
     }
 }
 
+@Composable private fun TitleSearchPill(onClick:()->Unit,modifier:Modifier=Modifier) {
+    val colors=LocalLxColors.current
+    val interaction=remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape=RoundedCornerShape(14.dp)
+    Row(
+        modifier.widthIn(max=320.dp).fillMaxWidth().height(28.dp)
+            .clip(shape)
+            .background(if(hovered) colors.accentSoft else colors.surfaceElevated)
+            .border(1.dp,if(hovered) colors.accent.copy(alpha=.45f) else colors.hairline,shape)
+            .clickable(interactionSource=interaction,indication=null,role=Role.Button,onClick=onClick)
+            .padding(horizontal=10.dp),
+        verticalAlignment=Alignment.CenterVertically,
+        horizontalArrangement=Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(Icons.Rounded.Search,null,Modifier.size(15.dp),
+            tint=if(hovered) colors.textPrimary else colors.textTertiary)
+        Text("搜索歌曲、歌手、专辑...",style=MaterialTheme.typography.bodyMedium,color=colors.textTertiary,
+            maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f))
+        Box(Modifier.clip(RoundedCornerShape(5.dp)).background(colors.hairline)
+            .padding(horizontal=5.dp,vertical=1.dp)) {
+            Text("Ctrl+K",style=MaterialTheme.typography.labelSmall,color=colors.textTertiary,maxLines=1)
+        }
+    }
+}
+
+@Composable private fun TitleThemeButton(isDark:Boolean,onClick:()->Unit) {
+    val colors=LocalLxColors.current
+    val interaction=remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val tint=if(hovered) colors.textPrimary else colors.textSecondary
+    val background=when {
+        hovered->if(colors.isDark) Color.White.copy(alpha=.08f) else colors.textPrimary.copy(alpha=.06f)
+        else->Color.Transparent
+    }
+    Box(Modifier.padding(end=4.dp).size(32.dp).clip(RoundedCornerShape(8.dp)).background(background)
+        .clickable(interactionSource=interaction,indication=null,role=Role.Button,onClick=onClick)
+        .semantics { contentDescription=if(isDark) "切换到浅色模式" else "切换到深色模式" },
+        contentAlignment=Alignment.Center) {
+        Icon(if(isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,null,Modifier.size(17.dp),tint=tint)
+    }
+}
+
 @Composable private fun WindowControlButton(
     onClick:()->Unit,colors:LxPurePalette,close:Boolean=false,
     content:@Composable (Color)->Unit
@@ -194,7 +255,7 @@ internal fun isDesktopWindowMinimized(frame:Frame):Boolean {
         hovered->if(colors.isDark) Color.White.copy(alpha=.08f) else colors.textPrimary.copy(alpha=.06f)
         else->Color.Transparent
     }
-    Box(Modifier.size(width=44.dp,height=40.dp).background(background)
+    Box(Modifier.size(width=44.dp,height=44.dp).background(background)
         .clickable(interactionSource=interaction,indication=null,role=Role.Button,onClick=onClick),
         contentAlignment=Alignment.Center) { content(tint) }
 }

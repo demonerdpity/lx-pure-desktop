@@ -3,6 +3,7 @@ package com.lxpure.desktop
 import com.lxpure.music.core.musicsdk.LrcParser
 import com.lxpure.music.core.musicsdk.MobilePlaylistDetail
 import com.lxpure.music.domain.model.ParsedLyrics
+import com.lxpure.music.core.player.AmbientPalette
 import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.player.PlayerState
 import com.lxpure.music.core.player.QueueNavigationOutcome
@@ -428,6 +429,9 @@ internal class DesktopSession(
     fun setTheme(mode:ThemeMode) = scope.launch { guard.withLock {
         stored.update { it.copy(theme=mode) };persistLocked()
     } }
+    fun setAmbientPalette(palette: AmbientPalette) {
+        _state.value = _state.value.copy(ambientPalette = palette)
+    }
     fun setAutomaticCrossPlatform(enabled:Boolean)=scope.launch {guard.withLock {
         invalidateGaplessLocked()
         stored.update {it.copy(automaticCrossPlatform=enabled)};persistLocked()

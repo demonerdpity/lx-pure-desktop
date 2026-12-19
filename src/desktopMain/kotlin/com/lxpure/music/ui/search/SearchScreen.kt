@@ -1,6 +1,12 @@
 package com.lxpure.music.ui.search
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,10 +18,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -34,6 +40,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +58,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
@@ -183,16 +192,20 @@ internal fun SearchScreen(
         }
     }
 
+    var searchFocused by remember { mutableStateOf(false) }
+    val searchInteractionSource = remember { MutableInteractionSource() }
+    val searchHovered by searchInteractionSource.collectIsHoveredAsState()
+    val searchShape = RoundedCornerShape(16.dp)
+    val searchBorderColor = if (searchFocused || searchHovered) lxColors.accent else lxColors.hairline
+
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding()
+        modifier = Modifier.fillMaxSize()
     ) {
         // Minimalist Header + Floating Pill Search Bar
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 12.dp),
+                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
@@ -205,21 +218,25 @@ internal fun SearchScreen(
                 androidx.compose.material3.TextButton(onLocalSearch){Text("本地搜索")}
             }
 
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = lxColors.surfaceElevated,
-                modifier = Modifier.fillMaxWidth()
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(searchShape)
+                    .background(lxColors.surfaceElevated)
+                    .border(BorderStroke(1.dp, searchBorderColor), searchShape)
+                    .hoverable(searchInteractionSource)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = null,
-                        tint = lxColors.textTertiary,
+                        tint = if (searchFocused || searchHovered) lxColors.accent else lxColors.textTertiary,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(10.dp))
@@ -241,7 +258,9 @@ internal fun SearchScreen(
                             cursorBrush = SolidColor(lxColors.accent),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(onSearch = { executeSearch() }),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { searchFocused = it.isFocused }
                         )
                     }
                     if (query.isNotEmpty()) {
@@ -270,7 +289,7 @@ internal fun SearchScreen(
             // Platform Scope Chips
             LazyRow(
                 state = scopeRowState,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(enabledScopes) { item ->
                     val active = item == selectedScope
@@ -280,13 +299,16 @@ internal fun SearchScreen(
                             if (query.isNotBlank()) executeSearch(query, item)
                         },
                         shape = RoundedCornerShape(50),
-                        color = if (active) lxColors.accent else lxColors.surfaceElevated
+                        color = if (active) lxColors.accent else lxColors.surfaceElevated,
+                        border = BorderStroke(1.dp, if (active) lxColors.accent else lxColors.hairline)
                     ) {
                         Text(
                             text = item.label,
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold
+                            ),
                             color = if (active) MaterialTheme.colorScheme.onPrimary else lxColors.textSecondary,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                         )
                     }
                 }
@@ -403,6 +425,34 @@ internal fun SearchScreen(
                         Text(warning,modifier=Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=8.dp),
                             style=MaterialTheme.typography.bodySmall,color=lxColors.textSecondary)
                     } }
+                    item(key = "results_table_header") {
+                        Column(modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Spacer(Modifier.width(61.dp))
+                                Text(
+                                    text = "歌曲",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = lxColors.textTertiary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "来源 / 音质",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = lxColors.textTertiary
+                                )
+                                Spacer(Modifier.width(86.dp))
+                            }
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 18.dp),
+                                color = lxColors.hairline
+                            )
+                        }
+                    }
                     itemsIndexed(results, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
                         TrackListItem(
                             track = track,

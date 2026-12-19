@@ -2,13 +2,18 @@
    external queries, playback dependency, system setting edits or content-path disclosure. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <dwmapi.h>
 #include <systemmediatransportcontrolsinterop.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Media.h>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 
 using namespace winrt;
 using namespace Windows::Media;
@@ -158,4 +163,142 @@ LX_MEDIA void lx_media_close(media_session* session) noexcept {
     if(!session)return;
     delete session;
     uninit_apartment();
+}
+
+/* Window chrome and native file/folder dialogs. Errors are reported as return values;
+   unsupported DWM attributes on older Windows versions are ignored. */
+LX_MEDIA int lx_set_window_chrome(void* hwndPtr,int darkMode,int roundCorners) noexcept {
+    if(!hwndPtr)return -1;
+    const HWND hwnd=static_cast<HWND>(hwndPtr);
+    if(!IsWindow(hwnd))return -1;
+    const BOOL dark=darkMode!=0;
+    DwmSetWindowAttribute(hwnd,20,&dark,sizeof(dark));
+    const int corner=roundCorners?2:1;
+    DwmSetWindowAttribute(hwnd,33,&corner,sizeof(corner));
+    const DWORD border=darkMode!=0?0x00362824u:0x00ECE2DCu;
+    DwmSetWindowAttribute(hwnd,34,&border,sizeof(border));
+    return 0;
+}
+
+namespace {
+template<class T> struct com_ref {
+    T* p=nullptr;
+    ~com_ref() {if(p)p->Release();}
+    T** out() {return &p;}
+    T* operator->() const {return p;}
+    explicit operator bool() const {return p!=nullptr;}
+};
+struct task_wstr {
+    wchar_t* p=nullptr;
+    ~task_wstr() {if(p)CoTaskMemFree(p);}
+    wchar_t** out() {return &p;}
+};
+struct sta_scope {
+    bool active=false;
+    bool ok=true;
+    sta_scope() {
+        const HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+        if(SUCCEEDED(hr))active=true;
+        else if(hr!=RPC_E_CHANGED_MODE)ok=false;
+    }
+    ~sta_scope() {if(active)CoUninitialize();}
+};
+bool write_output(const std::wstring& text,wchar_t* outBuf,int outCap) {
+    if(!outBuf || outCap<=0)return false;
+    if(text.size()+1>static_cast<size_t>(outCap))return false;
+    std::memcpy(outBuf,text.c_str(),(text.size()+1)*sizeof(wchar_t));
+    return true;
+}
+template<class Dialog> bool prepare_dialog(Dialog* dialog,const wchar_t* title,
+    const wchar_t* filterName,const wchar_t* filterSpec,FILEOPENDIALOGOPTIONS flags) {
+    FILEOPENDIALOGOPTIONS options{};
+    if(FAILED(dialog->GetOptions(&options)))return false;
+    if(FAILED(dialog->SetOptions(options|flags)))return false;
+    if(title && title[0] && FAILED(dialog->SetTitle(title)))return false;
+    if(filterName && filterSpec && filterName[0] && filterSpec[0]) {
+        COMDLG_FILTERSPEC spec{filterName,filterSpec};
+        if(FAILED(dialog->SetFileTypes(1,&spec)))return false;
+    }
+    return true;
+}
+int show_cancellable(IFileDialog* dialog,HWND owner) {
+    const HRESULT hr=dialog->Show(owner);
+    if(SUCCEEDED(hr))return 1;
+    if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED))return 0;
+    return -1;
+}
+int shell_item_path(IShellItem* item,std::wstring& out) {
+    if(!item)return -1;
+    task_wstr path;
+    if(FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,path.out())) || !path.p)return -1;
+    out=path.p;
+    return 0;
+}
+}
+
+LX_MEDIA int lx_dialog_open_files(void* ownerHwnd,const wchar_t* title,const wchar_t* filterName,
+    const wchar_t* filterSpec,int multiSelect,wchar_t* outBuf,int outCap) noexcept {
+    if(!outBuf || outCap<=0)return -1;
+    sta_scope com;
+    if(!com.ok)return -1;
+    com_ref<IFileOpenDialog> dialog;
+    if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(dialog.out()))) || !dialog)return -1;
+    FILEOPENDIALOGOPTIONS flags=FOS_FORCEFILESYSTEM|FOS_FILEMUSTEXIST;
+    if(multiSelect)flags|=FOS_ALLOWMULTISELECT;
+    if(!prepare_dialog(dialog.p,title,filterName,filterSpec,flags))return -1;
+    const int shown=show_cancellable(dialog.p,static_cast<HWND>(ownerHwnd));
+    if(shown<=0)return shown;
+    com_ref<IShellItemArray> results;
+    if(FAILED(dialog->GetResults(results.out())) || !results)return -1;
+    DWORD count=0;
+    if(FAILED(results->GetCount(&count)) || count==0)return -1;
+    std::wstring joined;
+    for(DWORD i=0;i<count;i++) {
+        com_ref<IShellItem> item;
+        if(FAILED(results->GetItemAt(i,item.out())) || !item)return -1;
+        std::wstring path;
+        if(shell_item_path(item.p,path)!=0)return -1;
+        if(i)joined+=L'\n';
+        joined+=path;
+    }
+    if(!write_output(joined,outBuf,outCap))return -1;
+    return static_cast<int>(count);
+}
+
+LX_MEDIA int lx_dialog_pick_folder(void* ownerHwnd,const wchar_t* title,
+    wchar_t* outBuf,int outCap) noexcept {
+    if(!outBuf || outCap<=0)return -1;
+    sta_scope com;
+    if(!com.ok)return -1;
+    com_ref<IFileOpenDialog> dialog;
+    if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(dialog.out()))) || !dialog)return -1;
+    if(!prepare_dialog(dialog.p,title,nullptr,nullptr,FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST))return -1;
+    const int shown=show_cancellable(dialog.p,static_cast<HWND>(ownerHwnd));
+    if(shown<=0)return shown;
+    com_ref<IShellItem> result;
+    if(FAILED(dialog->GetResult(result.out())) || !result)return -1;
+    std::wstring path;
+    if(shell_item_path(result.p,path)!=0)return -1;
+    return write_output(path,outBuf,outCap)?1:-1;
+}
+
+LX_MEDIA int lx_dialog_save_file(void* ownerHwnd,const wchar_t* title,const wchar_t* defaultName,
+    const wchar_t* filterName,const wchar_t* filterSpec,wchar_t* outBuf,int outCap) noexcept {
+    if(!outBuf || outCap<=0)return -1;
+    sta_scope com;
+    if(!com.ok)return -1;
+    com_ref<IFileSaveDialog> dialog;
+    if(FAILED(CoCreateInstance(CLSID_FileSaveDialog,nullptr,CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(dialog.out()))) || !dialog)return -1;
+    if(!prepare_dialog(dialog.p,title,filterName,filterSpec,FOS_FORCEFILESYSTEM|FOS_OVERWRITEPROMPT))return -1;
+    if(defaultName && defaultName[0] && FAILED(dialog->SetFileName(defaultName)))return -1;
+    const int shown=show_cancellable(dialog.p,static_cast<HWND>(ownerHwnd));
+    if(shown<=0)return shown;
+    com_ref<IShellItem> result;
+    if(FAILED(dialog->GetResult(result.out())) || !result)return -1;
+    std::wstring path;
+    if(shell_item_path(result.p,path)!=0)return -1;
+    return write_output(path,outBuf,outCap)?1:-1;
 }

@@ -68,11 +68,11 @@ class DesktopShellJourneyTest {
                     }
                     proofFrame(DesktopDestination.Library)
                     listOf(
-                        142f to DesktopDestination.Discover,186f to DesktopDestination.Search,
-                        268f to DesktopDestination.Settings,312f to DesktopDestination.Sources,
-                        98f to DesktopDestination.Library
+                        144f to DesktopDestination.Discover,187f to DesktopDestination.Search,
+                        637f to DesktopDestination.Sources,680f to DesktopDestination.Settings,
+                        101f to DesktopDestination.Library
                     ).forEach { (y,expected) ->
-                        tap(98f,y)
+                        tap(110f,y)
                         assertEquals(expected,seen)
                         assertTrue(session.state.value.isPlaying)
                         proofFrame(expected)

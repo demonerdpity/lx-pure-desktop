@@ -1,9 +1,13 @@
 package com.lxpure.music.ui.library
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,13 +31,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -50,14 +55,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -66,6 +76,7 @@ import com.lxpure.music.domain.model.DownloadRecord
 import com.lxpure.music.domain.model.DownloadStatus
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.components.AlbumArtwork
+import com.lxpure.music.ui.components.SmallActionPill
 import com.lxpure.music.ui.components.TrackListFastScroller
 import com.lxpure.music.ui.components.TrackListItem
 import com.lxpure.music.ui.theme.LocalLxColors
@@ -133,6 +144,9 @@ fun CollectionDetailScreen(
         }
     }
 
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var isDeleting by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -144,103 +158,47 @@ fun CollectionDetailScreen(
                 } else false
             }
     ) {
-        // Minimalist Top App Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+        DesktopCollectionHero(
+            title = title,
+            subtitle = subtitle.ifBlank {
+                if (tracks.isEmpty()) emptyHint else "共 ${tracks.size} 首歌曲"
+            },
+            coverUrl = tracks.firstOrNull()?.coverUrl,
+            showCover = tracks.isNotEmpty(),
+            playEnabled = tracks.isNotEmpty(),
+            playLabel = if (tracks.isEmpty()) "播放全部" else "播放全部 (${tracks.size})",
+            onPlayAll = onPlayAll
         ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = lxColors.textPrimary)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = lxColors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = lxColors.textSecondary
-                )
+            SmallActionPill(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onBack)
+            if (enableTrackSearch && tracks.isNotEmpty()) {
+                SmallActionPill(
+                    Icons.Rounded.Search,
+                    if (isSearchActive) "退出搜索" else "搜索"
+                ) {
+                    if (isSearchActive) exitSearch() else isSearchActive = true
+                }
             }
             if (onEditPlaylist != null) {
-                IconButton(onClick = onEditPlaylist) {
-                    Icon(Icons.Rounded.Edit, contentDescription = "编辑歌单", tint = lxColors.textPrimary)
-                }
+                SmallActionPill(Icons.Rounded.Edit, "编辑", onEditPlaylist)
             }
-            if(onOpenLocalFiles!=null) {
-                IconButton(onClick=onOpenLocalFiles) {
-                    Icon(Icons.Rounded.FolderOpen,contentDescription="打开本地音频",tint=lxColors.textPrimary)
-                }
+            if (onOpenLocalFiles != null) {
+                SmallActionPill(Icons.Rounded.FolderOpen, "导入本地", onOpenLocalFiles)
             }
             if (showScanAction && onScanLocal != null) {
-                IconButton(onClick = onScanLocal) {
-                    if (isLoading) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "扫描本地音频", tint = lxColors.accent)
-                    }
+                SmallActionPill(
+                    Icons.Rounded.Refresh,
+                    if (isLoading) "扫描中…" else "扫描本地"
+                ) {
+                    if (!isLoading) onScanLocal()
                 }
             }
             if (showClearAction && onClearAction != null && tracks.isNotEmpty()) {
-                IconButton(onClick = onClearAction) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "清空", tint = lxColors.textSecondary)
-                }
+                SmallActionPill(Icons.Rounded.DeleteOutline, "清空", onClearAction)
             }
-            if (enableTrackSearch && tracks.isNotEmpty()) {
-                IconButton(
-                    onClick = {
-                        if (isSearchActive) {
-                            exitSearch()
-                        } else {
-                            isSearchActive = true
-                        }
-                    }
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = "搜索歌单内歌曲",
-                        tint = if (isSearchActive) lxColors.accent else lxColors.textPrimary
-                    )
-                }
-            }
-            var showDeleteConfirm by remember { mutableStateOf(false) }
-            var isDeleting by remember { mutableStateOf(false) }
             if (showDeletePlaylistAction && onDeletePlaylist != null) {
-                IconButton(
-                    onClick = { if (!isDeleting) showDeleteConfirm = true },
-                    enabled = !isDeleting
-                ) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除歌单", tint = lxColors.danger)
+                HeroDangerPill(Icons.Rounded.DeleteOutline, "删除歌单") {
+                    if (!isDeleting) showDeleteConfirm = true
                 }
-            }
-            if (showDeleteConfirm && onDeletePlaylist != null) {
-                AlertDialog(
-                    onDismissRequest = { showDeleteConfirm = false },
-                    title = { Text("删除歌单", style = MaterialTheme.typography.titleLarge) },
-                    text = { Text("确定要删除歌单「$title」吗？此操作不可撤销。", style = MaterialTheme.typography.bodyMedium) },
-                    confirmButton = {
-                        TextButton(
-                            onClick = {
-                                if (!isDeleting) {
-                                    isDeleting = true
-                                    showDeleteConfirm = false
-                                    onDeletePlaylist()
-                                }
-                            }
-                        ) {
-                            Text("删除", color = lxColors.danger)
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
-                    }
-                )
             }
         }
 
@@ -331,7 +289,8 @@ fun CollectionDetailScreen(
         if (tracks.isEmpty()) {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .weight(1f)
+                    .fillMaxWidth()
                     .padding(horizontal = 32.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -412,38 +371,20 @@ fun CollectionDetailScreen(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(bottom = bottomPadding + extraDockClearance)
                     ) {
-                        item {
-                            if (normalizedQuery.isEmpty()) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Button(
-                                        onClick = onPlayAll,
-                                        shape = RoundedCornerShape(50),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = lxColors.accent,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
-                                        ),
-                                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-                                    ) {
-                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("播放全部 (${tracks.size})")
-                                    }
-                                }
-                            } else {
+                        if (normalizedQuery.isNotEmpty()) {
+                            item {
                                 Text(
                                     text = "找到 ${displayedTracks.size} 首匹配歌曲 · 点击播放将保留完整歌单队列",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = lxColors.textSecondary,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 18.dp, vertical = 10.dp)
+                                        .padding(horizontal = 18.dp, vertical = 8.dp)
                                 )
                             }
+                        }
+                        item {
+                            DesktopTrackTableHeader()
                         }
 
                         items(displayedTracks, key = { "${it.track.id}_${it.originalIndex}" }) { item ->
@@ -451,6 +392,8 @@ fun CollectionDetailScreen(
                                 track = item.track,
                                 isCurrent = item.track.id == currentTrackId,
                                 isPlaying = isPlaying && item.track.id == currentTrackId,
+                                indexLabel = item.originalIndex + 1,
+                                showAlbumColumn = true,
                                 onClick = {
                                     if (isSearchActive) {
                                         focusManager.clearFocus(force = true)
@@ -466,7 +409,7 @@ fun CollectionDetailScreen(
                     TrackListFastScroller(
                         listState = listState,
                         trackCount = displayedTracks.size,
-                        headerItemCount = 1,
+                        headerItemCount = if (normalizedQuery.isEmpty()) 1 else 2,
                         currentTrackIndex = displayedCurrentTrackIndex,
                         bottomPadding = bottomPadding,
                         modifier = Modifier.fillMaxSize()
@@ -475,8 +418,33 @@ fun CollectionDetailScreen(
             }
         }
     }
+
+    if (showDeleteConfirm && onDeletePlaylist != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("删除歌单", style = MaterialTheme.typography.titleLarge) },
+            text = { Text("确定要删除歌单「$title」吗？此操作不可撤销。", style = MaterialTheme.typography.bodyMedium) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (!isDeleting) {
+                            isDeleting = true
+                            showDeleteConfirm = false
+                            onDeletePlaylist()
+                        }
+                    }
+                ) {
+                    Text("删除", color = lxColors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DownloadsDetailScreen(
     records: List<DownloadRecord>,
@@ -494,57 +462,44 @@ fun DownloadsDetailScreen(
         records.filter { it.status == DownloadStatus.COMPLETED }.map { it.track }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
+    val heroCover = completedTracks.firstOrNull()?.coverUrl
+        ?: records.firstOrNull()?.track?.coverUrl
 
+    Column(
+        modifier = Modifier.fillMaxSize()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+        DesktopCollectionHero(
+            title = "离线下载",
+            subtitle = "已完成 ${completedTracks.size} 首 · 离线播放零流量",
+            coverUrl = heroCover,
+            showCover = records.isNotEmpty(),
+            playEnabled = completedTracks.isNotEmpty() && onPlayAllCompleted != null,
+            playLabel = if (completedTracks.isEmpty()) "播放全部" else "播放全部 (${completedTracks.size})",
+            onPlayAll = { if (completedTracks.isNotEmpty()) onPlayAllCompleted?.invoke(completedTracks) }
         ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = lxColors.textPrimary)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text("离线下载", style = MaterialTheme.typography.titleLarge, color = lxColors.textPrimary)
-                Text("已完成 ${completedTracks.size} 首 · 离线播放零流量", style = MaterialTheme.typography.bodyMedium, color = lxColors.textSecondary)
-            }
+            SmallActionPill(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onBack)
         }
 
         if (records.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
                 Text("暂无离线下载曲目", color = lxColors.textSecondary)
             }
         } else {
-            LazyColumn(contentPadding = PaddingValues(bottom = bottomPadding)) {
-                if (completedTracks.isNotEmpty() && onPlayAllCompleted != null) {
-                    item {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Button(
-                                onClick = { onPlayAllCompleted(completedTracks) },
-                                shape = RoundedCornerShape(50),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = lxColors.accent,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-                            ) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("播放全部 (${completedTracks.size})")
-                            }
-                        }
-                    }
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(bottom = bottomPadding)
+            ) {
+                item {
+                    DesktopTrackTableHeader()
                 }
-                itemsIndexed(records, key = { _, r -> r.trackId }) { _, record ->
+                itemsIndexed(records, key = { _, r -> r.trackId }) { index, record ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -558,9 +513,19 @@ fun DownloadsDetailScreen(
                             .padding(horizontal = 18.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Box(
+                            modifier = Modifier.width(28.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            Text(
+                                text = (index + 1).toString(),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = if (index < 3) lxColors.accent else lxColors.textTertiary
+                            )
+                        }
                         AlbumArtwork(url = record.track.coverUrl, contentDescription = null, size = 48.dp, cornerRadius = 11.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                        Spacer(Modifier.width(13.dp))
+                        Column(modifier = Modifier.weight(1.35f)) {
                             Text(
                                 text = record.track.title,
                                 style = MaterialTheme.typography.titleMedium,
@@ -601,17 +566,227 @@ fun DownloadsDetailScreen(
                                 )
                             }
                         }
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            text = record.track.album.ifBlank { record.track.source.displayName },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = lxColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(0.85f)
+                        )
+                        Box(
+                            modifier = Modifier.width(52.dp),
+                            contentAlignment = Alignment.CenterEnd
+                        ) {
+                            Text(
+                                text = record.track.formattedDuration,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = lxColors.textTertiary,
+                                maxLines = 1,
+                                textAlign = TextAlign.End
+                            )
+                        }
                         if (record.status == DownloadStatus.FAILED && onRetryDownload != null) {
-                            IconButton(onClick = { onRetryDownload(record.track) }) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "重试下载", tint = lxColors.accent)
+                            IconButton(
+                                onClick = { onRetryDownload(record.track) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "重试下载", tint = lxColors.accent, modifier = Modifier.size(20.dp))
                             }
                         }
-                        IconButton(onClick = { onDeleteDownload(record.trackId) }) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除下载", tint = lxColors.textTertiary)
+                        IconButton(
+                            onClick = { onDeleteDownload(record.trackId) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除下载", tint = lxColors.textTertiary, modifier = Modifier.size(20.dp))
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DesktopCollectionHero(
+    title: String,
+    subtitle: String,
+    coverUrl: String?,
+    showCover: Boolean,
+    playEnabled: Boolean,
+    playLabel: String,
+    onPlayAll: () -> Unit,
+    actions: @Composable () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    val onPrimaryColor = MaterialTheme.colorScheme.onPrimary
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 18.dp)
+    ) {
+        val wide = maxWidth >= 540.dp
+        val cover: @Composable () -> Unit = {
+            Box(
+                modifier = Modifier
+                    .size(132.dp)
+                    .shadow(14.dp, RoundedCornerShape(16.dp), clip = false)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                lxColors.accent.copy(alpha = 0.45f),
+                                lxColors.surfaceElevated
+                            )
+                        )
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (showCover) {
+                    AlbumArtwork(
+                        url = coverUrl,
+                        contentDescription = title,
+                        size = 132.dp,
+                        cornerRadius = 16.dp
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.LibraryMusic,
+                        contentDescription = null,
+                        tint = lxColors.accent,
+                        modifier = Modifier.size(48.dp)
+                    )
+                }
+            }
+        }
+        val info: @Composable () -> Unit = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = lxColors.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = lxColors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(14.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onPlayAll,
+                        enabled = playEnabled,
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = lxColors.accent,
+                            contentColor = onPrimaryColor
+                        ),
+                        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp)
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = playLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+                    actions()
+                }
+            }
+        }
+        if (wide) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                cover()
+                Spacer(Modifier.width(24.dp))
+                Box(modifier = Modifier.weight(1f)) { info() }
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                cover()
+                info()
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroDangerPill(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(50),
+        color = lxColors.danger.copy(alpha = 0.14f)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = lxColors.danger, modifier = Modifier.size(15.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = lxColors.danger)
+        }
+    }
+}
+
+@Composable
+private fun DesktopTrackTableHeader() {
+    val lxColors = LocalLxColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "#",
+                style = MaterialTheme.typography.labelSmall,
+                color = lxColors.textTertiary,
+                modifier = Modifier.width(28.dp)
+            )
+            Spacer(Modifier.width(61.dp))
+            Text(
+                text = "歌曲",
+                style = MaterialTheme.typography.labelSmall,
+                color = lxColors.textTertiary,
+                modifier = Modifier.weight(1.35f)
+            )
+            Spacer(Modifier.width(14.dp))
+            Text(
+                text = "专辑 / 来源",
+                style = MaterialTheme.typography.labelSmall,
+                color = lxColors.textTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(0.85f)
+            )
+            Text(
+                text = "时长",
+                style = MaterialTheme.typography.labelSmall,
+                color = lxColors.textTertiary,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(52.dp)
+            )
+            Spacer(Modifier.width(34.dp))
+        }
+        HorizontalDivider(color = lxColors.hairline)
     }
 }
