@@ -629,7 +629,7 @@ private fun softLimit(sample: Double): Float {
 
 // ---------------- CREPE tiny pitch track v3 ----------------
 
-private fun downmixAndResampleTo16k(vocPcmPath: Path, sampleRate: Int): FloatArray {
+internal fun downmixAndResampleTo16k(vocPcmPath: Path, sampleRate: Int): FloatArray {
     val totalFrames = Files.size(vocPcmPath) / STEREO_F32_FRAME_BYTES
     if (totalFrames <= 0L) return FloatArray(0)
     val mono = FloatArray(totalFrames.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
@@ -811,18 +811,55 @@ private fun viterbiSaliencePath(
     return path
 }
 
-/** Extracts a pitch track v3 from a stereo f32 vocal stem with CREPE tiny ONNX. */
+// Match the server's 64 ms Hann window and 10 dB harmonic power margin.
+// Goertzel avoids allocating an FFT or rounding the candidate to a bin.
+internal fun rejectInstrumentBleed(
+    notes: MutableList<Float?>, vocals: FloatArray, backing: FloatArray, hop: Int, offset: Int = 0,
+) {
+    val window = DoubleArray(1024) { 0.5 - 0.5 * cos(2 * PI * it / 1023) }
+    val limit = min(vocals.size, backing.size)
+    for (i in notes.indices) {
+        val midi = notes[i] ?: continue
+        val start = i * hop + offset - window.size / 2
+        if (start < 0 || start + window.size > limit) continue
+        val hz = 440.0 * 2.0.pow((midi - 69.0) / 12.0)
+        var voicePower = 0.0
+        var backingPower = 0.0
+        for (h in 1..3) {
+            val c = 2 * cos(2 * PI * hz * h / CREPE_SAMPLE_RATE)
+            var v1 = 0.0
+            var v2 = 0.0
+            var a1 = 0.0
+            var a2 = 0.0
+            for (n in window.indices) {
+                val v = vocals[start + n] * window[n] + c * v1 - v2
+                val a = backing[start + n] * window[n] + c * a1 - a2
+                v2 = v1
+                v1 = v
+                a2 = a1
+                a1 = a
+            }
+            voicePower += v1 * v1 + v2 * v2 - c * v1 * v2
+            backingPower += a1 * a1 + a2 * a2 - c * a1 * a2
+        }
+        if (backingPower > 10 * voicePower) notes[i] = null
+    }
+}
+
+/** Extracts a pitch track from a stereo f32 vocal stem with CREPE tiny ONNX. */
 internal fun extractCrepePitchTrack(
     vocPcmPath: Path,
     crepeModelPath: Path,
     sampleRate: Int = 44100,
     hopMs: Int = 20,
     threads: Int = 2,
+    accPcmPath: Path? = null,
 ): PitchTrack {
+    val version = if (accPcmPath == null) 3 else 4
     val mono16k = downmixAndResampleTo16k(vocPcmPath, sampleRate)
     val hopSamples = max(1, CREPE_SAMPLE_RATE * hopMs / 1000)
     if (mono16k.isEmpty()) {
-        return PitchTrack(version = 3, sampleRate = sampleRate, hopMs = hopMs, bars = emptyList())
+        return PitchTrack(version = version, sampleRate = sampleRate, hopMs = hopMs, bars = emptyList())
     }
     val halfFrame = CREPE_FRAME_SIZE / 2
     val frameCount = ((mono16k.size.toLong() + halfFrame + hopSamples - 1) / hopSamples).toInt()
@@ -842,7 +879,7 @@ internal fun extractCrepePitchTrack(
         if (rms >= CREPE_MIN_FRAME_RMS) candidateFrames += frame
     }
 
-    val rawMidi = arrayOfNulls<Float>(frameCount)
+    val rawMidi = MutableList<Float?>(frameCount) { null }
     val candidateRms = FloatArray(candidateFrames.size) { rawRms[candidateFrames[it]] }
     candidateRms.sort()
     val medianCandidateRms = if (candidateRms.isEmpty()) {
@@ -953,6 +990,9 @@ internal fun extractCrepePitchTrack(
         }
     }
 
+    if (accPcmPath != null) {
+        rejectInstrumentBleed(rawMidi, mono16k, downmixAndResampleTo16k(accPcmPath, sampleRate), hopSamples)
+    }
     val bars = segmentPitchFramesToBars(
         rawMidis = rawMidi.toList(),
         rawRms = rawRms.toList(),
@@ -960,7 +1000,7 @@ internal fun extractCrepePitchTrack(
         medianRadius = 2,
         minBarMs = 120L,
     )
-    return PitchTrack(version = 3, sampleRate = sampleRate, hopMs = hopMs, bars = bars)
+    return PitchTrack(version = version, sampleRate = sampleRate, hopMs = hopMs, bars = bars)
 }
 
 // ---------------- Independent subprocess entry point ----------------
@@ -1005,13 +1045,13 @@ internal fun runKaraokeAiWorkerCli(args: Array<String>) {
         val crepeModel = modelPath.parent?.resolve("crepe_tiny.onnx")
         val pitchTrack = if (crepeModel != null && Files.isRegularFile(crepeModel)) {
             runCatching {
-                extractCrepePitchTrack(vocOut, crepeModel)
+                extractCrepePitchTrack(vocOut, crepeModel, accPcmPath = accOut)
             }.getOrElse { error ->
                 stderr.println("WARN CREPE 音高提取失败，回退 YIN：${error.message ?: error.javaClass.simpleName}")
-                extractLocalPitchTrack(vocOut, channels = 2)
+                extractLocalPitchTrack(vocOut, channels = 2, accPcmPath = accOut)
             }
         } else {
-            extractLocalPitchTrack(vocOut, channels = 2)
+            extractLocalPitchTrack(vocOut, channels = 2, accPcmPath = accOut)
         }
         Files.writeString(pitchJsonOut, workerJson.encodeToString(pitchTrack), Charsets.UTF_8)
         emitProgress(100, "就绪")

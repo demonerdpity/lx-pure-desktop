@@ -19,12 +19,14 @@ import kotlinx.serialization.json.intOrNull
 data class KaraokeServerConfig(
     val serverUrl: String = "",
     val apiToken: String = "",
-    val useLocalAiCompute: Boolean = false,
+    val useLocalAiCompute: Boolean = true,
+    /** True only after the user explicitly chose cloud AI processing; legacy false values stay local by default. */
+    val cloudAiExplicit: Boolean = false,
     val autoUploadLocalStems: Boolean = false,
     val monitorEnabled: Boolean = false,
     val monitorGain: Float = 0.75f,
     val monitorReverbWet: Float = 0.18f,
-    val monitorPreset: Int = 1,
+    val monitorPreset: Int = 0,
     val singingAccGain: Float = 0.80f,
 ) {
     val isConfigured: Boolean

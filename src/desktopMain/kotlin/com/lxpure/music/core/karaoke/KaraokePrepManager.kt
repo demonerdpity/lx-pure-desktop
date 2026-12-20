@@ -34,7 +34,7 @@ private val PrepJson = Json {
 
 private const val PREP_OFFLINE_NOTICE = "离线实时伴奏模式（配置自建 K 歌服务可解锁 AI 纯净伴奏）"
 private const val KARAOKE_NOT_CONFIGURED_MESSAGE =
-    "请先在「设置 → K 歌服务」配置服务端地址与令牌，或开启本机电脑 AI 算力"
+    "请先在「设置 → K 歌服务」配置服务端地址与令牌，或切换回本机电脑 AI"
 private const val SOURCE_CLOUD_AI = "cloud_ai"
 private const val SOURCE_LOCAL_AI = "local_ai"
 private const val PREP_CLOUD_POLL_LIMIT = 240
@@ -414,31 +414,6 @@ class KaraokePrepManager(
             } catch (localError: Throwable) {
                 deleteCachedStems(accPcm, vocPcm, pitchJson)
                 val reason = localError.message?.takeIf { it.isNotBlank() } ?: localError.javaClass.simpleName
-                if (config.isConfigured) {
-                    try {
-                        return prepareCloudStems(
-                            track = track,
-                            songKey = songKey,
-                            stemKey = stemKey,
-                            config = config,
-                            cacheDir = cacheDir,
-                            accPcm = accPcm,
-                            vocPcm = vocPcm,
-                            pitchJson = pitchJson,
-                            sourceAudioProvider = sourceAudioProvider,
-                            emitter = emitter,
-                            notice = "本机 AI 暂不可用（$reason），已切换云端 AI 伴奏",
-                            forceRegenerate = forceRegenerate,
-                        )
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (cloudError: Throwable) {
-                        deleteCachedStems(accPcm, vocPcm, pitchJson)
-                        val cloudReason =
-                            cloudError.message?.takeIf { it.isNotBlank() } ?: cloudError.javaClass.simpleName
-                        error("本机 AI 与云端 AI 伴奏均不可用（本机：$reason；云端：$cloudReason），请稍后重试")
-                    }
-                }
                 error("本机 AI 伴奏准备失败：$reason")
             }
         }
@@ -894,7 +869,7 @@ class KaraokePrepManager(
                 }
                 finishReadyLocal(track, songKey, stemKey, accPcm, vocPcm, pitch, KaraokeStemOrigin.LOCAL_AI, "本机 AI 已就绪")
                 activeQueueStemKey = null
-                if (config.isConfigured) {
+                if (config.isConfigured && config.autoUploadLocalStems) {
                     uploadQueueStemsToCloud(config, track, songKey, stemKey, item, accPcm, vocPcm, pitchJson)
                 }
                 withContext(Dispatchers.IO) { touchAndPruneStemCache(cacheDir) }
@@ -908,28 +883,6 @@ class KaraokePrepManager(
             } catch (localError: Throwable) {
                 deleteCachedStems(accPcm, vocPcm, pitchJson)
                 val localReason = localError.message?.takeIf { it.isNotBlank() } ?: localError.javaClass.simpleName
-                if (config.isConfigured) {
-                    try {
-                        prepareQueueCloud(config, track, songKey, stemKey, task.audioResolver) { step, value ->
-                            queueProgress(step, value)
-                        }
-                        ensureActiveInPlaylist()
-                        markItemStemReady(item)
-                        finishReadyCloud(track, songKey, stemKey, "云端伴奏已就绪")
-                        return
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (cancelled: PlaylistTaskCancelledException) {
-                        throw cancelled
-                    } catch (yield: PlaylistTaskYieldException) {
-                        throw yield
-                    } catch (cloudError: Throwable) {
-                        deleteCachedStems(accPcm, vocPcm, pitchJson)
-                        val cloudReason =
-                            cloudError.message?.takeIf { it.isNotBlank() } ?: cloudError.javaClass.simpleName
-                        error("本机 AI 与云端 AI 伴奏均不可用（本机：$localReason；云端：$cloudReason），请稍后重试")
-                    }
-                }
                 error("本机 AI 伴奏准备失败：$localReason")
             }
         }
@@ -1264,7 +1217,7 @@ class KaraokePrepManager(
         }
 
     /**
-     * Upgrades cached legacy pitch tracks to v3: prefers a fresh v3 `pitch.json`
+     * Upgrades cached legacy pitch tracks to v4: prefers a fresh v4 `pitch.json`
      * from the server when configured, otherwise re-extracts locally from `voc.pcm`
      * with CREPE tiny (falling back to YIN), then smooths any leftover v1 bars.
      */
@@ -1274,7 +1227,7 @@ class KaraokePrepManager(
         config: KaraokeServerConfig,
         stemKey: String,
     ): PitchTrack {
-        if (pitchTrack.version >= 3) return pitchTrack
+        if (pitchTrack.version >= 4) return pitchTrack
         var base = pitchTrack
         if (config.isConfigured) {
             val refreshed = withContext(Dispatchers.IO) {
@@ -1284,25 +1237,33 @@ class KaraokePrepManager(
                 }.getOrNull()
             }
             if (refreshed != null) {
-                if (refreshed.version >= 3) return refreshed
+                if (refreshed.version >= 4) return refreshed
                 base = refreshed
             }
         }
         val vocPcm = pitchJson.parent?.resolve("voc.pcm")
-        val localUpgrade = if (vocPcm != null && withContext(Dispatchers.IO) { Files.isRegularFile(vocPcm) }) {
+        val accPcm = pitchJson.parent?.resolve("acc.pcm")
+        // A valid instrumental can produce no notes. Never replace cached notes
+        // with an empty result from truncated or mismatched stereo float PCM.
+        val localUpgrade = if (vocPcm != null && accPcm != null && withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = Files.size(vocPcm)
+                    bytes >= 44100L * 8 * 120 / 1000 && bytes % 8 == 0L && Files.size(accPcm) == bytes
+                }.getOrDefault(false)
+            }) {
             withContext(Dispatchers.IO) {
                 val model = store.ensureBundledCrepeModel()
                 val crepe = if (model != null) {
-                    runCatching { extractCrepePitchTrack(vocPcm, model) }.getOrNull()
+                    runCatching { extractCrepePitchTrack(vocPcm, model, accPcmPath = accPcm) }.getOrNull()
                 } else {
                     null
                 }
-                crepe ?: runCatching { extractLocalPitchTrack(vocPcm, channels = 2) }.getOrNull()
+                crepe ?: runCatching { extractLocalPitchTrack(vocPcm, channels = 2, accPcmPath = accPcm) }.getOrNull()
             }
         } else {
             null
         }
-        if (localUpgrade != null && (localUpgrade.bars.isNotEmpty() || base.bars.isEmpty())) {
+        if (localUpgrade != null && (localUpgrade.version >= 4 || localUpgrade.bars.isNotEmpty() || base.bars.isEmpty())) {
             withContext(Dispatchers.IO) {
                 runCatching {
                     Files.writeString(pitchJson, PrepJson.encodeToString(localUpgrade), Charsets.UTF_8)

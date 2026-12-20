@@ -188,6 +188,7 @@ fun extractLocalPitchTrack(
     vocalStereoOrMonoF32Pcm: Path,
     channels: Int,
     sampleRate: Int = 44100,
+    accPcmPath: Path? = null,
 ): PitchTrack {
     require(channels in 1..2) { "channels must be 1 or 2" }
     val hopMs = 20
@@ -244,8 +245,15 @@ fun extractLocalPitchTrack(
         }
     }
 
+    if (accPcmPath != null) {
+        require(channels == 2)
+        rejectInstrumentBleed(
+            rawMidi, downmixAndResampleTo16k(vocalStereoOrMonoF32Pcm, sampleRate),
+            downmixAndResampleTo16k(accPcmPath, sampleRate), 16 * hopMs, frameSize / 2 * 16000 / sampleRate,
+        )
+    }
     val bars = segmentPitchFramesToBars(rawMidi, rawRms, hopMs)
-    return PitchTrack(version = 2, sampleRate = sampleRate, hopMs = hopMs, bars = bars)
+    return PitchTrack(version = if (accPcmPath == null) 2 else 4, sampleRate = sampleRate, hopMs = hopMs, bars = bars)
 }
 
 private class MonoF32Reader(path: Path) : Closeable {

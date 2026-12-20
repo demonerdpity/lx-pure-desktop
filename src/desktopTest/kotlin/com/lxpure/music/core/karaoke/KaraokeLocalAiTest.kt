@@ -20,6 +20,23 @@ import kotlinx.serialization.json.Json
 
 class KaraokeLocalAiTest {
     @Test
+    fun rejectsInstrumentLeakButKeepsIndependentQuietNoteAndUnison() {
+        fun tone(hz: Int) = FloatArray(16000) { sin(2 * PI * hz * it / 16000).toFloat() }
+        val backing = tone(440)
+        val other = tone(330)
+        val voice = FloatArray(16000) {
+            when {
+                it < 5000 -> backing[it] * 0.18f
+                it < 10000 -> other[it] * 0.18f
+                else -> backing[it]
+            }
+        }
+        val notes = mutableListOf<Float?>(69f, 64f, 69f)
+        rejectInstrumentBleed(notes, voice, backing, 5000, 2500)
+        assertEquals(listOf(null, 64f, 69f), notes)
+    }
+
+    @Test
     fun fft6144RoundTripIsAccurateAndFast() {
         val n = 6144
         val signal = DoubleArray(n) { i ->
@@ -77,21 +94,33 @@ class KaraokeLocalAiTest {
         )
         assertEquals("https://karaoke.example.com", legacy.serverUrl)
         assertEquals("secret", legacy.apiToken)
-        assertFalse(legacy.useLocalAiCompute)
+        assertTrue(legacy.useLocalAiCompute)
+        assertFalse(legacy.cloudAiExplicit)
         assertFalse(legacy.autoUploadLocalStems)
         assertTrue(legacy.isConfigured)
 
-        val localOnly = KaraokeServerConfig(useLocalAiCompute = true)
+        val localOnly = KaraokeServerConfig()
         assertFalse(localOnly.isConfigured)
+        assertTrue(localOnly.useLocalAiCompute)
+        assertTrue(localOnly.isKaraokeReady)
+
+        val explicitCloud = KaraokeServerConfig(
+            useLocalAiCompute = false,
+            cloudAiExplicit = true,
+        )
+        assertFalse(explicitCloud.useLocalAiCompute)
+        assertFalse(explicitCloud.isKaraokeReady)
 
         val updated = KaraokeServerConfig(
             serverUrl = "https://karaoke.example.com",
             apiToken = "secret",
-            useLocalAiCompute = true,
+            useLocalAiCompute = false,
+            cloudAiExplicit = true,
             autoUploadLocalStems = true,
         )
         val encoded = json.encodeToString(updated)
         assertTrue(encoded.contains("useLocalAiCompute"))
+        assertTrue(encoded.contains("cloudAiExplicit"))
         assertTrue(encoded.contains("autoUploadLocalStems"))
         assertEquals(updated, json.decodeFromString<KaraokeServerConfig>(encoded))
     }

@@ -374,7 +374,7 @@ static float gen_sine(float amplitude, int base_frame, int i) {
 }
 
 static void test_live_monitor(void) {
-    enum { FRAMES = 512, PUSH = 5000 };
+    enum { FRAMES = 512, PUSH = 10 * FRAMES };
     float zeros[FRAMES * 2];
     memset(zeros, 0, sizeof(zeros));
 
@@ -468,7 +468,9 @@ static void test_live_monitor(void) {
             lx_karaoke_set_monitor_preset(&p, 0.8f, LX_MON_PRESET_KTV);
             p.mic_out = lx_karaoke_open_file(rec_path, 1);
             CHECK(p.mic_out != NULL, "failed to open monitor-enabled dry recording file");
-            lx_karaoke_capture_callback(&device, NULL, push_sine, PUSH);
+            /* Simulate a stalled renderer, not a single 116 ms capture period. */
+            for (int offset = 0; offset < PUSH; offset += FRAMES)
+                lx_karaoke_capture_callback(&device, NULL, push_sine + offset, FRAMES);
             if (p.mic_out) {
                 fflush(p.mic_out);
                 fclose(p.mic_out);
@@ -494,9 +496,8 @@ static void test_live_monitor(void) {
             lx_karaoke_playback_callback(&device, out, NULL, FRAMES);
             const ma_uint32 mw = ma_atomic_load_32(&p.mon_written);
             const ma_uint32 mr = ma_atomic_load_32(&p.mon_read);
-            CHECK((ma_uint32)(mw - mr) <= 48u,
-                "monitor latency cap failed: backlog %u > %u", mw - mr, 48u);
-            CHECK(mw - mr == 48u, "monitor cap should leave 48-sample cushion, got %u", mw - mr);
+            CHECK(p.mon_primed, "monitor did not resume after backlog");
+            CHECK(mw - mr == FRAMES, "monitor should leave one period, got %u", mw - mr);
             for (int i = 0; i < FRAMES * 2; i++) {
                 CHECK(isfinite(out[i]) && fabsf(out[i]) <= 1.0f, "KTV monitor output unbounded at %d", i);
             }
@@ -505,7 +506,7 @@ static void test_live_monitor(void) {
         if (p.voc) fclose(p.voc);
     }
 
-    /* Quiet 0.04 mic sine: DRY preset preamp+compressor makes it >3.5x louder, dry rec exact. */
+    /* DRY at unity must preserve the sine RMS and the original recording. */
     {
         lx_karaoke p;
         memset(&p, 0, sizeof(p));
@@ -541,7 +542,7 @@ static void test_live_monitor(void) {
             }
             const double out_rms = sqrt(energy / (double)settled);
             printf("  monitor DRY quiet: out_rms=%.4f\n", out_rms);
-            CHECK(out_rms > 0.14, "quiet DRY monitor too quiet: rms %.4f", out_rms);
+            CHECK(fabs(out_rms - 0.04 / sqrt(2.0)) < 0.0002, "DRY gain mismatch: rms %.4f", out_rms);
             CHECK(diff == 0.0, "DRY preset should be mono: diff %.6g", diff);
             if (p.mic_out) {
                 fflush(p.mic_out);

@@ -1,6 +1,6 @@
 /* Low-latency KTV vocal monitor chain for the live ear-return path.
    Pure C11, fixed buffers only: no heap allocation in audio callbacks.
-   Chain: 90 Hz HPF -> noise gate -> preamp -> compressor -> presence/air EQ
+   Dry bypasses DSP. Effects: 90 Hz HPF -> soft gate -> compressor -> presence/air EQ
    -> pre-delayed stereo Freeverb-lite + subtle stereo KTV echo. */
 #ifndef LX_KARAOKE_KTV_DSP_INC
 #define LX_KARAOKE_KTV_DSP_INC
@@ -142,6 +142,10 @@ static void lx_ktv_dsp_process(lx_ktv_dsp* d, float in_sample, float mon_gain, i
     if (preset > 3) preset = 3;
     float x = isfinite(in_sample) ? in_sample : 0.0f;
     if (!isfinite(mon_gain) || mon_gain < 0.0f) mon_gain = 0.0f;
+    if (preset == LX_MON_PRESET_DRY) {
+        *out_l = *out_r = x * mon_gain;
+        return;
+    }
 
     /* 1. 90 Hz 1st-order HPF */
     const float hp = d->hp_coef * (d->hp_y + x - d->hp_x);
@@ -151,17 +155,14 @@ static void lx_ktv_dsp_process(lx_ktv_dsp* d, float in_sample, float mon_gain, i
     /* 2. Smooth noise gate: ~2 ms open, ~10 ms close, -50 dBFS threshold */
     const float abs_hp = fabsf(hp);
     d->gate_env += (abs_hp - d->gate_env) * (abs_hp > d->gate_env ? 0.01f : 0.0005f);
-    const float gate_target = d->gate_env > 0.003f ? 1.0f : 0.0f;
+    const float gate_target = fminf(1.0f, fmaxf(0.0f, (d->gate_env - 0.001f) / 0.004f));
     d->gate_gain += (gate_target - d->gate_gain) * (gate_target > d->gate_gain ? 0.02f : 0.002f);
     float g = hp * d->gate_gain;
 
-    /* 3. Preamp (+10 dB) + smooth compressor (fast attack, 90 ms release) */
-    g *= 3.2f;
+    /* 3. Compress the envelope, not individual waveform peaks. */
     const float abs_pre = fabsf(g);
     d->comp_env += (abs_pre - d->comp_env) * (abs_pre > d->comp_env ? 0.0045f : 0.00025f);
-    float comp_det = abs_pre > d->comp_env ? abs_pre : d->comp_env;
-    if (comp_det > 0.20f) g *= powf(comp_det / 0.20f, 1.0f / 3.5f - 1.0f);
-    g *= 1.60f;
+    if (d->comp_env > 0.35f) g *= powf(d->comp_env / 0.35f, -0.5f);
 
     /* 4. Presence + air EQ */
     g = lx_ktv_biquad_run(&d->eq_presence, g);

@@ -49,8 +49,11 @@ class KaraokeLocalStore(private val rootDir: Path) {
         )
     }
 
-    fun loadConfig(): KaraokeServerConfig =
-        readJsonOrNull<KaraokeServerConfig>(configFile) ?: KaraokeServerConfig()
+    fun loadConfig(): KaraokeServerConfig {
+        val config = readJsonOrNull<KaraokeServerConfig>(configFile) ?: KaraokeServerConfig()
+        // Older builds defaulted useLocalAiCompute to false; only an explicit cloud choice keeps cloud processing.
+        return if (config.cloudAiExplicit) config else config.copy(useLocalAiCompute = true)
+    }
 
     fun saveConfig(config: KaraokeServerConfig) {
         writeJson(configFile, json.encodeToString(config))

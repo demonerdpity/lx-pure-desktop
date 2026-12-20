@@ -235,6 +235,9 @@ typedef struct lx_karaoke {
     MA_ATOMIC(4, ma_uint32) mon_reset_flag;
     float mon_ring[LX_KARAOKE_MON_RING];
     float mon_last;
+    int mon_primed;
+    ma_uint32 mon_fade;
+    MA_ATOMIC(4, ma_uint32) mon_capture_block;
     lx_ktv_dsp mon_dsp;
 } lx_karaoke;
 
@@ -270,6 +273,8 @@ static void lx_karaoke_store_wet(ma_uint32* slot, float wet) {
 static void lx_karaoke_reset_monitor(lx_karaoke* p) {
     ma_atomic_store_32(&p->mon_read, ma_atomic_load_32(&p->mon_written));
     p->mon_last = 0.0f;
+    p->mon_primed = 0;
+    p->mon_fade = 0;
     lx_ktv_dsp_reset(&p->mon_dsp);
 }
 
@@ -375,13 +380,23 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
             mw = ma_atomic_load_32(&p->mon_written);
             mr = ma_atomic_load_32(&p->mon_read);
             const ma_uint32 avail = mw - mr;
-            /* Adaptive low-latency cap: ~4 ms target at 3 ms Exclusive, ~11 ms at 5 ms Shared. */
-            const ma_uint32 max_backlog = frame_count * 2 + 128;
-            const ma_uint32 target_backlog = frame_count + 48;
-            if (avail > max_backlog) mr = mw - target_backlog;
+            /* Capture can arrive in larger bursts than the playback period.
+               Keep one jitter reserve instead of dropping part of each burst. */
+            const ma_uint32 capture_block = ma_atomic_load_32(&p->mon_capture_block);
+            const ma_uint32 period = capture_block > frame_count ? capture_block : frame_count;
+            const ma_uint32 target = period < LX_KARAOKE_MON_RING / 4 ? period * 2 : LX_KARAOKE_MON_RING / 2;
+            if (avail > target + period) {
+                mr = mw - target;
+                p->mon_fade = 64;
+            }
+            if (!p->mon_primed && avail >= target) {
+                p->mon_primed = 1;
+                p->mon_fade = 64;
+            }
         } else {
             ma_atomic_store_32(&p->mon_read, ma_atomic_load_32(&p->mon_written));
             p->mon_last = 0.0f;
+            p->mon_primed = 0;
         }
         ma_uint32 done = 0;
         while (done < frame_count) {
@@ -393,11 +408,16 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
             if (mon_on) {
                 for (ma_uint32 i = 0; i < chunk; i++) {
                     float x;
-                    if (mr != mw) {
+                    if (p->mon_primed && mr != mw) {
                         x = p->mon_ring[mr & (LX_KARAOKE_MON_RING - 1)];
                         mr++;
+                        if (p->mon_fade) {
+                            x += (p->mon_last - x) * ((float)p->mon_fade / 64.0f);
+                            p->mon_fade--;
+                        }
                         p->mon_last = x;
                     } else {
+                        p->mon_primed = 0;
                         p->mon_last *= 0.85f;
                         x = p->mon_last;
                     }
@@ -456,7 +476,10 @@ static void lx_karaoke_capture_callback(ma_device* device, void* output, const v
     if (!p || !samples || frame_count == 0) return;
     /* Feed the live monitor before any file I/O so disk flushes cannot stall it. */
     ma_uint32 mon_w = ma_atomic_load_32(&p->mon_written);
-    for (ma_uint32 i = 0; i < frame_count; i++) {
+    const ma_uint32 queued = mon_w - ma_atomic_load_32(&p->mon_read);
+    const ma_uint32 free_frames = queued < LX_KARAOKE_MON_RING ? LX_KARAOKE_MON_RING - queued : 0;
+    ma_atomic_store_32(&p->mon_capture_block, frame_count);
+    for (ma_uint32 i = 0; i < frame_count && i < free_frames; i++) {
         p->mon_ring[mon_w & (LX_KARAOKE_MON_RING - 1)] = samples[i];
         mon_w++;
     }
@@ -836,7 +859,10 @@ LX_EXPORT void lx_karaoke_set_monitor_preset(void* handle, float gain, int prese
     if (preset < 0) preset = 0;
     if (preset > 3) preset = 3;
     ma_atomic_store_32(&p->mon_gain_bits, lx_karaoke_float_bits(gain));
-    ma_atomic_store_i32(&p->mon_preset, preset);
+    if (ma_atomic_load_i32(&p->mon_preset) != preset) {
+        ma_atomic_store_i32(&p->mon_preset, preset);
+        ma_atomic_store_32(&p->mon_reset_flag, 1);
+    }
     p->mon_preset_locked = 1;
     if (gain <= 0.0001f)
         ma_atomic_store_32(&p->mon_reset_flag, 1);
@@ -936,7 +962,8 @@ static int lx_karaoke_device_buffer_ms(const ma_device* dev, int is_capture) {
 LX_EXPORT int lx_karaoke_get_monitor_latency_ms(void* handle) {
     lx_karaoke* p = (lx_karaoke*)handle;
     if (!p) return 0;
-    int total = 4; /* monitor ring + scheduling estimate */
+    const ma_uint32 block = ma_atomic_load_32(&p->mon_capture_block);
+    int total = block ? (int)(block * 1000 / LX_KARAOKE_RATE) : 4;
     if (p->playback_ready) total += lx_karaoke_device_buffer_ms(&p->playback, 0);
     if (p->capture_ready) total += lx_karaoke_device_buffer_ms(&p->capture, 1);
     return total;

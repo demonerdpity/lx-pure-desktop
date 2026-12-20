@@ -1014,6 +1014,26 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     }
     var checkingRelease by remember {mutableStateOf(false)}
     var availableRelease by remember {mutableStateOf<DesktopReleaseLookup.Result.Available?>(null)}
+    var pendingRelease by remember {mutableStateOf<DesktopReleaseLookup.Result.AssetsPending?>(null)}
+    fun reportReleaseCheck(result:DesktopReleaseLookup.Result,manual:Boolean) {
+        when(result) {
+            DesktopReleaseLookup.Result.Current->if(manual) alert="当前已是最新正式版本。"
+            DesktopReleaseLookup.Result.NoPublicRelease->if(manual) alert="目前尚没有可检查的桌面正式发布。CI 预览包不会作为更新自动安装。"
+            is DesktopReleaseLookup.Result.Available->{pendingRelease=null;availableRelease=result}
+            is DesktopReleaseLookup.Result.AssetsPending->if(manual){availableRelease=null;pendingRelease=result}
+            is DesktopReleaseLookup.Result.Unavailable->if(manual) alert=result.message
+        }
+    }
+    suspend fun checkDesktopRelease(manual:Boolean) {
+        if(manual) checkingRelease=true
+        try {
+            val result=suspendRunCatching{DesktopReleaseLookup().check(DESKTOP_PREVIEW_VERSION)}
+                .getOrElse{DesktopReleaseLookup.Result.Unavailable("无法连接 GitHub，请检查网络或代理设置后重试。")}
+            reportReleaseCheck(result,manual)
+        } finally {
+            if(manual) checkingRelease=false
+        }
+    }
     var filter by remember { mutableStateOf("") }
     var choosePlaylist by remember(proofPane) {
         mutableStateOf<Track?>(if(proofPane?.startsWith("add-playlist")==true)localTracks.firstOrNull() else null)
@@ -1275,10 +1295,7 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
         }
     }
     LaunchedEffect(Unit) {
-        if(proofCloud==null && syncHost!=null) {
-            val found=suspendRunCatching { DesktopReleaseLookup().check(DESKTOP_PREVIEW_VERSION) }.getOrNull()
-            if(found is DesktopReleaseLookup.Result.Available) availableRelease=found
-        }
+        if(proofCloud==null && syncHost!=null) checkDesktopRelease(false)
     }
     val activeShortcut=if(currentDestination==DesktopDestination.Library) when(collection) {
         "我喜欢的" -> "favorites"
@@ -1478,20 +1495,7 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                     onToggleFluidAmbient={session.setAnimation(it)},onToggleTranslation={session.setTranslation(it)},
                     onScanLocalMusic={if(!scanning)scanFolder()},onClearCache={if(!storageBusy)clearTemporaryStorage()},
                     isCheckingUpdate=checkingRelease,onCheckUpdate={
-                        if(!checkingRelease) {
-                            checkingRelease=true
-                            pending.launch {
-                                val result=suspendRunCatching{DesktopReleaseLookup().check(DESKTOP_PREVIEW_VERSION)}
-                                    .getOrElse{DesktopReleaseLookup.Result.Unavailable("暂时无法查询 GitHub 正式发布。")}
-                                checkingRelease=false
-                                when(result) {
-                                    DesktopReleaseLookup.Result.NoPublicRelease->alert="目前尚没有可检查的桌面正式发布。CI 预览包不会作为更新自动安装。"
-                                    DesktopReleaseLookup.Result.Current->alert="当前已是最新正式版本。"
-                                    is DesktopReleaseLookup.Result.Available->availableRelease=result
-                                    is DesktopReleaseLookup.Result.Unavailable->alert=result.message
-                                }
-                            }
-                        }
+                        if(!checkingRelease) pending.launch { checkDesktopRelease(true) }
                     },lxAutoSync=syncHost?.sync?:proofSync,versionName=DESKTOP_PREVIEW_VERSION,
                     karaokeStore=karaokeStore,
                     desktopExtras={
@@ -1974,35 +1978,19 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                     }
                 }){Text("建立副本")}},dismissButton={TextButton({backupPreview=null}){Text("取消")}})
             }
-            availableRelease?.let { update -> AlertDialog(
-                onDismissRequest={availableRelease=null},
-                icon={Icon(Icons.Rounded.DownloadDone,null,Modifier.size(28.dp),tint=lx.accent)},
-                title={Text("发现新版本",style=MaterialTheme.typography.titleLarge)},
-                text={
-                    Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                            .background(lx.accentSoft).padding(horizontal=12.dp,vertical=10.dp),
-                            verticalAlignment=Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.DownloadDone,null,Modifier.size(18.dp),tint=lx.accent)
-                            Spacer(Modifier.width(8.dp))
-                            Text(update.tag,style=MaterialTheme.typography.titleMedium,
-                                color=lx.textPrimary,maxLines=1,overflow=TextOverflow.Ellipsis)
-                        }
-                        Text("可以到项目的 GitHub Releases 查看更新说明并手动下载。不会自动下载或安装。",
-                            style=MaterialTheme.typography.bodyMedium,color=lx.textSecondary)
-                    }
-                },
-                confirmButton={Button({
-                    availableRelease=null
-                    pending.launch {
+            (availableRelease ?: pendingRelease)?.let { update ->
+                DesktopUpdateDialog(
+                    result=update,
+                    onDismiss={availableRelease=null;pendingRelease=null},
+                    onOpenPage={page->pending.launch {
                         if(!withContext(Dispatchers.IO){runCatching{
                             val desktop=java.awt.Desktop.getDesktop()
-                            desktop.browse(update.page)
+                            desktop.browse(page)
                         }.isSuccess}) alert="无法打开浏览器。请在 GitHub 项目的 Releases 查看。"
-                    }
-                }){Text("前往 Release 下载")}},
-                dismissButton={TextButton({availableRelease=null}){Text("稍后")}}
-            ) }
+                    }},
+                    onAlert={alert=it}
+                )
+            }
             if(showKeys && shortcuts!=null && keyPrefs!=null) DesktopHotkeyDialog(shortcuts,keyPrefs) { showKeys=false }
             if(queue) QueueBottomSheet(state=state,onDismiss={queue=false},onSelectIndex={session.select(it)},
                 onRemoveIndex={session.remove(it)},onClearQueue={session.clear()},onCycleRepeat={session.repeat()},onOpenQueueSource=::openQueueSource)

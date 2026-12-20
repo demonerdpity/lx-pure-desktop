@@ -128,6 +128,7 @@ internal fun KaraokeSettingsRow(
         serverUrl = trimmedUrl,
         apiToken = trimmedToken,
         useLocalAiCompute = useLocalAi,
+        cloudAiExplicit = !useLocalAi,
         autoUploadLocalStems = useLocalAi && candidateConfigured && autoUploadLocal,
         monitorEnabled = config.monitorEnabled,
         monitorGain = config.monitorGain,
@@ -243,7 +244,7 @@ internal fun KaraokeSettingsRow(
                                         config = cleared
                                         address = ""
                                         token = ""
-                                        useLocalAi = false
+                                        useLocalAi = cleared.useLocalAiCompute
                                         autoUploadLocal = false
                                         testResult = null
                                         testOk = null
@@ -289,7 +290,7 @@ internal fun KaraokeSettingsRow(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            "优先使用本机电脑算力进行 AI 人声分离",
+                            "使用本机电脑 AI 进行人声分离（默认开启，取消勾选则使用云端服务）",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.textPrimary,
                         )
