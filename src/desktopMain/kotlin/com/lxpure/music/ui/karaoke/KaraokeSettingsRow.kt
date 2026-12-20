@@ -307,7 +307,7 @@ internal fun KaraokeSettingsRow(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "UVR-MDX-NET-Inst_HQ_3（约 64 MB）· ${if (modelReady) "已就绪" else "未下载"}",
+                        text = "UVR-MDX-NET-Inst_Main + CREPE Small（约 53 MB）· ${if (modelReady) "已就绪" else "未下载"}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (modelReady) colors.success else colors.textSecondary,
                         modifier = Modifier.weight(1f),

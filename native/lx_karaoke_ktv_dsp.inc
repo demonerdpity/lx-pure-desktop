@@ -27,6 +27,7 @@ typedef struct lx_ktv_biquad {
 typedef struct lx_ktv_dsp {
     /* 90 Hz 1st-order HPF */
     float hp_x, hp_y, hp_coef;
+    float enhance, rumble_lp;
     /* Gate + preamp compressor envelopes */
     float gate_env, gate_gain;
     float comp_env;
@@ -99,6 +100,7 @@ static void lx_ktv_dsp_init(lx_ktv_dsp* d) {
 static void lx_ktv_dsp_reset(lx_ktv_dsp* d) {
     d->hp_x = 0.0f;
     d->hp_y = 0.0f;
+    d->enhance = d->rumble_lp = 0.0f;
     d->gate_env = 0.0f;
     d->gate_gain = 0.0f;
     d->comp_env = 0.0f;
@@ -152,20 +154,29 @@ static void lx_ktv_dsp_process(lx_ktv_dsp* d, float in_sample, float mon_gain, i
     d->hp_x = x;
     d->hp_y = hp;
 
-    /* 2. Smooth noise gate: ~2 ms open, ~10 ms close, -50 dBFS threshold */
-    const float abs_hp = fabsf(hp);
+    /* Fade in a second low cut (~65 Hz). Track the filter even below 8x. */
+    const float mix = d->enhance;
+    d->rumble_lp += 0.0092f * (hp - d->rumble_lp);
+    const float voice = hp - mix * d->rumble_lp;
+
+    /* 2. Ease into silence; slow closure (~125 ms at 24x) preserves phrase ends. */
+    const float abs_hp = fabsf(voice);
     d->gate_env += (abs_hp - d->gate_env) * (abs_hp > d->gate_env ? 0.01f : 0.0005f);
-    const float gate_target = fminf(1.0f, fmaxf(0.0f, (d->gate_env - 0.001f) / 0.004f));
-    d->gate_gain += (gate_target - d->gate_gain) * (gate_target > d->gate_gain ? 0.02f : 0.002f);
-    float g = hp * d->gate_gain;
+    const float open = fminf(1.0f, fmaxf(0.0f, (d->gate_env - 0.001f) / 0.004f));
+    const float gate_target = open * (1.0f - mix * (1.0f - open));
+    const float close_rate = 0.002f / (1.0f + 10.0f * mix);
+    d->gate_gain += (gate_target - d->gate_gain) * (gate_target > d->gate_gain ? 0.02f : close_rate);
+    float g = voice * d->gate_gain;
 
     /* 3. Compress the envelope, not individual waveform peaks. */
     const float abs_pre = fabsf(g);
     d->comp_env += (abs_pre - d->comp_env) * (abs_pre > d->comp_env ? 0.0045f : 0.00025f);
-    if (d->comp_env > 0.35f) g *= powf(d->comp_env / 0.35f, -0.5f);
+    const float threshold = 0.35f / (1.0f + 13.0f * mix);
+    if (d->comp_env > threshold) g *= powf(d->comp_env / threshold, -0.5f - 0.3f * mix);
 
     /* 4. Presence + air EQ */
-    g = lx_ktv_biquad_run(&d->eq_presence, g);
+    const float presence = lx_ktv_biquad_run(&d->eq_presence, g);
+    g = presence + 0.35f * mix * (presence - g);
     g = lx_ktv_biquad_run(&d->eq_air, g);
     const float dry = g * mon_gain;
 

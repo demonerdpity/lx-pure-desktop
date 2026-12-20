@@ -2,7 +2,7 @@
 ; Built with Inno Setup 6.7+ (WizardStyle=modern dynamic)
 
 #ifndef AppVersion
-  #define AppVersion "0.6.8"
+  #define AppVersion "0.6.9"
 #endif
 
 #define AppName "轻雪音乐"
@@ -10,7 +10,9 @@
 #define AppExeName "LXPureDeskKotlin.exe"
 #define AppPublisher "LX Pure Desk"
 #define AppURL "https://github.com/demonerdpity/lx-pure-desktop"
+#ifndef DistDir
 #define DistDir "..\..\build\compose\binaries\main\app\LXPureDeskKotlin"
+#endif
 
 [Setup]
 AppId={{8F6C42B1-9E3A-4D72-A1C5-6E2F90B84C31}

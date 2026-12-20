@@ -69,6 +69,8 @@ data class DesktopKaraokePrepState(
 class KaraokePrepManager(
     private val store: KaraokeLocalStore,
     private val serverClient: KaraokeServerClient = KaraokeServerClient(),
+    private val prepareModel: suspend (Path, suspend (String, Float) -> Unit) -> Unit =
+        KaraokeLocalAiRunner::ensureModelDownloaded,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _activeJob = MutableStateFlow<DesktopKaraokePrepState?>(null)
@@ -458,8 +460,8 @@ class KaraokePrepManager(
         val modelPath = store.localAiModelPath()
         withContext(Dispatchers.IO) { Files.createDirectories(cacheDir) }
         emitter.update("准备本机 AI 模型…", 0.05f)
-        if (!KaraokeLocalAiRunner.isModelReady(modelPath)) {
-            KaraokeLocalAiRunner.ensureModelDownloaded(modelPath) { message, fraction ->
+        run {
+            prepareModel(modelPath) { message, fraction ->
                 emitter.update(message, 0.05f + fraction.coerceIn(0f, 1f) * 0.25f)
             }
         }
@@ -924,8 +926,8 @@ class KaraokePrepManager(
         val modelPath = store.localAiModelPath()
         withContext(Dispatchers.IO) { Files.createDirectories(cacheDir) }
         onProgress("准备本机 AI 模型…", 0.08f)
-        if (!KaraokeLocalAiRunner.isModelReady(modelPath)) {
-            KaraokeLocalAiRunner.ensureModelDownloaded(modelPath) { message, fraction ->
+        run {
+            prepareModel(modelPath) { message, fraction ->
                 onProgress(message, 0.08f + fraction.coerceIn(0f, 1f) * 0.20f)
             }
         }
@@ -1217,9 +1219,9 @@ class KaraokePrepManager(
         }
 
     /**
-     * Upgrades cached legacy pitch tracks to v4: prefers a fresh v4 `pitch.json`
+     * Upgrades cached legacy pitch tracks to v5: prefers a fresh v5 `pitch.json`
      * from the server when configured, otherwise re-extracts locally from `voc.pcm`
-     * with CREPE tiny (falling back to YIN), then smooths any leftover v1 bars.
+     * with CREPE Small (falling back to YIN), then smooths any leftover v1 bars.
      */
     private suspend fun upgradeLegacyPitchTrackIfNeeded(
         pitchTrack: PitchTrack,
@@ -1227,7 +1229,7 @@ class KaraokePrepManager(
         config: KaraokeServerConfig,
         stemKey: String,
     ): PitchTrack {
-        if (pitchTrack.version >= 4) return pitchTrack
+        if (pitchTrack.version >= 5) return pitchTrack
         var base = pitchTrack
         if (config.isConfigured) {
             val refreshed = withContext(Dispatchers.IO) {
@@ -1237,7 +1239,7 @@ class KaraokePrepManager(
                 }.getOrNull()
             }
             if (refreshed != null) {
-                if (refreshed.version >= 4) return refreshed
+                if (refreshed.version >= 5) return refreshed
                 base = refreshed
             }
         }
@@ -1263,7 +1265,7 @@ class KaraokePrepManager(
         } else {
             null
         }
-        if (localUpgrade != null && (localUpgrade.version >= 4 || localUpgrade.bars.isNotEmpty() || base.bars.isEmpty())) {
+        if (localUpgrade != null && (localUpgrade.version >= 5 || localUpgrade.bars.isNotEmpty() || base.bars.isEmpty())) {
             withContext(Dispatchers.IO) {
                 runCatching {
                     Files.writeString(pitchJson, PrepJson.encodeToString(localUpgrade), Charsets.UTF_8)

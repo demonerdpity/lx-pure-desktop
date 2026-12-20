@@ -12,7 +12,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-private const val CREPE_MODEL_RESOURCE = "/models/crepe_tiny.onnx"
+private const val CREPE_MODEL_RESOURCE = "/models/crepe_small.onnx"
 private const val CREPE_MODEL_MIN_BYTES = 1_000_000L
 
 /** Persists karaoke server config, local record history, latency profiles and stem caches. */
@@ -174,11 +174,11 @@ class KaraokeLocalStore(private val rootDir: Path) {
 
     fun modelsDir(): Path = ensureDir(rootDir.resolve("models"))
 
-    fun localAiModelPath(): Path = modelsDir().resolve("UVR-MDX-NET-Inst_HQ_3.onnx")
+    fun localAiModelPath(): Path = modelsDir().resolve("UVR-MDX-NET-Inst_Main.onnx")
 
-    fun crepeModelPath(): Path = modelsDir().resolve("crepe_tiny.onnx")
+    fun crepeModelPath(): Path = modelsDir().resolve("crepe_small.onnx")
 
-    /** Copies the bundled CREPE tiny model next to the separation model when missing or stale. */
+    /** Copies the bundled CREPE Small model next to the separation model when missing or stale. */
     fun ensureBundledCrepeModel(): Path? {
         val target = crepeModelPath()
         val part = target.resolveSibling(target.fileName.toString() + ".part")

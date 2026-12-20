@@ -37,8 +37,8 @@ class KaraokeLocalAiTest {
     }
 
     @Test
-    fun fft6144RoundTripIsAccurateAndFast() {
-        val n = 6144
+    fun fft5120RoundTripIsAccurateAndFast() {
+        val n = 5120
         val signal = DoubleArray(n) { i ->
             0.4 * sin(2.0 * PI * 440.0 * i / 44100.0) +
                 0.25 * sin(2.0 * PI * 3271.0 * i / 44100.0 + 0.7) +
@@ -46,8 +46,8 @@ class KaraokeLocalAiTest {
         }
         val re = signal.copyOf()
         val im = DoubleArray(n)
-        fft6144(re, im)
-        ifft6144(re, im)
+        fft5120(re, im)
+        ifft5120(re, im)
         var maxError = 0.0
         for (i in 0 until n) {
             maxError = maxOf(maxError, abs(re[i] - signal[i]), abs(im[i]))
@@ -56,7 +56,7 @@ class KaraokeLocalAiTest {
 
         val cosRe = DoubleArray(n) { i -> cos(2.0 * PI * 100.0 * i / n) }
         val cosIm = DoubleArray(n)
-        fft6144(cosRe, cosIm)
+        fft5120(cosRe, cosIm)
         var peak = 0
         var peakMag = 0.0
         for (k in 0 until n) {
@@ -70,17 +70,17 @@ class KaraokeLocalAiTest {
         assertTrue(abs(peakMag - n / 2.0) < 1e-6, "unexpected peak magnitude $peakMag")
 
         repeat(10) {
-            fft6144(re, im)
-            ifft6144(re, im)
+            fft5120(re, im)
+            ifft5120(re, im)
         }
         val startNanos = System.nanoTime()
         repeat(100) {
-            fft6144(re, im)
-            ifft6144(re, im)
+            fft5120(re, im)
+            ifft5120(re, im)
         }
         val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000.0
-        println("fft6144 round-trip 100 frames: %.2f ms".format(elapsedMs))
-        assertTrue(elapsedMs < 1000.0, "fft6144 too slow: $elapsedMs ms for 100 frames")
+        println("fft5120 round-trip 100 frames: %.2f ms".format(elapsedMs))
+        assertTrue(elapsedMs < 1000.0, "fft5120 too slow: $elapsedMs ms for 100 frames")
     }
 
     @Test
@@ -195,7 +195,7 @@ class KaraokeLocalAiTest {
     @Test
     fun mdxTotalFramesMatchesIndependentWindowOracleForBothSpecs() {
         val hop = 1024
-        val nFfts = intArrayOf(6144, 4096)
+        val nFfts = intArrayOf(5120, 4096)
         for (nFft in nFfts) {
             val pad = nFft / 2
             val lengths = mutableSetOf<Long>()
@@ -232,8 +232,8 @@ class KaraokeLocalAiTest {
             488449, 489472,
         )
         for (totalSamples in lengths) {
-            val left = testTone(totalSamples, 6144, 0)
-            val right = testTone(totalSamples, 6144, 1)
+            val left = testTone(totalSamples, 5120, 0)
+            val right = testTone(totalSamples, 5120, 1)
             if (totalSamples < 8) {
                 for (i in 0 until totalSamples) {
                     left[i] = 0.15f + 0.01f * i
@@ -262,7 +262,17 @@ class KaraokeLocalAiTest {
                 maxAccError = maxOf(maxAccError, abs(accL[i] - left[i]), abs(accR[i] - right[i]))
                 maxVocError = maxOf(maxVocError, abs(vocL[i]), abs(vocR[i]))
             }
-            val tolerance = if (totalSamples < 8) 1e-3f else 2e-4f
+            // Impulses span the omitted bins above 17.64 kHz. The residual must
+            // contain that energy, while both stems still reconstruct the input.
+            if (totalSamples < 8) {
+                for (i in 0 until totalSamples) {
+                    assertEquals(left[i], accL[i] + vocL[i], 1e-6f)
+                    assertEquals(right[i], accR[i] + vocR[i], 1e-6f)
+                }
+                if (totalSamples == 1) assertEquals(left[0] * 4095f / 5120f, accL[0], 1e-6f)
+                continue
+            }
+            val tolerance = 2e-4f
             assertTrue(maxAccError < tolerance, "N=$totalSamples acc error=$maxAccError")
             assertTrue(maxVocError < tolerance, "N=$totalSamples voc error=$maxVocError")
             assertEquals(90, progress.lastOrNull() ?: -1, "N=$totalSamples progress")
@@ -283,8 +293,19 @@ class KaraokeLocalAiTest {
     }
 
     @Test
-    fun crepeTinyTracksWeakFundamentalVocalsWithoutOctaveError() {
-        val model = Path.of("src", "desktopMain", "resources", "models", "crepe_tiny.onnx")
+    fun realModelClipWhenProvided() {
+        val dir = System.getenv("LX_MDX_SMOKE")?.let { Path.of(it) } ?: return
+        val acc = dir.resolve("desktop-acc.f32")
+        val voc = dir.resolve("desktop-voc.f32")
+        runLocalMdxSeparation(dir.resolve("clip.f32"), acc, voc, dir.resolve("Inst_Main.onnx"), 3) {}
+        val track = extractCrepePitchTrack(voc, dir.resolve("crepe_small.onnx"), accPcmPath = acc)
+        assertTrue(track.bars.isNotEmpty())
+        assertEquals(5, track.version)
+    }
+
+    @Test
+    fun crepeSmallTracksWeakFundamentalVocalsWithoutOctaveError() {
+        val model = Path.of("src", "desktopMain", "resources", "models", "crepe_small.onnx")
         assertTrue(Files.isRegularFile(model), "missing bundled CREPE model: ${model.toAbsolutePath()}")
         val dir = Files.createTempDirectory("crepe-pitch-test")
         try {
@@ -300,7 +321,7 @@ class KaraokeLocalAiTest {
                 val pcm = dir.resolve("vocal-$frequency.f32")
                 writeStereoPcm(pcm, samples, samples)
                 val track = extractCrepePitchTrack(pcm, model)
-                assertEquals(3, track.version)
+                assertEquals(5, track.version)
                 assertTrue(track.bars.isNotEmpty(), "expected pitch bars for $frequency Hz")
                 val bar = track.bars.maxBy { it.endMs - it.startMs }
                 assertEquals(
@@ -314,7 +335,7 @@ class KaraokeLocalAiTest {
             val silentPcm = dir.resolve("silence.f32")
             writeStereoPcm(silentPcm, silence, silence)
             val silentTrack = extractCrepePitchTrack(silentPcm, model)
-            assertEquals(3, silentTrack.version)
+            assertEquals(5, silentTrack.version)
             assertTrue(silentTrack.bars.isEmpty(), "silence should yield no bars: ${silentTrack.bars}")
         } finally {
             runCatching {

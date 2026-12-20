@@ -44,12 +44,12 @@ import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-private const val MDX_N_FFT = 6144
-private const val MDX_DIM_F = 3072
+private const val MDX_N_FFT = 5120
+private const val MDX_DIM_F = 2048
 private const val MDX_DIM_T = 256
 private const val MDX_HOP = 1024
 private const val MDX_OVERLAP_FRAMES = 32
-private const val MDX_COMPENSATE = 1.035f
+private const val MDX_COMPENSATE = 1.025f
 private const val MDX_EDGE_TRIM = MDX_N_FFT - MDX_HOP
 private const val LIMIT_THRESHOLD = 0.88
 private const val LIMIT_CEILING = 0.95
@@ -67,43 +67,43 @@ private const val CREPE_MAX_HZ = 1100.0
 private const val CREPE_BIN_OFFSET = 1997.3794084376191
 
 /**
- * Mixed-radix Cooley-Tukey FFT for N = 6144 = 3 x 2048:
- * three radix-2 2048-point FFTs plus a 3-point DFT. Reuses scratch buffers.
+ * Mixed-radix Cooley-Tukey FFT for N = 5120 = 5 x 1024:
+ * five radix-2 1024-point FFTs plus a 5-point DFT. Reuses scratch buffers.
  */
-internal class Fft6144Plan {
-    private val cosTbl = DoubleArray(1024) { cos(2.0 * PI * it / 2048.0) }
-    private val sinTbl = DoubleArray(1024) { sin(2.0 * PI * it / 2048.0) }
-    private val bitRev = IntArray(2048) { i ->
+internal class Fft5120Plan {
+    private val cosTbl = DoubleArray(512) { cos(2.0 * PI * it / 1024.0) }
+    private val sinTbl = DoubleArray(512) { sin(2.0 * PI * it / 1024.0) }
+    private val bitRev = IntArray(1024) { i ->
         var x = i
         var r = 0
-        repeat(11) {
+        repeat(10) {
             r = (r shl 1) or (x and 1)
             x = x shr 1
         }
         r
     }
-    private val twRe = Array(2) { DoubleArray(2048) }
-    private val twIm = Array(2) { DoubleArray(2048) }
-    private val w3Re = Array(3) { DoubleArray(3) }
-    private val w3Im = Array(3) { DoubleArray(3) }
-    private val workRe = Array(3) { DoubleArray(2048) }
-    private val workIm = Array(3) { DoubleArray(2048) }
-    private val bRe = DoubleArray(3)
-    private val bIm = DoubleArray(3)
+    private val twRe = Array(4) { DoubleArray(1024) }
+    private val twIm = Array(4) { DoubleArray(1024) }
+    private val w5Re = Array(5) { DoubleArray(5) }
+    private val w5Im = Array(5) { DoubleArray(5) }
+    private val workRe = Array(5) { DoubleArray(1024) }
+    private val workIm = Array(5) { DoubleArray(1024) }
+    private val bRe = DoubleArray(5)
+    private val bIm = DoubleArray(5)
 
     init {
-        for (n1 in 1..2) {
-            for (k2 in 0 until 2048) {
+        for (n1 in 1..4) {
+            for (k2 in 0 until 1024) {
                 val angle = 2.0 * PI * n1 * k2 / MDX_N_FFT
                 twRe[n1 - 1][k2] = cos(angle)
                 twIm[n1 - 1][k2] = -sin(angle)
             }
         }
-        for (k1 in 0 until 3) {
-            for (n1 in 0 until 3) {
-                val angle = 2.0 * PI * ((n1 * k1) % 3) / 3.0
-                w3Re[k1][n1] = cos(angle)
-                w3Im[k1][n1] = -sin(angle)
+        for (k1 in 0 until 5) {
+            for (n1 in 0 until 5) {
+                val angle = 2.0 * PI * ((n1 * k1) % 5) / 5.0
+                w5Re[k1][n1] = cos(angle)
+                w5Im[k1][n1] = -sin(angle)
             }
         }
     }
@@ -116,23 +116,23 @@ internal class Fft6144Plan {
         require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) {
             "FFT length must be $MDX_N_FFT"
         }
-        for (n1 in 0 until 3) {
+        for (n1 in 0 until 5) {
             val wr = workRe[n1]
             val wi = workIm[n1]
             var idx = n1
-            for (n2 in 0 until 2048) {
+            for (n2 in 0 until 1024) {
                 wr[n2] = real[idx]
                 wi[n2] = imag[idx]
-                idx += 3
+                idx += 5
             }
-            fft2048(wr, wi, inverse)
+            fft1024(wr, wi, inverse)
         }
         // Forward tables store exp(-i*theta); inverse conjugates the twiddles.
         val twSign = if (inverse) -1.0 else 1.0
-        for (k2 in 0 until 2048) {
+        for (k2 in 0 until 1024) {
             bRe[0] = workRe[0][k2]
             bIm[0] = workIm[0][k2]
-            for (n in 1 until 3) {
+            for (n in 1 until 5) {
                 val ar = workRe[n][k2]
                 val ai = workIm[n][k2]
                 val wr = twRe[n - 1][k2]
@@ -140,19 +140,19 @@ internal class Fft6144Plan {
                 bRe[n] = ar * wr - ai * wi
                 bIm[n] = ar * wi + ai * wr
             }
-            for (k1 in 0 until 3) {
+            for (k1 in 0 until 5) {
                 var sr = 0.0
                 var si = 0.0
-                for (n in 0 until 3) {
-                    val wr = w3Re[k1][n]
-                    val wi = w3Im[k1][n] * twSign
+                for (n in 0 until 5) {
+                    val wr = w5Re[k1][n]
+                    val wi = w5Im[k1][n] * twSign
                     val br = bRe[n]
                     val bi = bIm[n]
                     sr += br * wr - bi * wi
                     si += br * wi + bi * wr
                 }
-                real[k2 + 2048 * k1] = sr
-                imag[k2 + 2048 * k1] = si
+                real[k2 + 1024 * k1] = sr
+                imag[k2 + 1024 * k1] = si
             }
         }
         if (inverse) {
@@ -164,8 +164,8 @@ internal class Fft6144Plan {
         }
     }
 
-    private fun fft2048(re: DoubleArray, im: DoubleArray, inverse: Boolean) {
-        for (i in 0 until 2048) {
+    private fun fft1024(re: DoubleArray, im: DoubleArray, inverse: Boolean) {
+        for (i in 0 until 1024) {
             val j = bitRev[i]
             if (j > i) {
                 val tr = re[i]
@@ -178,11 +178,11 @@ internal class Fft6144Plan {
         }
         val sign = if (inverse) 1.0 else -1.0
         var len = 2
-        while (len <= 2048) {
+        while (len <= 1024) {
             val half = len ushr 1
-            val step = 2048 / len
+            val step = 1024 / len
             var i = 0
-            while (i < 2048) {
+            while (i < 1024) {
                 var j = 0
                 var k = 0
                 while (j < half) {
@@ -208,16 +208,16 @@ internal class Fft6144Plan {
     }
 }
 
-private val sharedFft6144Plan: ThreadLocal<Fft6144Plan> = ThreadLocal.withInitial { Fft6144Plan() }
+private val sharedFft5120Plan: ThreadLocal<Fft5120Plan> = ThreadLocal.withInitial { Fft5120Plan() }
 
-internal fun fft6144(real: DoubleArray, imag: DoubleArray) {
-    require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) { "fft6144 expects $MDX_N_FFT samples" }
-    sharedFft6144Plan.get().forward(real, imag)
+internal fun fft5120(real: DoubleArray, imag: DoubleArray) {
+    require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) { "fft5120 expects $MDX_N_FFT samples" }
+    sharedFft5120Plan.get().forward(real, imag)
 }
 
-internal fun ifft6144(real: DoubleArray, imag: DoubleArray) {
-    require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) { "ifft6144 expects $MDX_N_FFT samples" }
-    sharedFft6144Plan.get().inverse(real, imag)
+internal fun ifft5120(real: DoubleArray, imag: DoubleArray) {
+    require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) { "ifft5120 expects $MDX_N_FFT samples" }
+    sharedFft5120Plan.get().inverse(real, imag)
 }
 
 internal interface MdxSpectralModel {
@@ -264,7 +264,7 @@ internal class OrtMdxSpectralModel(
 }
 
 /**
- * Runs `UVR-MDX-NET-Inst_HQ_3.onnx` separation on interleaved stereo float32 PCM.
+ * Runs `UVR-MDX-NET-Inst_Main.onnx` separation on interleaved stereo float32 PCM.
  * The model predicts the instrumental stem; vocals are computed as mix - acc.
  * Streams chunk-by-chunk so a full song is never resident in memory.
  */
@@ -344,7 +344,7 @@ internal fun runMdxSeparationPipeline(
 
     val window = DoubleArray(MDX_N_FFT) { 0.5 - 0.5 * cos(2.0 * PI * it / MDX_N_FFT) }
     val windowSq = DoubleArray(MDX_N_FFT) { window[it] * window[it] }
-    val fft = Fft6144Plan()
+    val fft = Fft5120Plan()
 
     val tensorData = FloatArray(4 * MDX_DIM_F * MDX_DIM_T)
     val frameRe = DoubleArray(MDX_N_FFT)
@@ -627,7 +627,7 @@ private fun softLimit(sample: Double): Float {
     return (if (sample < 0.0) -limited else limited).toFloat()
 }
 
-// ---------------- CREPE tiny pitch track v3 ----------------
+// ---------------- CREPE Small pitch track v3 ----------------
 
 internal fun downmixAndResampleTo16k(vocPcmPath: Path, sampleRate: Int): FloatArray {
     val totalFrames = Files.size(vocPcmPath) / STEREO_F32_FRAME_BYTES
@@ -846,7 +846,7 @@ internal fun rejectInstrumentBleed(
     }
 }
 
-/** Extracts a pitch track from a stereo f32 vocal stem with CREPE tiny ONNX. */
+/** Extracts a pitch track from a stereo f32 vocal stem with CREPE Small ONNX. */
 internal fun extractCrepePitchTrack(
     vocPcmPath: Path,
     crepeModelPath: Path,
@@ -855,7 +855,7 @@ internal fun extractCrepePitchTrack(
     threads: Int = 2,
     accPcmPath: Path? = null,
 ): PitchTrack {
-    val version = if (accPcmPath == null) 3 else 4
+    val version = 5
     val mono16k = downmixAndResampleTo16k(vocPcmPath, sampleRate)
     val hopSamples = max(1, CREPE_SAMPLE_RATE * hopMs / 1000)
     if (mono16k.isEmpty()) {
@@ -1042,7 +1042,7 @@ internal fun runKaraokeAiWorkerCli(args: Array<String>) {
         runLocalMdxSeparation(origPcm, accOut, vocOut, modelPath, threads) { percent ->
             emitProgress(percent.coerceIn(0, 90), "AI 人声分离中…")
         }
-        val crepeModel = modelPath.parent?.resolve("crepe_tiny.onnx")
+        val crepeModel = modelPath.parent?.resolve("crepe_small.onnx")
         val pitchTrack = if (crepeModel != null && Files.isRegularFile(crepeModel)) {
             runCatching {
                 extractCrepePitchTrack(vocOut, crepeModel, accPcmPath = accOut)
@@ -1066,11 +1066,21 @@ internal fun runKaraokeAiWorkerCli(args: Array<String>) {
 
 object KaraokeLocalAiRunner {
     val MODEL_DOWNLOAD_URLS = listOf(
-        "https://hf-mirror.com/seanghay/uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx",
-        "https://huggingface.co/seanghay/uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx",
+        "https://hf-mirror.com/seanghay/uvr_models/resolve/main/UVR-MDX-NET-Inst_Main.onnx",
+        "https://huggingface.co/seanghay/uvr_models/resolve/main/UVR-MDX-NET-Inst_Main.onnx",
     )
 
-    private const val MIN_MODEL_SIZE_BYTES = 50L * 1024L * 1024L
+    private const val MODEL_SIZE_BYTES = 52_786_726L
+    private const val MODEL_SHA = "8ab401dfe4a548b87deb64f975294bd56ff946aa32903f53b4b24bb13b2cce1e"
+
+    private fun verified(path: Path): Boolean {
+        if (!isModelReady(path)) return false
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        java.security.DigestInputStream(Files.newInputStream(path), digest).use {
+            it.copyTo(java.io.OutputStream.nullOutputStream())
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest()) == MODEL_SHA
+    }
     private const val MODEL_PART_SUFFIX = ".part"
 
     private val downloadClient: OkHttpClient by lazy {
@@ -1091,19 +1101,19 @@ object KaraokeLocalAiRunner {
         val lowSeconds = ceil(210.0 / threads).toInt().coerceAtLeast(10)
         val highSeconds = ceil(330.0 / threads).toInt().coerceAtLeast(lowSeconds + 5)
         return "检测到本机 $cores 逻辑核（默认使用 $threads 线程）· 约 $lowSeconds–$highSeconds 秒/首 · " +
-            "按需下载约 64MB 模型，独立子进程运行，算完即释放内存"
+            "按需下载约 53MB 模型，独立子进程运行，算完即释放内存"
     }
 
     fun isModelReady(modelPath: Path): Boolean =
         runCatching {
-            Files.isRegularFile(modelPath) && Files.size(modelPath) >= MIN_MODEL_SIZE_BYTES
+            Files.isRegularFile(modelPath) && Files.size(modelPath) == MODEL_SIZE_BYTES
         }.getOrDefault(false)
 
     suspend fun ensureModelDownloaded(
         modelPath: Path,
         onProgress: suspend (String, Float) -> Unit,
     ) {
-        if (isModelReady(modelPath)) return
+        if (withContext(Dispatchers.IO) { verified(modelPath) }) return
         val parentJob = currentCoroutineContext()[Job]
         withContext(Dispatchers.IO) {
             Files.createDirectories(modelPath.toAbsolutePath().parent)
@@ -1115,7 +1125,7 @@ object KaraokeLocalAiRunner {
                     downloadModelFile(url, partPath, parentJob, onProgress)
                     parentJob?.ensureActive()
                     val size = Files.size(partPath)
-                    if (size < MIN_MODEL_SIZE_BYTES) {
+                    if (!verified(partPath)) {
                         throw IllegalStateException("本机 AI 模型文件不完整（${size / 1024 / 1024} MB）")
                     }
                     val head = Files.newInputStream(partPath).use { it.readNBytes(128) }
@@ -1162,7 +1172,7 @@ object KaraokeLocalAiRunner {
                 throw IllegalStateException("本机 AI 模型下载失败（HTTP ${response.code}）")
             }
             val body = response.body ?: throw IllegalStateException("本机 AI 模型下载响应为空")
-            val totalBytes = body.contentLength().takeIf { it > 0L } ?: 66_000_000L
+            val totalBytes = body.contentLength().takeIf { it > 0L } ?: MODEL_SIZE_BYTES
             var downloaded = 0L
             body.byteStream().use { input ->
                 FileOutputStream(partPath.toFile()).buffered(64 * 1024).use { output ->
@@ -1173,6 +1183,7 @@ object KaraokeLocalAiRunner {
                         if (read < 0) break
                         output.write(buffer, 0, read)
                         downloaded += read
+                        check(downloaded <= MODEL_SIZE_BYTES) { "模型大小不符" }
                         val fraction = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
                         val percent = (fraction * 100).toInt()
                         if (percent != lastPercent) {

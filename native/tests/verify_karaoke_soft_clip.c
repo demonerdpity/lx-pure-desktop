@@ -683,6 +683,75 @@ static void test_live_monitor(void) {
         if (p.voc) fclose(p.voc);
     }
 
+    for (int preset = 0; preset <= 1; ++preset) {
+        lx_karaoke p = {0};
+        lx_karaoke_init_defaults(&p, 0, 0);
+        device.pUserData = &p;
+        p.acc = lx_karaoke_open_file(acc_path, 0);
+        p.voc = lx_karaoke_open_file(voc_path, 0);
+        double rms[3] = {0};
+        float peak = 0;
+        for (int phase = 0; phase < 3; ++phase) {
+            lx_karaoke_set_monitor_preset(&p, phase ? 8.f : 2.f, preset);
+            for (int c = 0; c < 64; ++c) {
+                float in[FRAMES], out[FRAMES * 2];
+                for (int i = 0; i < FRAMES; ++i)
+                    in[i] = gen_sine(phase == 2 ? 0.95f : 0.02f, (phase * 64 + c) * FRAMES, i);
+                push_render(&p, &device, in, out, FRAMES);
+                for (int i = 0; i < FRAMES * 2; ++i) {
+                    CHECK(isfinite(out[i]), "invalid monitor output");
+                    if (phase == 2) peak = fmaxf(peak, fabsf(out[i]));
+                    if (c >= 32) rms[phase] += out[i] * out[i];
+                }
+            }
+            rms[phase] = sqrt(rms[phase] / (64 * FRAMES));
+        }
+        double db = 20 * log10(rms[1] / rms[0]);
+        printf("preset %d RMS %.6f -> %.6f (+%.2f dB), loud peak %.5f\n", preset, rms[0], rms[1], db, peak);
+        CHECK(fabs(db - 12.04) < 0.3 && peak > 0.8f && peak <= 0.95f, "monitor gain/limit");
+        if (p.acc) fclose(p.acc);
+        if (p.voc) fclose(p.voc);
+    }
+
+    /* Feed identical synthetic signals through both real device callbacks, offline. */
+    for (int preset = 0; preset <= 3; ++preset) {
+        double weak[2];
+        for (int j = 0; j < 2; ++j) {
+            lx_karaoke p = {0};
+            lx_karaoke_init_defaults(&p, 0, 0);
+            device.pUserData = &p;
+            p.acc = lx_karaoke_open_file(acc_path, 0);
+            p.voc = lx_karaoke_open_file(voc_path, 0);
+            CHECK(p.acc && p.voc, "monitor fixture");
+            lx_karaoke_set_monitor_preset(&p, j ? 24.f : 8.f, preset);
+            uint32_t seed = 12;
+            double energy[2] = {0};
+            float peak = 0;
+            for (int c = 0; c < 300; ++c) {
+                float in[FRAMES], out[FRAMES * 2];
+                for (int i = 0; i < FRAMES; ++i) {
+                    seed = 1664525u * seed + 1013904223u;
+                    in[i] = c < 100 ? ((seed >> 8) / 8388608.f - 1.f) * 0.0018f
+                        : gen_sine(c < 200 ? 0.01f : 0.95f, c * FRAMES, i);
+                }
+                push_render(&p, &device, in, out, FRAMES);
+                for (int i = 0; i < FRAMES * 2; ++i) {
+                    CHECK(isfinite(out[i]), "nonfinite monitor");
+                    if (c >= 200) peak = fmaxf(peak, fabsf(out[i]));
+                    else if (c % 100 >= 60) energy[c / 100] += out[i] * out[i];
+                }
+            }
+            weak[j] = sqrt(energy[1] / (80 * FRAMES));
+            double noise = sqrt(energy[0] / (80 * FRAMES));
+            printf("preset %d %dx weak %.7f peak %.6f noise %.8f\n", preset, j ? 24 : 8, weak[j], peak, noise);
+            CHECK(peak > 0.8f && peak <= 0.94f, "linked limiter");
+            if (preset && j) CHECK(noise < 0.001, "enhanced idle noise");
+            if (p.acc) fclose(p.acc);
+            if (p.voc) fclose(p.voc);
+        }
+        CHECK(fabs(20 * log10(weak[1] / weak[0]) - 9.54) < 0.35, "weak monitor gain");
+    }
+
     /* Backwards-compatible set_monitor maps reverb_wet to presets. */
     {
         lx_karaoke p;
@@ -691,7 +760,9 @@ static void test_live_monitor(void) {
         lx_karaoke_set_monitor(&p, 1.6f, 0.0f);
         CHECK(ma_atomic_load_i32(&p.mon_preset) == LX_MON_PRESET_DRY, "wet=0 should map to DRY");
         CHECK(fabsf(lx_karaoke_load_gain(&p.mon_gain_bits) - 1.6f) < 1e-5f,
-            "legacy set_monitor should allow gain up to 2.0");
+            "legacy set_monitor should preserve gain");
+        lx_karaoke_set_monitor(&p, 25.f, 0.f);
+        CHECK(lx_karaoke_load_gain(&p.mon_gain_bits) == 24.f, "legacy monitor ceiling");
         lx_karaoke_set_monitor(&p, 0.75f, 0.18f);
         CHECK(ma_atomic_load_i32(&p.mon_preset) == LX_MON_PRESET_KTV, "wet=0.18 should map to KTV");
     }

@@ -348,8 +348,7 @@ class KaraokePlaylistTest {
     fun defaultUnconfiguredDesktopUsesLocalAiForImmediateAndQueuedPrep() = runBlocking {
         val dir = Files.createTempDirectory("karaoke-default-local")
         val store = KaraokeLocalStore(dir)
-        createFakeLocalModel(store)
-        val manager = KaraokePrepManager(store)
+        val manager = KaraokePrepManager(store, prepareModel = { _, _ -> })
         try {
             val track = Track(id = "t4", title = "稻香", artist = "周杰伦", durationMs = 223_000L)
             val songKey = karaokeSongKey(track.title, track.artist)
@@ -379,7 +378,6 @@ class KaraokePlaylistTest {
     fun localFailureDoesNotUploadToCloudOrSilentlyFallback() = runBlocking {
         val dir = Files.createTempDirectory("karaoke-local-no-fallback")
         val store = KaraokeLocalStore(dir)
-        createFakeLocalModel(store)
         val requests = CopyOnWriteArrayList<String>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
@@ -394,6 +392,7 @@ class KaraokePlaylistTest {
         val manager = KaraokePrepManager(
             store,
             KaraokeServerClient(OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build()),
+            prepareModel = { _, _ -> },
         )
         try {
             val baseUrl = "http://127.0.0.1:${server.address.port}"
@@ -431,7 +430,6 @@ class KaraokePlaylistTest {
     fun explicitCloudChoiceRoutesToCloudWhenConfigured() = runBlocking {
         val dir = Files.createTempDirectory("karaoke-explicit-cloud")
         val store = KaraokeLocalStore(dir)
-        createFakeLocalModel(store)
         val requests = CopyOnWriteArrayList<String>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
@@ -446,6 +444,7 @@ class KaraokePlaylistTest {
         val manager = KaraokePrepManager(
             store,
             KaraokeServerClient(OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build()),
+            prepareModel = { _, _ -> },
         )
         try {
             store.saveConfig(
@@ -475,7 +474,6 @@ class KaraokePlaylistTest {
     fun defaultLocalBatchLoadQueuesLocalAiWithoutCloudConfig() = runBlocking {
         val dir = Files.createTempDirectory("karaoke-batch-local")
         val store = KaraokeLocalStore(dir)
-        createFakeLocalModel(store)
         val track = Track(id = "t9", title = "告白气球", artist = "周杰伦", durationMs = 215_000L)
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
@@ -490,7 +488,7 @@ class KaraokePlaylistTest {
                 updatedAt = 1L,
             )
         )
-        val manager = KaraokePrepManager(store)
+        val manager = KaraokePrepManager(store, prepareModel = { _, _ -> })
         try {
             var audioCalls = 0
             manager.loadAndSyncPlaylist {
@@ -515,8 +513,7 @@ class KaraokePlaylistTest {
     fun cancelForegroundPrepThenRetryRestartsLocalTask() = runBlocking {
         val dir = Files.createTempDirectory("karaoke-cancel-retry")
         val store = KaraokeLocalStore(dir)
-        createFakeLocalModel(store)
-        val manager = KaraokePrepManager(store)
+        val manager = KaraokePrepManager(store, prepareModel = { _, _ -> })
         try {
             val track = Track(id = "t8", title = "搁浅", artist = "周杰伦", durationMs = 240_000L)
             manager.startOrReuse(track) {
@@ -539,12 +536,6 @@ class KaraokePlaylistTest {
             deleteTree(dir)
         }
     }
-}
-
-private fun createFakeLocalModel(store: KaraokeLocalStore) {
-    val model = store.localAiModelPath()
-    Files.createDirectories(model.parent)
-    java.io.RandomAccessFile(model.toFile(), "rw").use { it.setLength(51L * 1024L * 1024L) }
 }
 
 private fun deleteTree(path: Path) {

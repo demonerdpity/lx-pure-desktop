@@ -170,6 +170,19 @@ internal fun isBluetoothOutput(name: String): Boolean {
     ).any { it in lower }
 }
 
+// Give each of 0–200%, 200–800% and 800–2400% a third of the track.
+internal fun monitorSliderPosition(gain: Float): Float = when {
+    gain <= 2f -> gain
+    gain <= 8f -> 2f + (gain - 2f) / 3f
+    else -> 4f + (gain - 8f) / 8f
+}
+
+internal fun monitorSliderGain(position: Float): Float = when {
+    position <= 2f -> position
+    position <= 4f -> 2f + (position - 2f) * 3f
+    else -> 8f + (position - 4f) * 8f
+}
+
 private fun applyMonitorPreset(session: NativeKaraokeSession?, enabled: Boolean, gain: Float, preset: Int) {
     session?.setMonitorPreset(if (enabled) gain else 0f, preset)
 }
@@ -234,7 +247,7 @@ internal fun DesktopKaraokeScreen(
     }
     var monitorEnabled by remember { mutableStateOf(initialMonitorConfig.monitorEnabled) }
     var monitorGain by remember {
-        mutableFloatStateOf(initialMonitorConfig.monitorGain.coerceIn(0f, 2.0f))
+        mutableFloatStateOf(initialMonitorConfig.monitorGain.takeIf { it.isFinite() }?.coerceIn(0f, 24f) ?: 0.75f)
     }
     var monitorPreset by remember {
         mutableIntStateOf(initialMonitorConfig.monitorPreset.coerceIn(0, 3))
@@ -1810,15 +1823,16 @@ internal fun DesktopKaraokeScreen(
                                         color = Color.White.copy(alpha = 0.78f),
                                     )
                                     Slider(
-                                        value = monitorGain,
-                                        onValueChange = { value ->
+                                        value = monitorSliderPosition(monitorGain),
+                                        onValueChange = { position ->
+                                            val value = monitorSliderGain(position)
                                             monitorGain = value
                                             applyMonitorPreset(guard.session, true, value, monitorPreset)
                                         },
                                         onValueChangeFinished = {
                                             persistMonitorConfig(monitorEnabled, monitorGain, monitorPreset)
                                         },
-                                        valueRange = 0f..2f,
+                                        valueRange = 0f..6f,
                                         colors = whiteSliderColors(),
                                         modifier = Modifier.weight(1f),
                                     )
@@ -1828,9 +1842,18 @@ internal fun DesktopKaraokeScreen(
                                         color = Color.White,
                                         fontFamily = FontFamily.Monospace,
                                         textAlign = TextAlign.End,
-                                        modifier = Modifier.width(52.dp),
+                                        modifier = Modifier.width(62.dp),
                                     )
                                 }
+                                Text(
+                                    text = when {
+                                        monitorGain <= 8f -> "超过 800% 进入增强区，请用耳机缓慢调高"
+                                        monitorPreset == 0 -> "增强区 · 干声仅放大和限幅，选录音棚可优化人声"
+                                        else -> "增强区 · 低切降噪、柔和压缩和人声提亮，仅用于耳返"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (monitorGain > 8f) Color(0xFFFFD58A) else Color.White.copy(alpha = 0.72f),
+                                )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
