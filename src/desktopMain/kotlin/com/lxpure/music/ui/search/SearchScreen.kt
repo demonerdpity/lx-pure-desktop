@@ -35,6 +35,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Refresh
@@ -62,6 +63,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -73,7 +79,10 @@ import com.lxpure.music.core.musicsdk.MobilePublicCatalogue
 import com.lxpure.music.core.musicsdk.MobileCatalogueSearchResult
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
+import com.lxpure.music.ui.components.SmallActionPill
+import com.lxpure.music.ui.components.TrackBatchSelectionBar
 import com.lxpure.music.ui.components.TrackListItem
+import com.lxpure.music.ui.components.rememberTrackSelectionState
 import com.lxpure.music.ui.theme.LocalLxColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -106,7 +115,10 @@ internal fun SearchScreen(
     onClearSearchHistory: () -> Unit,
     onPlayTracks: (List<Track>, Int) -> Unit,
     onTrackMore: (Track) -> Unit,
-    onLocalSearch: () -> Unit
+    onLocalSearch: () -> Unit,
+    onBatchDownload: ((List<Track>) -> Unit)? = null,
+    batchSelectSeedTrackId: String? = null,
+    onConsumeBatchSelectSeed: (() -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     val scope = rememberCoroutineScope()
@@ -129,6 +141,16 @@ internal fun SearchScreen(
     var searchGen by remember { mutableLongStateOf(0L) }
     var lastConsumedRequestId by remember { mutableLongStateOf(0L) }
     val currentOnConsumeSearchRequest by rememberUpdatedState(onConsumeSearchRequest)
+    val selection = rememberTrackSelectionState()
+
+    LaunchedEffect(batchSelectSeedTrackId, results) {
+        val seedId = batchSelectSeedTrackId ?: return@LaunchedEffect
+        if (onBatchDownload != null && results.any { !it.isLocal && it.source != MusicSource.HTTPS }) {
+            val idx = results.indexOfFirst { it.id == seedId }
+            selection.enter(seedId, idx)
+        }
+        onConsumeBatchSelectSeed?.invoke()
+    }
 
     fun executeSearch(keyword: String = query, targetScope: SearchScope = selectedScope) {
         val trimmed = keyword.trim().take(120)
@@ -188,6 +210,7 @@ internal fun SearchScreen(
 
     LaunchedEffect(searchGen) {
         if (searchGen > 0L) {
+            selection.exit()
             resultsListState.scrollToItem(0)
         }
     }
@@ -199,7 +222,14 @@ internal fun SearchScreen(
     val searchBorderColor = if (searchFocused || searchHovered) lxColors.accent else lxColors.hairline
 
     Column(
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { event ->
+                if (selection.active && event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                    selection.exit()
+                    true
+                } else false
+            }
     ) {
         // Minimalist Header + Floating Pill Search Bar
         Column(
@@ -416,6 +446,19 @@ internal fun SearchScreen(
             }
 
             else -> {
+                val hasDownloadable = remember(results, onBatchDownload) {
+                    onBatchDownload != null && results.any { !it.isLocal && it.source != MusicSource.HTTPS }
+                }
+                if (selection.active && hasDownloadable && onBatchDownload != null) {
+                    TrackBatchSelectionBar(
+                        tracks = results,
+                        selection = selection,
+                        onDownloadSelected = { chosen ->
+                            onBatchDownload(chosen)
+                            selection.exit()
+                        }
+                    )
+                }
                 LazyColumn(
                     state = resultsListState,
                     modifier = Modifier.imePadding(),
@@ -440,12 +483,21 @@ internal fun SearchScreen(
                                     color = lxColors.textTertiary,
                                     modifier = Modifier.weight(1f)
                                 )
+                                if (hasDownloadable) {
+                                    SmallActionPill(
+                                        icon = Icons.Rounded.Checklist,
+                                        label = if (selection.active) "退出多选" else "多选"
+                                    ) {
+                                        if (selection.active) selection.exit() else selection.enter()
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                }
                                 Text(
-                                    text = "来源 / 音质",
+                                    text = "已下载 / 时长",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = lxColors.textTertiary
                                 )
-                                Spacer(Modifier.width(86.dp))
+                                Spacer(Modifier.width(34.dp))
                             }
                             HorizontalDivider(
                                 modifier = Modifier.padding(horizontal = 18.dp),
@@ -454,12 +506,23 @@ internal fun SearchScreen(
                         }
                     }
                     itemsIndexed(results, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
+                        val canSelect = hasDownloadable && !track.isLocal && track.source != MusicSource.HTTPS
                         TrackListItem(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
                             showSourceBadge = true,
-                            onClick = { onPlayTracks(results, index) },
+                            selectionMode = selection.active,
+                            isSelected = track.id in selection.selectedIds,
+                            onCtrlClick = if (canSelect) ({ selection.toggle(track.id, index) }) else null,
+                            onShiftClick = if (canSelect) ({ selection.selectRange(results, index) }) else null,
+                            onClick = {
+                                if (selection.active) {
+                                    if (canSelect) selection.toggle(track.id, index)
+                                } else {
+                                    onPlayTracks(results, index)
+                                }
+                            },
                             onMoreClick = { onTrackMore(track) }
                         )
                     }

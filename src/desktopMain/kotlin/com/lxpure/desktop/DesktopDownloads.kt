@@ -12,6 +12,7 @@ import com.lxpure.music.core.userapi.ScriptCandidate
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.DownloadRecord
 import com.lxpure.music.domain.model.DownloadStatus
+import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,8 +27,15 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+
+internal data class BatchDownloadEnqueueResult(
+    val queued: Int,
+    val skippedExisting: Int,
+    val skippedUnsupported: Int
+)
 
 /** Requested downloads only; bounded, single-writer, separate from the temporary playback file. */
 internal class DesktopDownloads(
@@ -47,8 +55,8 @@ internal class DesktopDownloads(
     private var done=load()
     private val state=MutableStateFlow(done.map(::display))
     val records=state.asStateFlow()
-    private val maxCount=60
-    private val maxBytes=1_000_000_000L
+    private val maxCount=2000
+    private val maxBytes=20_000_000_000L
 
     @Serializable private data class Saved(val track:Track,val quality:AudioQuality,val fileId:String,
         val size:Long,val storedAt:Long)
@@ -63,8 +71,35 @@ internal class DesktopDownloads(
         it.trackId==track.id && it.status==DownloadStatus.COMPLETED
     }?.filePath?.let { Path.of(it) }?.takeIf { Files.isRegularFile(it,NOFOLLOW_LINKS) }
 
+    fun completedQuality(track:Track):AudioQuality? = records.value.firstOrNull {
+        it.trackId==track.id && it.status==DownloadStatus.COMPLETED &&
+            it.filePath?.let { p -> Files.isRegularFile(Path.of(p),NOFOLLOW_LINKS) } == true
+    }?.quality
+
+    fun enqueueBatch(tracks:List<Track>,quality:AudioQuality,allowAlternates:Boolean=true):BatchDownloadEnqueueResult {
+        var queued=0
+        var skippedExisting=0
+        var skippedUnsupported=0
+        for(track in tracks.distinctBy(Track::id)) {
+            if(track.isLocal || track.source==MusicSource.HTTPS) {
+                skippedUnsupported++
+                continue
+            }
+            val existingQuality=completedQuality(track)
+            if((existingQuality!=null && existingQuality.priority>=quality.priority) || activeJobs.containsKey(track.id)) {
+                skippedExisting++
+                continue
+            }
+            enqueue(track,quality,allowAlternates)
+            queued++
+        }
+        return BatchDownloadEnqueueResult(queued,skippedExisting,skippedUnsupported)
+    }
+
     fun enqueue(track:Track,quality:AudioQuality,allowAlternates:Boolean=true):Job {
-        if(track.isLocal || available(track)!=null)return completedJob()
+        if(track.isLocal || track.source==MusicSource.HTTPS)return completedJob()
+        val existingQuality=completedQuality(track)
+        if(existingQuality!=null && existingQuality.priority>=quality.priority)return completedJob()
         activeJobs[track.id]?.let{return it}
         val jobRecord=DownloadRecord(track.id,track,quality,DownloadStatus.QUEUED,0f,null,0,null,System.currentTimeMillis())
         val job=scope.launch(start=CoroutineStart.LAZY) {
@@ -73,7 +108,9 @@ internal class DesktopDownloads(
                 var staged:Path?=null
                 var published:Path?=null
                 try {
-                    check(done.size<maxCount && done.sumOf { it.size } < maxBytes) { "离线空间已满，请先移除旧下载。" }
+                    val remainingDone=done.filterNot { it.track.id==track.id }
+                    val previousSaved=done.firstOrNull { it.track.id==track.id }
+                    check(remainingDone.size<maxCount && remainingDone.sumOf { it.size } < maxBytes) { "离线空间已满，请先移除旧下载。" }
                     val resolved=resolver.firstPlayable(track,quality,scripts(),allowAlternates=allowAlternates) { candidate ->
                         val loading=jobRecord.copy(status=DownloadStatus.DOWNLOADING,quality=candidate.quality)
                         update(loading)
@@ -98,15 +135,21 @@ internal class DesktopDownloads(
                     } ?: error("没有可保存且可播放的授权音源。")
                     staged=resolved.first
                     val size=Files.size(resolved.first)
-                    check(size>0 && done.sumOf { it.size }+size<=maxBytes) {"离线空间已满，请先移除旧下载。"}
+                    check(size>0 && remainingDone.sumOf { it.size }+size<=maxBytes) {"离线空间已满，请先移除旧下载。"}
                     val name=MessageDigest.getInstance("SHA-256").digest(track.id.toByteArray())
                         .take(20).joinToString("") { "%02x".format(it) } + ".audio"
                     val moved=cache.resolve(name)
-                    check(!Files.exists(moved,NOFOLLOW_LINKS)) {"已有同名离线文件。"}
-                    Files.move(resolved.first,moved,ATOMIC_MOVE)
+                    if(previousSaved==null && Files.exists(moved,NOFOLLOW_LINKS)) {
+                        Files.deleteIfExists(moved)
+                    }
+                    try {
+                        Files.move(resolved.first,moved,ATOMIC_MOVE,REPLACE_EXISTING)
+                    } catch (_:Exception) {
+                        Files.move(resolved.first,moved,REPLACE_EXISTING)
+                    }
                     published=moved
                     val next=Saved(track,resolved.second,name,size,System.currentTimeMillis())
-                    val fresh=listOf(next)+done
+                    val fresh=listOf(next)+remainingDone
                     save(fresh)
                     done=fresh
                     update(display(next))
@@ -114,7 +157,12 @@ internal class DesktopDownloads(
                 } catch (cancel:CancellationException) {
                     throw cancel
                 } catch (error:Exception) {
-                    update(jobRecord.copy(status=DownloadStatus.FAILED,errorMessage=error.message ?: "下载失败。"))
+                    val existing=done.firstOrNull { it.track.id==track.id }
+                    if(existing!=null && path(existing)!=null) {
+                        update(display(existing))
+                    } else {
+                        update(jobRecord.copy(status=DownloadStatus.FAILED,errorMessage=error.message ?: "下载失败。"))
+                    }
                 } finally {
                     staged?.let { runCatching { Files.deleteIfExists(it) } }
                     published?.let { runCatching { Files.deleteIfExists(it) } }
@@ -154,18 +202,18 @@ internal class DesktopDownloads(
     }
 
     private fun update(value:DownloadRecord) {
-        state.update { (listOf(value)+it.filterNot { old -> old.trackId==value.trackId }).take(100) }
+        state.update { (listOf(value)+it.filterNot { old -> old.trackId==value.trackId }).take(maxCount) }
     }
     private fun completedJob():Job = Job().also { it.complete() }
     private fun load():List<Saved> {
-        val encrypted=readBoundedFile(index,5_000_000L) ?: return emptyList()
+        val encrypted=readBoundedFile(index,16_000_000L) ?: return emptyList()
         val raw=protection.protect(encrypted,false)
-        return try { json.decodeFromString<List<Saved>>(raw.decodeToString()).filter { path(it)!=null }.take(60) }
+        return try { json.decodeFromString<List<Saved>>(raw.decodeToString()).filter { path(it)!=null }.take(maxCount) }
         finally {raw.fill(0)}
     }
     private fun save(entries:List<Saved>) {
         val bytes=json.encodeToString(entries).encodeToByteArray()
-        try {require(bytes.size<4_900_000);writeAtomic(index,protection.protect(bytes,true))}
+        try {require(bytes.size<15_500_000);writeAtomic(index,protection.protect(bytes,true))}
         finally {bytes.fill(0)}
     }
     override fun close() {scope.cancel()}

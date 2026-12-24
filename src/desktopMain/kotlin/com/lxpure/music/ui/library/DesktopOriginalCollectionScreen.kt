@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
@@ -74,11 +75,14 @@ import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.musicsdk.FormatUtils
 import com.lxpure.music.domain.model.DownloadRecord
 import com.lxpure.music.domain.model.DownloadStatus
+import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.components.AlbumArtwork
 import com.lxpure.music.ui.components.SmallActionPill
+import com.lxpure.music.ui.components.TrackBatchSelectionBar
 import com.lxpure.music.ui.components.TrackListFastScroller
 import com.lxpure.music.ui.components.TrackListItem
+import com.lxpure.music.ui.components.rememberTrackSelectionState
 import com.lxpure.music.ui.theme.LocalLxColors
 
 @Composable
@@ -105,7 +109,10 @@ fun CollectionDetailScreen(
     onClearAction: (() -> Unit)? = null,
     onDeletePlaylist: (() -> Unit)? = null,
     onEditPlaylist: (() -> Unit)? = null,
-    onOpenLocalFiles:(()->Unit)?=null
+    onOpenLocalFiles:(()->Unit)?=null,
+    onBatchDownload: ((List<Track>) -> Unit)? = null,
+    batchSelectSeedTrackId: String? = null,
+    onConsumeBatchSelectSeed: (() -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     val focusManager = LocalFocusManager.current
@@ -114,6 +121,19 @@ fun CollectionDetailScreen(
 
     var isSearchActive by remember(searchScopeKey) { mutableStateOf(false) }
     var searchQuery by remember(searchScopeKey) { mutableStateOf("") }
+    val selection = rememberTrackSelectionState(searchScopeKey)
+    val hasDownloadableTracks = remember(tracks, onBatchDownload) {
+        onBatchDownload != null && tracks.any { !it.isLocal && it.source != MusicSource.HTTPS }
+    }
+
+    LaunchedEffect(batchSelectSeedTrackId) {
+        val seedId = batchSelectSeedTrackId ?: return@LaunchedEffect
+        if (hasDownloadableTracks) {
+            val idx = tracks.indexOfFirst { it.id == seedId }
+            selection.enter(seedId, idx)
+        }
+        onConsumeBatchSelectSeed?.invoke()
+    }
 
     val normalizedQuery = remember(searchQuery) {
         PlaylistTrackSearchHelper.normalizeQuery(searchQuery)
@@ -135,6 +155,7 @@ fun CollectionDetailScreen(
 
     LaunchedEffect(tracks.isEmpty()) {
         if (tracks.isEmpty()) {
+            selection.exit()
             isSearchActive = false
             searchQuery = ""
             if (enableTrackSearch) {
@@ -151,10 +172,18 @@ fun CollectionDetailScreen(
         modifier = Modifier
             .fillMaxSize()
             .onPreviewKeyEvent {event->
-                if(enableTrackSearch && isSearchActive && allowBackToExitSearch &&
-                    event.type==KeyEventType.KeyDown && event.key==Key.Escape) {
-                    exitSearch()
-                    true
+                if(event.type==KeyEventType.KeyDown && event.key==Key.Escape) {
+                    when {
+                        selection.active -> {
+                            selection.exit()
+                            true
+                        }
+                        enableTrackSearch && isSearchActive && allowBackToExitSearch -> {
+                            exitSearch()
+                            true
+                        }
+                        else -> false
+                    }
                 } else false
             }
     ) {
@@ -176,6 +205,14 @@ fun CollectionDetailScreen(
                     if (isSearchActive) "退出搜索" else "搜索"
                 ) {
                     if (isSearchActive) exitSearch() else isSearchActive = true
+                }
+            }
+            if (hasDownloadableTracks) {
+                SmallActionPill(
+                    Icons.Rounded.Checklist,
+                    if (selection.active) "退出多选" else "多选"
+                ) {
+                    if (selection.active) selection.exit() else selection.enter()
                 }
             }
             if (onEditPlaylist != null) {
@@ -286,6 +323,17 @@ fun CollectionDetailScreen(
             }
         }
 
+        if (selection.active && hasDownloadableTracks && onBatchDownload != null) {
+            TrackBatchSelectionBar(
+                tracks = displayedTracks.map { it.track },
+                selection = selection,
+                onDownloadSelected = { chosen ->
+                    onBatchDownload(chosen)
+                    selection.exit()
+                }
+            )
+        }
+
         if (tracks.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -387,19 +435,29 @@ fun CollectionDetailScreen(
                             DesktopTrackTableHeader()
                         }
 
-                        items(displayedTracks, key = { "${it.track.id}_${it.originalIndex}" }) { item ->
+                        val visibleTrackList = displayedTracks.map { it.track }
+                        itemsIndexed(displayedTracks, key = { _, it -> "${it.track.id}_${it.originalIndex}" }) { visibleIndex, item ->
+                            val canSelect = hasDownloadableTracks && !item.track.isLocal && item.track.source != MusicSource.HTTPS
                             TrackListItem(
                                 track = item.track,
                                 isCurrent = item.track.id == currentTrackId,
                                 isPlaying = isPlaying && item.track.id == currentTrackId,
                                 indexLabel = item.originalIndex + 1,
                                 showAlbumColumn = true,
+                                selectionMode = selection.active,
+                                isSelected = item.track.id in selection.selectedIds,
+                                onCtrlClick = if (canSelect) ({ selection.toggle(item.track.id, visibleIndex) }) else null,
+                                onShiftClick = if (canSelect) ({ selection.selectRange(visibleTrackList, visibleIndex) }) else null,
                                 onClick = {
-                                    if (isSearchActive) {
-                                        focusManager.clearFocus(force = true)
-                                        keyboardController?.hide()
+                                    if (selection.active) {
+                                        if (canSelect) selection.toggle(item.track.id, visibleIndex)
+                                    } else {
+                                        if (isSearchActive) {
+                                            focusManager.clearFocus(force = true)
+                                            keyboardController?.hide()
+                                        }
+                                        onPlayTrackAt(item.originalIndex)
                                     }
-                                    onPlayTrackAt(item.originalIndex)
                                 },
                                 onMoreClick = { onTrackMore(item.track) }
                             )

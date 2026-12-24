@@ -46,6 +46,8 @@ import com.lxpure.music.domain.model.QueueSourceType
 import com.lxpure.music.domain.model.OnlinePlaylist
 import com.lxpure.music.ui.components.LocalDesktopArtwork
 import com.lxpure.music.ui.components.LocalAnimationsActive
+import com.lxpure.music.ui.components.LocalDownloadedQualities
+import com.lxpure.music.ui.components.DownloadQualityDialog
 import com.lxpure.music.ui.components.GlassCard
 import com.lxpure.music.ui.components.SmallActionPill
 import com.lxpure.music.ui.components.TrackActionSheet
@@ -1056,6 +1058,8 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     var backupBusy by remember { mutableStateOf(false) }
     var showKeys by remember { mutableStateOf(false) }
     var showKaraokeConfigDialog by remember { mutableStateOf(false) }
+    var pendingDownloadTracks by remember { mutableStateOf<List<Track>?>(null) }
+    var batchSelectSeedTrackId by remember { mutableStateOf<String?>(null) }
     val empty = remember(proofCloud) { MutableStateFlow(proofCloud ?: LxListPreview(emptyList(),null,emptyLxSnapshot)) }
     val cloud by (syncHost?.ledger?.view?:empty).collectAsState()
     val activeSources=remember(sources){sources?.sources?:MutableStateFlow(emptyList())}
@@ -1124,6 +1128,11 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     }
     val downloadFlow=remember(downloads){downloads?.records?:MutableStateFlow(emptyList())}
     val downloadRows by downloadFlow.collectAsState()
+    val downloadedQualities = remember(downloadRows) {
+        downloadRows.asSequence()
+            .filter { it.status == DownloadStatus.COMPLETED && !it.filePath.isNullOrBlank() }
+            .associate { it.trackId to it.quality }
+    }
     val userLists=remember(cloud.lists,profile.privatePlaylistRows) {
         desktopPlaylistViews(cloud.lists,profile.privatePlaylistRows)
     }
@@ -1175,11 +1184,42 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     fun moveWithinPlaylist(id:String,track:Track,direction:Int) {
         syncEdit {if(!playlistEditor().move(id,track.id,direction))showMusicNotice("这首歌已在边缘位置")}
     }
+    fun executeDownloadWithQuality(tracks:List<Track>, quality:AudioQuality) {
+        if(downloads==null) {alert="本机离线资料无法安全打开。";return}
+        if(tracks.size==1) {
+            val track=tracks.first()
+            if(track.isLocal) return
+            if(track.source==MusicSource.HTTPS){alert="此网络歌单只播放，不自动下载。";return}
+            val existing=downloads.completedQuality(track)
+            if(existing!=null && existing.priority>=quality.priority) {
+                showMusicNotice("《${track.title}》已下载 ${existing.downloadedLabel} 音质")
+                return
+            }
+            downloads.enqueue(track,quality,profile.automaticCrossPlatform)
+            showMusicNotice("开始下载《${track.title}》(${quality.downloadedLabel}，无对应音质自动降级)")
+        } else {
+            val result=downloads.enqueueBatch(tracks,quality,profile.automaticCrossPlatform)
+            val msg=buildString {
+                if(result.queued>0) append("已加入 ${result.queued} 首下载队列（目标 ${quality.downloadedLabel}，缺音质自动降级）")
+                else append("所选歌曲均已下载同等或更高音质")
+                if(result.queued>0 && result.skippedExisting>0) append("，跳过 ${result.skippedExisting} 首已下载")
+            }
+            showMusicNotice(msg)
+        }
+    }
+    fun requestDownloadTracks(tracks:List<Track>) {
+        val valid=tracks.filter { !it.isLocal && it.source!=MusicSource.HTTPS }.distinctBy(Track::id)
+        if(valid.isEmpty()) {
+            if(tracks.any { it.source==MusicSource.HTTPS }) alert="此网络歌单只播放，不自动下载。"
+            return
+        }
+        if(downloads==null) {alert="本机离线资料无法安全打开。";return}
+        pendingDownloadTracks=valid
+    }
     fun download(track:Track?) {
         if(track==null || track.isLocal)return
         if(track.source==MusicSource.HTTPS){alert="此网络歌单只播放，不自动下载。";return}
-        if(downloads==null) {alert="本机离线资料无法安全打开。";return}
-        downloads.enqueue(track,preference,profile.automaticCrossPlatform)
+        requestDownloadTracks(listOf(track))
     }
     fun scanFolder() {
         val path=DesktopNativeDialogs.pickFolder(null,"选择本地音乐文件夹") ?: return
@@ -1339,7 +1379,7 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
     LxPureTheme(mode) {
         val lx=LocalLxColors.current
         CompositionLocalProvider(LocalContentColor provides lx.textPrimary,LocalDesktopArtwork provides artwork,
-            LocalAnimationsActive provides animationsActive) {
+            LocalAnimationsActive provides animationsActive,LocalDownloadedQualities provides downloadedQualities) {
           Box(Modifier.fillMaxSize()) {
           DesktopNavigationShell(currentDestination,sources!=null,::selectDestination,
               Modifier.onPreviewKeyEvent { key ->
@@ -1385,7 +1425,10 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                             }
                         }
                     },
-                    onTrackMore={trackMenu=null to it}
+                    onTrackMore={trackMenu=null to it},
+                    onBatchDownload={requestDownloadTracks(it)},
+                    batchSelectSeedTrackId=batchSelectSeedTrackId,
+                    onConsumeBatchSelectSeed={batchSelectSeedTrackId=null}
                 )
             } else if(!expanded && (discoveryPlaylist!=null || discoveryBoard!=null)) {
                 OnlinePlaylistDetailScreen(
@@ -1415,7 +1458,10 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                                     .onFailure {alert=it.message?:"未收藏歌单，现有音乐库未修改。"}
                             }
                         }
-                    },onTrackMore={trackMenu=null to it})
+                    },onTrackMore={trackMenu=null to it},
+                    onBatchDownload={requestDownloadTracks(it)},
+                    batchSelectSeedTrackId=batchSelectSeedTrackId,
+                    onConsumeBatchSelectSeed={batchSelectSeedTrackId=null})
             } else if(networkPlaylist!=null && !expanded) {
                 val songs=remember(networkPlaylist){networkPlaylist.tracks()}
                 DesktopLocalTrackListPane(networkPlaylist.id,networkPlaylist.title,"HTTPS 网络歌单 · 仅本机 · 不同步",
@@ -1457,7 +1503,10 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                     onSaveSearchQuery={session.rememberSearch(it)},
                     onClearSearchHistory={session.clearSearchHistory()},
                     onPlayTracks={rows,index->session.playRows(rows,index,PlaybackQueueSource(QueueSourceType.SEARCH,"搜索结果"));player=true},
-                    onTrackMore={trackMenu=null to it},onLocalSearch={localSearchOnly=true})
+                    onTrackMore={trackMenu=null to it},onLocalSearch={localSearchOnly=true},
+                    onBatchDownload={requestDownloadTracks(it)},
+                    batchSelectSeedTrackId=batchSelectSeedTrackId,
+                    onConsumeBatchSelectSeed={batchSelectSeedTrackId=null})
             } else if(searchVisible) {
                 val allTracks=remember(cloud,localTracks,networkTracks,privateCatalogue,profile.recent) {
                     (localTracks.asSequence()+networkTracks.asSequence()+privateCatalogue.asSequence()+cloud.lists.asSequence().flatMap { it.importableTracks().asSequence() }+
@@ -1522,7 +1571,10 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                     onPlayTrackAt={index->session.playRows(tracks,index,origin);player=true},
                     onTrackMore={trackMenu=activeList.id to it},
                     onEditPlaylist=if(editable)({naming=activeList.id;titleInput=activeList.title}) else null,
-                    onDeletePlaylist=if(editable)({deleteAsk=activeList.id}) else null)
+                    onDeletePlaylist=if(editable)({deleteAsk=activeList.id}) else null,
+                    onBatchDownload={requestDownloadTracks(it)},
+                    batchSelectSeedTrackId=batchSelectSeedTrackId,
+                    onConsumeBatchSelectSeed={batchSelectSeedTrackId=null})
             } else if (collection=="离线下载") {
                 val origin=collectionOrigin("离线下载")
                 val completed=downloadRows.filter{it.status==DownloadStatus.COMPLETED}.map{it.track}
@@ -1586,7 +1638,10 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                     onPlayTrackAt={index->session.playRows(tracks,index,origin);player=true},
                     onTrackMore={trackMenu=null to it},onScanLocal={if(!scanning)scanFolder()},
                     onOpenLocalFiles=if(label=="本地音乐") ::pick else null,
-                    onClearAction={clearRecentAsk=true})
+                    onClearAction={clearRecentAsk=true},
+                    onBatchDownload=if(label!="本地音乐") ({requestDownloadTracks(it)}) else null,
+                    batchSelectSeedTrackId=if(label!="本地音乐") batchSelectSeedTrackId else null,
+                    onConsumeBatchSelectSeed={batchSelectSeedTrackId=null})
             } else {
                 Column(Modifier.fillMaxSize().padding(24.dp)) {
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
@@ -1893,7 +1948,22 @@ private val defaultDesktopArtworkHosts=setOf("y.gtimg.cn","qpic.y.qq.com","p3-lu
                             showMusicNotice("已加入卡拉OK歌单，正在后台排队解析…")
                         }
                     }
-                })
+                },
+                onStartBatchSelect=if(!track.isLocal && track.source!=MusicSource.HTTPS && collection!="本地音乐") {
+                    { batchSelectSeedTrackId=track.id }
+                } else null)
+            }
+            pendingDownloadTracks?.let { targets ->
+                val dialogTitle = if (targets.size == 1) "选择下载音质 · ${targets.first().title}" else "批量下载 ${targets.size} 首歌曲"
+                DownloadQualityDialog(
+                    title = dialogTitle,
+                    defaultQuality = preference,
+                    onDismiss = { pendingDownloadTracks = null },
+                    onConfirm = { chosenQuality ->
+                        pendingDownloadTracks = null
+                        executeDownloadWithQuality(targets, chosenQuality)
+                    }
+                )
             }
             choosePlaylist?.let {track->
                 val targets=userLists.filter{it.id!="love"}

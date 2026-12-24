@@ -32,6 +32,14 @@ enum class AudioQuality(val lxType: String, val label: String, val badge: String
     FLAC("flac", "无损 FLAC", "SQ", 3),
     FLAC24("flac24bit", "Hi-Res 无损", "HR", 4);
 
+    val downloadedLabel: String
+        get() = when (this) {
+            FLAC24 -> "Hi-Res"
+            FLAC -> "FLAC"
+            Q320K -> "320k"
+            Q128K -> "128k"
+        }
+
     companion object {
         fun fromLxType(type: String?): AudioQuality =
             entries.firstOrNull { it.lxType.equals(type, ignoreCase = true) } ?: Q320K
