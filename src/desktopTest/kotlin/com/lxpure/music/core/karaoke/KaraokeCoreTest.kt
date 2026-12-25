@@ -306,6 +306,32 @@ class KaraokeCoreTest {
             deleteTree(dir)
         }
     }
+
+    @Test
+    fun scorerHonorsSemitoneOffsetAndNativePitchShiftPreservesFrameCount() {
+        val track = PitchTrack(bars = listOf(PitchBar(0L, 1000L, 69f)))
+        val scorer = KaraokeScorer(track).apply { semitoneOffset = -2f }
+        val hit = scorer.evaluateFrame(200L, 67f)
+        assertEquals(67f, hit.targetMidi)
+        assertEquals(PitchVerdict.PERFECT, hit.verdict)
+
+        val dir = Files.createTempDirectory("karaoke-pitch-shift-test")
+        try {
+            val frames = 22050
+            val left = sine(440.0, size = frames, amplitude = 0.35f)
+            val right = sine(554.37, size = frames, amplitude = 0.35f)
+            val inPcm = dir.resolve("in.pcm")
+            val outPcm = dir.resolve("out.pcm")
+            writeStereoF32(inPcm, left, right)
+            com.lxpure.desktop.NativeKaraokeEngine.pitchShiftPcm(inPcm, outPcm, 2f)
+            assertEquals(Files.size(inPcm), Files.size(outPcm))
+            val shifted = readAllFloats(outPcm)
+            assertTrue(shifted.all { it.isFinite() })
+            assertTrue(shifted.any { kotlin.math.abs(it) > 0.1f })
+        } finally {
+            deleteTree(dir)
+        }
+    }
 }
 
 private fun sine(freq: Double, sampleRate: Int = 44100, size: Int = 2048, amplitude: Float = 0.5f): FloatArray =

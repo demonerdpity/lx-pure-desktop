@@ -9,6 +9,7 @@
 #include <string.h>
 #include "lx_karaoke_soft_clip.inc"
 #include "lx_karaoke_ktv_dsp.inc"
+#include "lx_karaoke_pitch_shift.inc"
 #ifdef _WIN32
 #include <io.h>
 #include <wchar.h>
@@ -216,6 +217,9 @@ typedef struct lx_karaoke {
     MA_ATOMIC(4, ma_int32) mon_preset;
     int mon_preset_locked;
     MA_ATOMIC(4, ma_int32) rec_offset_frames;
+    MA_ATOMIC(4, ma_uint32) pitch_semitones_bits;
+    MA_ATOMIC(4, ma_uint32) pitch_reset_flag;
+    lx_pitch_shifter* pitch_shifter;
 
     /* Only the playback callback touches these file positions. */
     ma_uint64 acc_pos;
@@ -336,6 +340,11 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
     const ma_uint64 start = ma_atomic_load_64(&p->frame_cursor);
     const float acc_gain = lx_karaoke_load_gain(&p->acc_gain_bits);
     const float voc_gain = lx_karaoke_load_gain(&p->voc_gain_bits);
+    const float pitch_semitones = lx_karaoke_bits_float(ma_atomic_load_32(&p->pitch_semitones_bits));
+    const int pitch_active = p->pitch_shifter && isfinite(pitch_semitones) && fabsf(pitch_semitones) >= 0.01f;
+    if (ma_atomic_exchange_32(&p->pitch_reset_flag, 0) != 0 && p->pitch_shifter) {
+        lx_pitch_shifter_reset(p->pitch_shifter);
+    }
     float acc_buf[LX_KARAOKE_CHUNK_FRAMES * LX_KARAOKE_CHANNELS];
     float voc_buf[LX_KARAOKE_CHUNK_FRAMES * LX_KARAOKE_CHANNELS];
 
@@ -357,6 +366,9 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
             if (chunk > LX_KARAOKE_CHUNK_FRAMES) chunk = LX_KARAOKE_CHUNK_FRAMES;
             const ma_uint64 cursor = start + done;
             lx_karaoke_read_stereo(p->acc, &p->acc_pos, cursor, acc_buf, chunk);
+            if (pitch_active) {
+                lx_pitch_shifter_process(p->pitch_shifter, acc_buf, (int)chunk, pitch_semitones);
+            }
             lx_karaoke_read_mono_shifted(p->rec, &p->rec_pos, p->rec_frames,
                 (ma_int64)cursor - offset_frames, rec_buf, chunk);
             if (review_preset == LX_MON_PRESET_DRY) {
@@ -439,6 +451,13 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
             const ma_uint64 cursor = start + done;
             lx_karaoke_read_stereo(p->acc, &p->acc_pos, cursor, acc_buf, chunk);
             lx_karaoke_read_stereo(p->voc, &p->voc_pos, cursor, voc_buf, chunk);
+            if (pitch_active) {
+                /* Shift the summed accompaniment + guide vocal bus together so they stay 100% phase-aligned. */
+                for (ma_uint32 i = 0; i < chunk * LX_KARAOKE_CHANNELS; i++) {
+                    acc_buf[i] = acc_buf[i] * acc_mix_gain + voc_buf[i] * voc_mix_gain;
+                }
+                lx_pitch_shifter_process(p->pitch_shifter, acc_buf, (int)chunk, pitch_semitones);
+            }
             if (mon_on) {
                 for (ma_uint32 i = 0; i < chunk; i++) {
                     float x;
@@ -490,15 +509,20 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
                         const float d_amt = fminf(1.0f, fmaxf(0.0f, (p->mon_voice_env - 0.04f) * 3.0f));
                         duck = 1.0f - 0.15f * d_amt;
                     }
-                    const float eff_acc = acc_mix_gain * duck;
-                    out[(done + i) * 2 + 0] = lx_karaoke_soft_clip(
-                        acc_buf[i * 2 + 0] * eff_acc + voc_buf[i * 2 + 0] * voc_mix_gain + mon_l);
-                    out[(done + i) * 2 + 1] = lx_karaoke_soft_clip(
-                        acc_buf[i * 2 + 1] * eff_acc + voc_buf[i * 2 + 1] * voc_mix_gain + mon_r);
+                    const float music_l = pitch_active
+                        ? acc_buf[i * 2 + 0] * duck
+                        : (acc_buf[i * 2 + 0] * acc_mix_gain * duck + voc_buf[i * 2 + 0] * voc_mix_gain);
+                    const float music_r = pitch_active
+                        ? acc_buf[i * 2 + 1] * duck
+                        : (acc_buf[i * 2 + 1] * acc_mix_gain * duck + voc_buf[i * 2 + 1] * voc_mix_gain);
+                    out[(done + i) * 2 + 0] = lx_karaoke_soft_clip(music_l + mon_l);
+                    out[(done + i) * 2 + 1] = lx_karaoke_soft_clip(music_r + mon_r);
                 }
             } else {
                 for (ma_uint32 i = 0; i < chunk * LX_KARAOKE_CHANNELS; i++) {
-                    const float mixed = acc_buf[i] * acc_mix_gain + voc_buf[i] * voc_mix_gain;
+                    const float mixed = pitch_active
+                        ? acc_buf[i]
+                        : (acc_buf[i] * acc_mix_gain + voc_buf[i] * voc_mix_gain);
                     out[done * LX_KARAOKE_CHANNELS + i] = lx_karaoke_soft_clip(mixed);
                 }
             }
@@ -710,6 +734,9 @@ static void lx_karaoke_init_defaults(lx_karaoke* p, int mode, int silent) {
     p->mon_preset_locked = 0;
     lx_ktv_dsp_init(&p->mon_dsp);
     ma_atomic_store_i32(&p->rec_offset_frames, 0);
+    ma_atomic_store_32(&p->pitch_semitones_bits, lx_karaoke_float_bits(0.0f));
+    ma_atomic_store_32(&p->pitch_reset_flag, 0);
+    p->pitch_shifter = NULL;
     ma_atomic_store_64(&p->frame_cursor, 0);
     ma_atomic_store_64(&p->mic_seek_frame, UINT64_MAX);
     ma_atomic_store_32(&p->mic_written, 0);
@@ -786,6 +813,8 @@ LX_EXPORT void* lx_karaoke_open_ex(const char* acc_pcm_path, const char* voc_pcm
         p->voc = lx_karaoke_open_file(voc_pcm_path, 0);
         if (p->voc) p->voc_frames = lx_karaoke_file_frames(p->voc, LX_KARAOKE_CHANNELS);
     }
+    p->pitch_shifter = (lx_pitch_shifter*)calloc(1, sizeof(lx_pitch_shifter));
+    if (p->pitch_shifter) lx_pitch_shifter_init(p->pitch_shifter);
     if (lx_karaoke_init_playback(p, playback_index, 0) != MA_SUCCESS) {
         lx_karaoke_close(p);
         return NULL;
@@ -823,6 +852,8 @@ LX_EXPORT void* lx_karaoke_open_review_ex(const char* acc_pcm_path, const char* 
         p->rec = lx_karaoke_open_file(rec_mono_pcm_path, 0);
         if (p->rec) p->rec_frames = lx_karaoke_file_frames(p->rec, 1);
     }
+    p->pitch_shifter = (lx_pitch_shifter*)calloc(1, sizeof(lx_pitch_shifter));
+    if (p->pitch_shifter) lx_pitch_shifter_init(p->pitch_shifter);
     if (lx_karaoke_init_playback(p, playback_index, 0) != MA_SUCCESS) {
         lx_karaoke_close(p);
         return NULL;
@@ -869,6 +900,7 @@ LX_EXPORT int lx_karaoke_seek_ms(void* handle, int64_t ms) {
     ma_atomic_store_64(&p->frame_cursor, frame);
     ma_atomic_store_64(&p->mic_seek_frame, frame);
     ma_atomic_store_32(&p->mon_reset_flag, 1);
+    ma_atomic_store_32(&p->pitch_reset_flag, 1);
     return 0;
 }
 
@@ -895,6 +927,115 @@ LX_EXPORT void lx_karaoke_set_gains(void* handle, float acc_gain, float voc_gain
     if (!p) return;
     lx_karaoke_store_gain(&p->acc_gain_bits, acc_gain);
     lx_karaoke_store_gain(&p->voc_gain_bits, voc_gain);
+}
+
+LX_EXPORT void lx_karaoke_set_pitch_shift(void* handle, float semitones) {
+    lx_karaoke* p = (lx_karaoke*)handle;
+    if (!p) return;
+    if (!isfinite(semitones)) semitones = 0.0f;
+    if (semitones > 12.0f) semitones = 12.0f;
+    if (semitones < -12.0f) semitones = -12.0f;
+    const float prev = lx_karaoke_bits_float(ma_atomic_load_32(&p->pitch_semitones_bits));
+    ma_atomic_store_32(&p->pitch_semitones_bits, lx_karaoke_float_bits(semitones));
+    if (fabsf(prev) < 0.01f && fabsf(semitones) >= 0.01f) {
+        ma_atomic_store_32(&p->pitch_reset_flag, 1);
+    }
+}
+
+LX_EXPORT float lx_karaoke_get_pitch_shift(void* handle) {
+    lx_karaoke* p = (lx_karaoke*)handle;
+    if (!p) return 0.0f;
+    return lx_karaoke_bits_float(ma_atomic_load_32(&p->pitch_semitones_bits));
+}
+
+/* Offline streaming pitch shift of stereo f32 PCM (for WAV export parity).
+   Compensates framing latency so output has exact frame count and alignment. */
+LX_EXPORT int lx_karaoke_pitch_shift_pcm(const char* in_pcm_path, const char* out_pcm_path, float semitones) {
+    if (!in_pcm_path || !in_pcm_path[0] || !out_pcm_path || !out_pcm_path[0]) return MA_INVALID_ARGS;
+    if (!isfinite(semitones)) semitones = 0.0f;
+    if (semitones > 12.0f) semitones = 12.0f;
+    if (semitones < -12.0f) semitones = -12.0f;
+    FILE* fin = lx_karaoke_open_file(in_pcm_path, 0);
+    if (!fin) return MA_IO_ERROR;
+    const ma_uint64 total_frames = lx_karaoke_file_frames(fin, LX_KARAOKE_CHANNELS);
+    if (total_frames == 0) {
+        fclose(fin);
+        return MA_INVALID_ARGS;
+    }
+    FILE* fout = lx_karaoke_open_file(out_pcm_path, 1);
+    if (!fout) {
+        fclose(fin);
+        return MA_IO_ERROR;
+    }
+    lx_pitch_shifter* shifter = (lx_pitch_shifter*)calloc(1, sizeof(lx_pitch_shifter));
+    if (!shifter) {
+        fclose(fin);
+        fclose(fout);
+        lx_karaoke_remove_file(out_pcm_path);
+        return MA_OUT_OF_MEMORY;
+    }
+    lx_pitch_shifter_init(shifter);
+    const int bypass = fabsf(semitones) < 0.01f;
+    /* Total algorithmic delay of lx_pitch_shifter is LX_PS_N frames (1536 in_fifo + 512 out_fifo). */
+    ma_uint64 skip_remaining = bypass ? 0 : (ma_uint64)LX_PS_N;
+    ma_uint64 written_frames = 0;
+    float buf[LX_PS_HOP * LX_KARAOKE_CHANNELS];
+    int io_err = 0;
+    for (;;) {
+        const size_t got = fread(buf, LX_KARAOKE_CHANNELS * sizeof(float), LX_PS_HOP, fin);
+        if (got == 0) break;
+        if (!bypass) lx_pitch_shifter_process(shifter, buf, (int)got, semitones);
+        size_t start = 0;
+        if (skip_remaining > 0) {
+            if ((ma_uint64)got <= skip_remaining) {
+                skip_remaining -= (ma_uint64)got;
+                continue;
+            }
+            start = (size_t)skip_remaining;
+            skip_remaining = 0;
+        }
+        const size_t to_write = got - start;
+        if (to_write > 0) {
+            if (fwrite(buf + start * LX_KARAOKE_CHANNELS, LX_KARAOKE_CHANNELS * sizeof(float), to_write, fout) != to_write) {
+                io_err = 1;
+                break;
+            }
+            written_frames += (ma_uint64)to_write;
+        }
+    }
+    if (!io_err && !bypass) {
+        while (written_frames < total_frames) {
+            const ma_uint64 rem = total_frames - written_frames;
+            const size_t chunk = rem > LX_PS_HOP ? LX_PS_HOP : (size_t)rem;
+            memset(buf, 0, chunk * LX_KARAOKE_CHANNELS * sizeof(float));
+            lx_pitch_shifter_process(shifter, buf, (int)chunk, semitones);
+            size_t start = 0;
+            if (skip_remaining > 0) {
+                if ((ma_uint64)chunk <= skip_remaining) {
+                    skip_remaining -= (ma_uint64)chunk;
+                    continue;
+                }
+                start = (size_t)skip_remaining;
+                skip_remaining = 0;
+            }
+            const size_t to_write = chunk - start;
+            if (to_write > 0) {
+                if (fwrite(buf + start * LX_KARAOKE_CHANNELS, LX_KARAOKE_CHANNELS * sizeof(float), to_write, fout) != to_write) {
+                    io_err = 1;
+                    break;
+                }
+                written_frames += (ma_uint64)to_write;
+            }
+        }
+    }
+    free(shifter);
+    fclose(fin);
+    if (fclose(fout) != 0) io_err = 1;
+    if (io_err) {
+        lx_karaoke_remove_file(out_pcm_path);
+        return MA_IO_ERROR;
+    }
+    return MA_SUCCESS;
 }
 
 LX_EXPORT void lx_karaoke_set_monitor(void* handle, float gain, float reverb_wet) {
@@ -1083,6 +1224,10 @@ LX_EXPORT void lx_karaoke_close(void* handle) {
     if (!p) return;
     lx_karaoke_teardown_capture(p);
     lx_karaoke_teardown_playback(p);
+    if (p->pitch_shifter) {
+        free(p->pitch_shifter);
+        p->pitch_shifter = NULL;
+    }
     if (p->acc) fclose(p->acc);
     if (p->voc) fclose(p->voc);
     if (p->rec) fclose(p->rec);

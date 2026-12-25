@@ -390,6 +390,7 @@ internal fun DesktopKaraokeScreen(
     var liveSummary by remember { mutableStateOf(KaraokeScoreSummary(0f, 0f, 0f, "B")) }
     var origVocalVol by remember { mutableFloatStateOf(0.25f) }
     var lyricOffsetMs by remember { mutableIntStateOf(0) }
+    var pitchSemitones by remember { mutableIntStateOf(0) }
     var activeScorer by remember { mutableStateOf<KaraokeScorer?>(null) }
     val pitchCanvasHolder = remember { PitchCanvasHolder() }
 
@@ -408,12 +409,14 @@ internal fun DesktopKaraokeScreen(
 
     val activeStems = if (selectedMode == DesktopKaraokeMode.LOCAL_FAST) fastStems else prepared
 
-    // 过滤歌词开始前的纯前奏伴奏误检音符
-    val effectivePitchTrack = remember(activeStems?.pitchTrack, resolvedLyrics) {
+    // 过滤歌词开始前的纯前奏伴奏误检音符，并按升降调实时偏移参考音高条
+    val effectivePitchTrack = remember(activeStems?.pitchTrack, resolvedLyrics, pitchSemitones) {
         val base = activeStems?.pitchTrack ?: PitchTrack()
         val firstLyricMs = resolvedLyrics.lines.firstOrNull()?.timeMs
-        if (firstLyricMs == null) base
+        val filtered = if (firstLyricMs == null) base
         else base.copy(bars = base.bars.filterNot { it.endMs < firstLyricMs - 400L })
+        if (pitchSemitones == 0) filtered
+        else filtered.copy(bars = filtered.bars.map { it.copy(midi = it.midi + pitchSemitones) })
     }
     val offlineMode = selectedMode == DesktopKaraokeMode.AI_FULL &&
         (prepOrigin == KaraokeStemOrigin.OFFLINE_MIDSIDE ||
@@ -609,6 +612,7 @@ internal fun DesktopKaraokeScreen(
         monitorExclusiveActive = monitorOn && monitorExclusive
         monitorLatencyMs = monitorLatency
         session.setGains(singingAccVol, origVocalVol)
+        session.setPitchShift(pitchSemitones.toFloat())
         session.play()
         singingPlaying = true
 
@@ -624,7 +628,9 @@ internal fun DesktopKaraokeScreen(
         val firstLineMs = lines.firstOrNull()?.timeMs
         val scoringPitchTrack = if (firstLineMs == null) stems.pitchTrack
         else stems.pitchTrack.copy(bars = stems.pitchTrack.bars.filterNot { it.endMs < firstLineMs - 400L })
-        val scorer = if (selectedMode == DesktopKaraokeMode.AI_FULL) KaraokeScorer(scoringPitchTrack) else null
+        val scorer = if (selectedMode == DesktopKaraokeMode.AI_FULL) {
+            KaraokeScorer(scoringPitchTrack).apply { semitoneOffset = pitchSemitones.toFloat() }
+        } else null
         activeScorer = scorer
         pitchCanvasHolder.reset()
         var scoredLineIndex = -1
@@ -722,6 +728,7 @@ internal fun DesktopKaraokeScreen(
                 )
             }
             guard.review = review
+            review.setPitchShift(pitchSemitones.toFloat())
             review.setMix(accGain, recGain, delayOffsetMs, reverbPreset.wet)
             reviewDurationMs = review.durationMs()
             reviewPlaying = false
@@ -1781,6 +1788,44 @@ internal fun DesktopKaraokeScreen(
                                     selected = false,
                                     onClick = { lyricOffsetMs = (lyricOffsetMs + 500).coerceIn(-5_000, 5_000) },
                                 )
+                                Text(
+                                    text = "升降调",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                )
+                                KaraokePresetPill(
+                                    text = "-",
+                                    selected = false,
+                                    onClick = {
+                                        val next = (pitchSemitones - 1).coerceIn(-6, 6)
+                                        pitchSemitones = next
+                                        guard.session?.setPitchShift(next.toFloat())
+                                        activeScorer?.semitoneOffset = next.toFloat()
+                                    },
+                                )
+                                KaraokePresetPill(
+                                    text = when {
+                                        pitchSemitones == 0 -> "原调"
+                                        pitchSemitones > 0 -> "+$pitchSemitones"
+                                        else -> "$pitchSemitones"
+                                    },
+                                    selected = pitchSemitones != 0,
+                                    onClick = {
+                                        pitchSemitones = 0
+                                        guard.session?.setPitchShift(0f)
+                                        activeScorer?.semitoneOffset = 0f
+                                    },
+                                )
+                                KaraokePresetPill(
+                                    text = "+",
+                                    selected = false,
+                                    onClick = {
+                                        val next = (pitchSemitones + 1).coerceIn(-6, 6)
+                                        pitchSemitones = next
+                                        guard.session?.setPitchShift(next.toFloat())
+                                        activeScorer?.semitoneOffset = next.toFloat()
+                                    },
+                                )
                                 KaraokePresetPill(
                                     text = if (monitorEnabled) "耳返 开" else "耳返 关",
                                     selected = monitorEnabled,
@@ -2281,12 +2326,24 @@ internal fun DesktopKaraokeScreen(
                                                         val frames = Files.size(stems.accPcm) / 8L
                                                         val durationMs = frames * 1_000L / NativeKaraokeEngine.SAMPLE_RATE
                                                         val outWav = store.worksDir().resolve("karaoke_${now}_${recordId.takeLast(8)}.wav")
-                                                        mixKaraokeToWav(
-                                                            accStereoF32Pcm = stems.accPcm,
-                                                            recMonoF32Pcm = recPath,
-                                                            outWavPath = outWav,
-                                                            mix = mixSnapshot,
-                                                        )
+                                                        val shift = pitchSemitones
+                                                        val shiftedAcc = if (shift != 0) Files.createTempFile("lx-karaoke-shift-", ".pcm") else null
+                                                        try {
+                                                            val accSource = if (shiftedAcc != null) {
+                                                                NativeKaraokeEngine.pitchShiftPcm(stems.accPcm, shiftedAcc, shift.toFloat())
+                                                                shiftedAcc
+                                                            } else {
+                                                                stems.accPcm
+                                                            }
+                                                            mixKaraokeToWav(
+                                                                accStereoF32Pcm = accSource,
+                                                                recMonoF32Pcm = recPath,
+                                                                outWavPath = outWav,
+                                                                mix = mixSnapshot,
+                                                            )
+                                                        } finally {
+                                                            if (shiftedAcc != null) runCatching { Files.deleteIfExists(shiftedAcc) }
+                                                        }
                                                         val record = KaraokeRecord(
                                                             recordId = recordId,
                                                             songKey = songKey,
@@ -2367,7 +2424,19 @@ internal fun DesktopKaraokeScreen(
                                                 val res = runCatching {
                                                     withContext(Dispatchers.IO) {
                                                         out.toAbsolutePath().parent?.let { Files.createDirectories(it) }
-                                                        mixKaraokeToWav(stems.accPcm, recPath, out, mixSnapshot)
+                                                        val shift = pitchSemitones
+                                                        val shiftedAcc = if (shift != 0) Files.createTempFile("lx-karaoke-shift-", ".pcm") else null
+                                                        try {
+                                                            val accSource = if (shiftedAcc != null) {
+                                                                NativeKaraokeEngine.pitchShiftPcm(stems.accPcm, shiftedAcc, shift.toFloat())
+                                                                shiftedAcc
+                                                            } else {
+                                                                stems.accPcm
+                                                            }
+                                                            mixKaraokeToWav(accSource, recPath, out, mixSnapshot)
+                                                        } finally {
+                                                            if (shiftedAcc != null) runCatching { Files.deleteIfExists(shiftedAcc) }
+                                                        }
                                                     }
                                                 }
                                                 actionBusy = false

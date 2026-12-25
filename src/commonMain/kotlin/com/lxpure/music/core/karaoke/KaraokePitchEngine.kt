@@ -131,6 +131,9 @@ class KaraokeScorer(private val pitchTrack: PitchTrack) {
     private val frames = ArrayList<FrameRecord>()
     private var combo = 0
 
+    @Volatile
+    var semitoneOffset: Float = 0f
+
     val currentCombo: Int get() = combo
 
     private fun targetBarAt(positionMs: Long): PitchBar? {
@@ -152,11 +155,12 @@ class KaraokeScorer(private val pitchTrack: PitchTrack) {
                 combo = combo,
             )
         }
+        val targetMidi = bar.midi + semitoneOffset
         if (sungMidi == null) {
             combo = 0
             frames += FrameRecord(positionMs, 0f, 0f, false)
             return PitchHitResult(
-                targetMidi = bar.midi,
+                targetMidi = targetMidi,
                 semitonesOff = null,
                 verdict = PitchVerdict.MISS,
                 rhythmHit = false,
@@ -164,7 +168,7 @@ class KaraokeScorer(private val pitchTrack: PitchTrack) {
             )
         }
 
-        val diff = sungMidi - bar.midi
+        val diff = sungMidi - targetMidi
         // Octave folding: singing an octave above/below the reference is still acceptable.
         val foldedDiff = minOf(abs(diff), abs(diff - 12f), abs(diff + 12f))
         val verdict = when {
@@ -186,7 +190,7 @@ class KaraokeScorer(private val pitchTrack: PitchTrack) {
         }
         frames += FrameRecord(positionMs, totalPoints, pitchPoints, rhythmHit)
         return PitchHitResult(
-            targetMidi = bar.midi,
+            targetMidi = targetMidi,
             semitonesOff = foldedDiff,
             verdict = verdict,
             rhythmHit = rhythmHit,

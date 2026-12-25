@@ -21,6 +21,9 @@ internal interface NativeKaraokeApi : Library {
     fun lx_karaoke_duration_ms(handle: Pointer): Long
     fun lx_karaoke_is_playing(handle: Pointer): Int
     fun lx_karaoke_set_gains(handle: Pointer, accGain: Float, vocGain: Float)
+    fun lx_karaoke_set_pitch_shift(handle: Pointer, semitones: Float)
+    fun lx_karaoke_get_pitch_shift(handle: Pointer): Float
+    fun lx_karaoke_pitch_shift_pcm(inPcmPath: String, outPcmPath: String, semitones: Float): Int
     fun lx_karaoke_set_monitor(handle: Pointer, gain: Float, reverbWet: Float)
     fun lx_karaoke_set_monitor_preset(handle: Pointer, gain: Float, preset: Int)
     fun lx_karaoke_set_exclusive(handle: Pointer, enableExclusive: Int): Int
@@ -59,6 +62,13 @@ internal object NativeKaraokeEngine {
         val code = api.lx_karaoke_decode_to_pcm(
             input.absolutePathString(), outPcm.absolutePathString(), targetSampleRate, targetChannels)
         check(code == 0) { "无法将音频解码为 PCM（错误码 $code）" }
+    }
+
+    fun pitchShiftPcm(inputPcm: Path, outPcm: Path, semitones: Float) {
+        require(Files.isRegularFile(inputPcm)) { "伴奏 PCM 文件不存在" }
+        val code = api.lx_karaoke_pitch_shift_pcm(
+            inputPcm.absolutePathString(), outPcm.absolutePathString(), semitones)
+        check(code == 0) { "伴奏升降调处理失败（错误码 $code）" }
     }
 
     fun open(
@@ -147,6 +157,10 @@ internal class NativeKaraokeSession internal constructor(
         handle?.let { api.lx_karaoke_set_gains(it, accGain, vocalGain) }
     }
 
+    @Synchronized fun setPitchShift(semitones: Float) {
+        handle?.let { api.lx_karaoke_set_pitch_shift(it, semitones) }
+    }
+
     @Synchronized fun setMonitor(gain: Float, reverbWet: Float = 0.18f) {
         handle?.let { api.lx_karaoke_set_monitor(it, gain, reverbWet) }
     }
@@ -199,6 +213,10 @@ internal class NativeKaraokeReviewSession internal constructor(
 
     @Synchronized fun setMix(accGain: Float, recGain: Float, offsetMs: Int = 0, reverbWet: Float = 0f) {
         handle?.let { api.lx_karaoke_set_review_mix(it, accGain, recGain, offsetMs, reverbWet) }
+    }
+
+    @Synchronized fun setPitchShift(semitones: Float) {
+        handle?.let { api.lx_karaoke_set_pitch_shift(it, semitones) }
     }
 
     @Synchronized override fun close() {
