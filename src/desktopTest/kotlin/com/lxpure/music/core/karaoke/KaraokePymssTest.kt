@@ -58,6 +58,9 @@ class KaraokePymssTest {
             assertTrue(text.contains("cuda_attention_backend"))
             assertTrue(text.contains("kara2_keep_backing"))
             assertTrue(text.contains("PROGRESS"))
+            assertTrue(text.contains("--daemon"))
+            assertTrue(text.contains("is_cuda_oom"))
+            assertTrue(text.contains("IDLE_EXIT"))
 
             val fakePy = dir.resolve(".venv").resolve("Scripts").resolve("python.exe")
             Files.createDirectories(fakePy.parent)

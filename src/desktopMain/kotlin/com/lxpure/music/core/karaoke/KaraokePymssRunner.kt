@@ -1,7 +1,11 @@
 package com.lxpure.music.core.karaoke
 
 import com.lxpure.music.core.userapi.desktopSystemProxySelector
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -12,7 +16,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -36,6 +44,42 @@ object KaraokePymssRunner {
 
     private const val BRIDGE_SCRIPT_NAME = "pymss_bridge.py"
     private const val READY_MARKER = "pymss-cu128.ready"
+    private const val WARM_DAEMON_IDLE_SECONDS = 60
+
+    private class WarmDaemon(
+        val addonDir: Path,
+        val process: Process,
+        val writer: BufferedWriter,
+        val reader: BufferedReader,
+    ) {
+        fun isAlive(): Boolean = process.isAlive
+
+        fun destroyQuietly() {
+            runCatching { writer.close() }
+            runCatching { reader.close() }
+            runCatching { if (process.isAlive) process.destroyForcibly() }
+        }
+    }
+
+    private val daemonMutex = Mutex()
+
+    @Volatile
+    private var activeDaemon: WarmDaemon? = null
+
+    init {
+        runCatching {
+            Runtime.getRuntime().addShutdownHook(Thread {
+                activeDaemon?.destroyQuietly()
+                activeDaemon = null
+            })
+        }
+    }
+
+    fun shutdownWarmDaemon() {
+        val current = activeDaemon
+        activeDaemon = null
+        current?.destroyQuietly()
+    }
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -180,6 +224,7 @@ object KaraokePymssRunner {
     }
 
     suspend fun uninstallAddon(addonDir: Path) = withContext(Dispatchers.IO) {
+        shutdownWarmDaemon()
         if (!Files.exists(addonDir)) return@withContext
         Files.walk(addonDir).use { stream ->
             stream.sorted(Comparator.reverseOrder()).forEach { path ->
@@ -206,68 +251,149 @@ object KaraokePymssRunner {
             Files.createDirectories(modelsDir)
         }
         val bridge = ensureBridgeScript(addonDir)
-        val command = listOf(
-            python.toAbsolutePath().toString(),
-            "-u",
-            bridge.toAbsolutePath().toString(),
-            origPcm.toAbsolutePath().toString(),
-            accOut.toAbsolutePath().toString(),
-            vocOut.toAbsolutePath().toString(),
-            modelsDir.toAbsolutePath().toString(),
-            model.catalogName,
-            if (model.keepsBackingVocals) "kara2_keep_backing" else "standard_2stem",
-        )
-        val pb = ProcessBuilder(command).redirectErrorStream(true)
+        val requestJson = buildJsonObject {
+            put("orig_pcm", origPcm.toAbsolutePath().toString())
+            put("acc_pcm", accOut.toAbsolutePath().toString())
+            put("voc_pcm", vocOut.toAbsolutePath().toString())
+            put("models_dir", modelsDir.toAbsolutePath().toString())
+            put("catalog_model", model.catalogName)
+            put("mode", if (model.keepsBackingVocals) "kara2_keep_backing" else "standard_2stem")
+        }.toString()
+
+        daemonMutex.withLock {
+            var lastError: Throwable? = null
+            for (attempt in 0..1) {
+                val daemon = ensureWarmDaemon(addonDir, python, bridge)
+                val parentJob = currentCoroutineContext()[Job]
+                val cancelHandle = parentJob?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        shutdownWarmDaemon()
+                    }
+                }
+                try {
+                    val outcome = withContext(Dispatchers.IO) {
+                        runDaemonJob(daemon, requestJson, onProgress)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    when (outcome) {
+                        is DaemonJobOutcome.Success -> {
+                            listOf(accOut, vocOut).forEach { file ->
+                                if (!Files.isRegularFile(file) || Files.size(file) <= 0L) {
+                                    throw IllegalStateException("pymss GPU 分离未生成输出：$file")
+                                }
+                            }
+                            return
+                        }
+                        is DaemonJobOutcome.BrokenPipe -> {
+                            // Idle exit raced right before write; respawn once transparently.
+                            shutdownWarmDaemon()
+                            lastError = IllegalStateException(outcome.detail)
+                            if (attempt == 0) continue
+                            throw lastError
+                        }
+                        is DaemonJobOutcome.JobError -> {
+                            throw IllegalStateException("pymss GPU 分离失败：${outcome.message}")
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    shutdownWarmDaemon()
+                    throw cancel
+                } finally {
+                    cancelHandle?.dispose()
+                }
+            }
+            throw lastError ?: IllegalStateException("pymss GPU 分离失败")
+        }
+    }
+
+    private sealed class DaemonJobOutcome {
+        data object Success : DaemonJobOutcome()
+        data class BrokenPipe(val detail: String) : DaemonJobOutcome()
+        data class JobError(val message: String) : DaemonJobOutcome()
+    }
+
+    private suspend fun ensureWarmDaemon(
+        addonDir: Path,
+        python: Path,
+        bridge: Path,
+    ): WarmDaemon = withContext(Dispatchers.IO) {
+        val current = activeDaemon
+        if (current != null && current.isAlive() && current.addonDir == addonDir) {
+            return@withContext current
+        }
+        shutdownWarmDaemon()
+        val pb = ProcessBuilder(
+            listOf(
+                python.toAbsolutePath().toString(),
+                "-u",
+                bridge.toAbsolutePath().toString(),
+                "--daemon",
+                WARM_DAEMON_IDLE_SECONDS.toString(),
+            ),
+        ).redirectErrorStream(true)
         pb.environment()["PYTHONUTF8"] = "1"
         pb.environment()["PYTHONIOENCODING"] = "utf-8"
         val process = pb.start()
-        val parentJob = currentCoroutineContext()[Job]
-        val cancelHandle = parentJob?.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { process.destroyForcibly() }
+        val writer = BufferedWriter(OutputStreamWriter(process.outputStream, Charsets.UTF_8))
+        val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
+        val tail = ArrayDeque<String>()
+        while (true) {
+            val line = reader.readLine()
+                ?: run {
+                    val code = runCatching { process.waitFor() }.getOrDefault(-1)
+                    val detail = tail.joinToString(" | ").take(320)
+                    runCatching { process.destroyForcibly() }
+                    throw IllegalStateException("pymss 热进程启动失败（退出码 $code）${if (detail.isBlank()) "" else "：$detail"}")
+                }
+            if (line.trim() == "READY") break
+            if (line.isNotBlank()) {
+                tail.addLast(line)
+                if (tail.size > 20) tail.removeFirst()
+            }
         }
+        WarmDaemon(addonDir, process, writer, reader).also { activeDaemon = it }
+    }
+
+    private suspend fun runDaemonJob(
+        daemon: WarmDaemon,
+        requestJson: String,
+        onProgress: suspend (String, Float) -> Unit,
+    ): DaemonJobOutcome {
         try {
-            withContext(Dispatchers.IO) {
-                val tail = ArrayDeque<String>()
-                try {
-                    process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.startsWith("PROGRESS ")) {
-                                val rest = line.removePrefix("PROGRESS ").trim()
-                                val space = rest.indexOf(' ')
-                                val percent = if (space > 0) rest.substring(0, space).toIntOrNull() else null
-                                val message = if (space > 0) rest.substring(space + 1) else rest
-                                if (percent != null) {
-                                    onProgress(message, (percent / 100f).coerceIn(0f, 1f))
-                                }
-                            } else if (line.isNotBlank()) {
-                                tail.addLast(line)
-                                if (tail.size > 25) tail.removeFirst()
-                            }
+            daemon.writer.write(requestJson)
+            daemon.writer.newLine()
+            daemon.writer.flush()
+        } catch (io: IOException) {
+            return DaemonJobOutcome.BrokenPipe("pymss 热进程已断开：${io.message ?: "IO 错误"}")
+        }
+        val tail = ArrayDeque<String>()
+        try {
+            while (true) {
+                val line = daemon.reader.readLine()
+                    ?: return DaemonJobOutcome.BrokenPipe(
+                        tail.joinToString(" | ").ifBlank { "pymss 热进程意外退出" }.take(360),
+                    )
+                when {
+                    line.startsWith("PROGRESS ") -> {
+                        val rest = line.removePrefix("PROGRESS ").trim()
+                        val space = rest.indexOf(' ')
+                        val percent = if (space > 0) rest.substring(0, space).toIntOrNull() else null
+                        val message = if (space > 0) rest.substring(space + 1) else rest
+                        if (percent != null) {
+                            onProgress(message, (percent / 100f).coerceIn(0f, 1f))
                         }
                     }
-                } catch (io: IOException) {
-                    ensureActive()
-                    throw io
-                }
-                val exitCode = process.waitFor()
-                ensureActive()
-                if (exitCode != 0) {
-                    val detail = tail.joinToString(" | ").take(420)
-                    throw IllegalStateException("pymss GPU 分离失败（代码 $exitCode）${if (detail.isBlank()) "" else "：$detail"}")
+                    line.trim() == "JOB_OK" -> return DaemonJobOutcome.Success
+                    line.startsWith("JOB_ERR ") -> return DaemonJobOutcome.JobError(line.removePrefix("JOB_ERR ").trim())
+                    line.trim() == "IDLE_EXIT" -> return DaemonJobOutcome.BrokenPipe("pymss 热进程空闲自动退出")
+                    line.isNotBlank() -> {
+                        tail.addLast(line)
+                        if (tail.size > 25) tail.removeFirst()
+                    }
                 }
             }
-            listOf(accOut, vocOut).forEach { file ->
-                if (!Files.isRegularFile(file) || Files.size(file) <= 0L) {
-                    throw IllegalStateException("pymss GPU 分离未生成输出：$file")
-                }
-            }
-        } catch (cancel: CancellationException) {
-            process.destroyForcibly()
-            throw cancel
-        } finally {
-            cancelHandle?.dispose()
-            if (process.isAlive) process.destroyForcibly()
+        } catch (io: IOException) {
+            return DaemonJobOutcome.BrokenPipe(io.message ?: "pymss 读取中断")
         }
     }
 
@@ -414,8 +540,11 @@ object KaraokePymssRunner {
     private val BRIDGE_SCRIPT_CONTENT = """
 # -*- coding: utf-8 -*-
 import gc
+import json
 import os
+import queue
 import sys
+import threading
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -445,140 +574,256 @@ def pick_stem(stems: dict, candidates: list[str]) -> np.ndarray | None:
     return None
 
 
-def main() -> int:
-    if len(sys.argv) < 7:
-        print("Usage: pymss_bridge.py <orig_pcm> <acc_pcm> <voc_pcm> <models_dir> <catalog_model> <mode>", file=sys.stderr)
-        return 2
+def is_cuda_oom(exc: BaseException) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cuda error: out of memory" in msg or "cublas_status_alloc_failed" in msg
 
-    orig_pcm, acc_pcm, voc_pcm, models_dir, catalog_model, mode = sys.argv[1:7]
 
-    # RTX 5070 Laptop (8 GB VRAM, Blackwell sm_120) optimized safe defaults
-    use_cuda = torch.cuda.is_available()
-    device = "cuda" if use_cuda else "cpu"
-    if use_cuda:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        try:
-            torch.set_float32_matmul_precision("high")
-        except Exception:
-            pass
-
-    emit(4, "读取音频数据…")
-    raw = np.fromfile(orig_pcm, dtype="<f4")
-    if raw.size < 4 or raw.size % 2 != 0:
-        raise RuntimeError(f"Invalid stereo f32 PCM size: {raw.size}")
-    mix = raw.reshape(-1, 2).T.copy()  # (2, samples)
-
+def build_inference_params(catalog_model: str, use_cuda: bool, batch_size: int) -> dict:
     # RTX 5070 Laptop (8 GB VRAM, Blackwell sm_120) benchmarked defaults:
-    # - duality_kara2 (cudnn, batch_size=2): ~1.26s / 60s (~5s / 4-min song), peak ~1.33 GB VRAM
-    # - bs_roformer_voc_hyperacev2 (efficient SDPA, batch_size=2): ~2.93s / 60s (~11.7s / 4-min song), peak ~2.57 GB VRAM
+    # - duality_kara2 (cudnn, batch_size=2): ~1.26s / 60s, peak ~1.33 GB VRAM
+    # - bs_roformer_voc_hyperacev2 (efficient SDPA, batch_size=2): ~2.93s / 60s, peak ~2.57 GB VRAM
     if "duality_kara2" in catalog_model:
-        inference_params = {
-            "batch_size": 2 if use_cuda else 1,
+        return {
+            "batch_size": batch_size if use_cuda else 1,
             "overlap_size": 24255,
             "normalize": False,
             "cuda_attention_backend": "cudnn",
         }
-    else:
-        inference_params = {
-            "batch_size": 2 if use_cuda else 1,
-            "overlap_size": 48000,
-            "normalize": False,
-            "cuda_attention_backend": "efficient",
-        }
+    return {
+        "batch_size": batch_size if use_cuda else 1,
+        "overlap_size": 48000,
+        "normalize": False,
+        "cuda_attention_backend": "efficient",
+    }
 
-    def on_demix_progress(done_sec: float, total_sec: float, message: str = "") -> None:
-        if total_sec and total_sec > 0:
-            frac = max(0.0, min(1.0, float(done_sec) / float(total_sec)))
-            pct = 18 + int(frac * 74)
-            tag = "GPU" if use_cuda else "CPU"
-            emit(pct, f"pymss {tag} 分离中… {int(frac * 100)}%")
 
-    emit(10, "加载 pymss 模型（首次将自动从 ModelScope 下载）…")
-    sep = None
-    try:
+class WarmSeparatorHolder:
+    def __init__(self) -> None:
+        self.use_cuda = torch.cuda.is_available()
+        self.device = "cuda" if self.use_cuda else "cpu"
+        if self.use_cuda:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            try:
+                torch.set_float32_matmul_precision("high")
+            except Exception:
+                pass
+        self.sep = None
+        self.key = None  # (catalog_model, models_dir, batch_size)
+        self._progress_cb = None
+
+    def _on_demix_progress(self, done_sec: float, total_sec: float, message: str = "") -> None:
+        cb = self._progress_cb
+        if cb is not None:
+            cb(done_sec, total_sec, message)
+
+    def release(self) -> None:
+        if self.sep is not None:
+            try:
+                self.sep.close()
+            except Exception:
+                pass
+            self.sep = None
+            self.key = None
+        gc.collect()
+        if self.use_cuda:
+            torch.cuda.empty_cache()
+
+    def ensure_loaded(self, catalog_model: str, models_dir: str, batch_size: int) -> MSSeparator:
+        desired_key = (catalog_model, os.path.abspath(models_dir), batch_size)
+        if self.sep is not None and self.key == desired_key:
+            return self.sep
+        self.release()
+        params = build_inference_params(catalog_model, self.use_cuda, batch_size)
+        emit(10, "加载 pymss 模型（首次将自动从 ModelScope 下载）…")
         try:
-            sep = MSSeparator.from_model_name(
+            self.sep = MSSeparator.from_model_name(
                 catalog_model,
                 model_dir=models_dir,
                 download=True,
                 source="modelscope",
-                device=device,
+                device=self.device,
                 use_tta=False,
-                progress_callback=on_demix_progress,
-                inference_params=inference_params,
+                progress_callback=self._on_demix_progress,
+                inference_params=params,
             )
         except Exception:
-            sep = MSSeparator.from_model_name(
+            self.sep = MSSeparator.from_model_name(
                 catalog_model,
                 model_dir=models_dir,
                 download=True,
                 source="hf-mirror",
-                device=device,
+                device=self.device,
                 use_tta=False,
-                progress_callback=on_demix_progress,
-                inference_params=inference_params,
+                progress_callback=self._on_demix_progress,
+                inference_params=params,
             )
+        self.key = desired_key
+        return self.sep
 
-        emit(18, f"pymss {'GPU' if use_cuda else 'CPU'} 人声分离中…")
-        stems = sep.separate(mix, pbar=False)
-        if use_cuda:
-            torch.cuda.synchronize()
-    finally:
-        if sep is not None:
-            try:
-                sep.close()
-            except Exception:
-                pass
-        gc.collect()
-        if use_cuda:
-            torch.cuda.empty_cache()
+    def separate_one(
+        self,
+        orig_pcm: str,
+        acc_pcm: str,
+        voc_pcm: str,
+        models_dir: str,
+        catalog_model: str,
+        mode: str,
+    ) -> None:
+        emit(4, "读取音频数据…")
+        raw = np.fromfile(orig_pcm, dtype="<f4")
+        if raw.size < 4 or raw.size % 2 != 0:
+            raise RuntimeError(f"Invalid stereo f32 PCM size: {raw.size}")
+        mix = raw.reshape(-1, 2).T.copy()  # (2, samples)
 
-    emit(94, "合成并写入伴奏与人声轨…")
-    if mode == "kara2_keep_backing":
-        lead = pick_stem(stems, ["lead", "vocals"])
-        inst = pick_stem(stems, ["instrumental", "instrument", "other", "no_vocals"])
-        backing = pick_stem(stems, ["backing"])
-        if lead is None:
-            raise RuntimeError(f"Model did not output lead/vocals stem: {list(stems.keys())}")
-        voc = lead.astype(np.float32, copy=False)
-        if inst is not None and backing is not None:
-            acc = soft_limit(inst.astype(np.float32, copy=False) + backing.astype(np.float32, copy=False))
-        elif inst is not None:
-            acc = inst.astype(np.float32, copy=False)
+        def on_progress(done_sec: float, total_sec: float, message: str = "") -> None:
+            if total_sec and total_sec > 0:
+                frac = max(0.0, min(1.0, float(done_sec) / float(total_sec)))
+                pct = 18 + int(frac * 74)
+                tag = "GPU" if self.use_cuda else "CPU"
+                emit(pct, f"pymss {tag} 分离中… {int(frac * 100)}%")
+
+        self._progress_cb = on_progress
+        batch_attempts = [2, 1] if self.use_cuda else [1]
+        stems = None
+        try:
+            for idx, batch_size in enumerate(batch_attempts):
+                try:
+                    sep = self.ensure_loaded(catalog_model, models_dir, batch_size)
+                    emit(18, f"pymss {'GPU' if self.use_cuda else 'CPU'} 人声分离中…")
+                    stems = sep.separate(mix, pbar=False)
+                    if self.use_cuda:
+                        torch.cuda.synchronize()
+                    break
+                except Exception as exc:
+                    if self.use_cuda and is_cuda_oom(exc) and idx + 1 < len(batch_attempts):
+                        emit(12, "显存紧张，自动切换单批模式重试…")
+                        self.release()
+                        continue
+                    self.release()
+                    raise
+        finally:
+            self._progress_cb = None
+
+        emit(94, "合成并写入伴奏与人声轨…")
+        if mode == "kara2_keep_backing":
+            lead = pick_stem(stems, ["lead", "vocals"])
+            inst = pick_stem(stems, ["instrumental", "instrument", "other", "no_vocals"])
+            backing = pick_stem(stems, ["backing"])
+            if lead is None:
+                raise RuntimeError(f"Model did not output lead/vocals stem: {list(stems.keys())}")
+            voc = lead.astype(np.float32, copy=False)
+            if inst is not None and backing is not None:
+                acc = soft_limit(inst.astype(np.float32, copy=False) + backing.astype(np.float32, copy=False))
+            elif inst is not None:
+                acc = inst.astype(np.float32, copy=False)
+            else:
+                acc = soft_limit(mix - voc)
         else:
-            acc = soft_limit(mix - voc)
-    else:
-        voc = pick_stem(stems, ["vocals", "lead"])
-        acc = pick_stem(stems, ["instrument", "instrumental", "other", "no_vocals", "accompaniment"])
-        if voc is None and acc is None:
-            raise RuntimeError(f"Unexpected stems from {catalog_model}: {list(stems.keys())}")
-        if voc is None:
-            voc = mix - acc.astype(np.float32, copy=False)
-        if acc is None:
-            acc = mix - voc.astype(np.float32, copy=False)
-        voc = voc.astype(np.float32, copy=False)
-        acc = acc.astype(np.float32, copy=False)
+            voc = pick_stem(stems, ["vocals", "lead"])
+            acc = pick_stem(stems, ["instrument", "instrumental", "other", "no_vocals", "accompaniment"])
+            if voc is None and acc is None:
+                raise RuntimeError(f"Unexpected stems from {catalog_model}: {list(stems.keys())}")
+            if voc is None:
+                voc = mix - acc.astype(np.float32, copy=False)
+            if acc is None:
+                acc = mix - voc.astype(np.float32, copy=False)
+            voc = voc.astype(np.float32, copy=False)
+            acc = acc.astype(np.float32, copy=False)
 
-    # Ensure exact (2, N) shape matching input length
-    target_len = mix.shape[1]
-    def normalize_shape(arr: np.ndarray) -> np.ndarray:
-        if arr.ndim == 1:
-            arr = np.stack([arr, arr], axis=0)
-        elif arr.shape[0] != 2 and arr.shape[1] == 2:
-            arr = arr.T
-        if arr.shape[1] > target_len:
-            arr = arr[:, :target_len]
-        elif arr.shape[1] < target_len:
-            pad = np.zeros((2, target_len - arr.shape[1]), dtype=np.float32)
-            arr = np.concatenate([arr, pad], axis=1)
-        return np.ascontiguousarray(soft_limit(arr, 0.99).T, dtype="<f4")
+        target_len = mix.shape[1]
 
-    os.makedirs(os.path.dirname(os.path.abspath(acc_pcm)), exist_ok=True)
-    os.makedirs(os.path.dirname(os.path.abspath(voc_pcm)), exist_ok=True)
-    normalize_shape(acc).tofile(acc_pcm)
-    normalize_shape(voc).tofile(voc_pcm)
-    emit(100, "pymss 分离完成")
+        def normalize_shape(arr: np.ndarray) -> np.ndarray:
+            if arr.ndim == 1:
+                arr = np.stack([arr, arr], axis=0)
+            elif arr.shape[0] != 2 and arr.shape[1] == 2:
+                arr = arr.T
+            if arr.shape[1] > target_len:
+                arr = arr[:, :target_len]
+            elif arr.shape[1] < target_len:
+                pad = np.zeros((2, target_len - arr.shape[1]), dtype=np.float32)
+                arr = np.concatenate([arr, pad], axis=1)
+            return np.ascontiguousarray(soft_limit(arr, 0.99).T, dtype="<f4")
+
+        os.makedirs(os.path.dirname(os.path.abspath(acc_pcm)), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(voc_pcm)), exist_ok=True)
+        normalize_shape(acc).tofile(acc_pcm)
+        normalize_shape(voc).tofile(voc_pcm)
+        emit(100, "pymss 分离完成")
+
+
+def run_daemon(idle_timeout_sec: float) -> int:
+    holder = WarmSeparatorHolder()
+    line_queue: queue.Queue[str | None] = queue.Queue()
+
+    def stdin_reader() -> None:
+        try:
+            while True:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+                line_queue.put(line)
+        finally:
+            line_queue.put(None)
+
+    threading.Thread(target=stdin_reader, daemon=True).start()
+    print("READY", flush=True)
+
+    try:
+        while True:
+            try:
+                raw_line = line_queue.get(timeout=idle_timeout_sec)
+            except queue.Empty:
+                holder.release()
+                print("IDLE_EXIT", flush=True)
+                return 0
+            if raw_line is None:
+                return 0
+            text = raw_line.strip()
+            if not text:
+                continue
+            try:
+                req = json.loads(text)
+            except Exception as exc:
+                print(f"JOB_ERR invalid json: {exc}", flush=True)
+                continue
+            if req.get("cmd") == "shutdown":
+                return 0
+            try:
+                holder.separate_one(
+                    orig_pcm=req["orig_pcm"],
+                    acc_pcm=req["acc_pcm"],
+                    voc_pcm=req["voc_pcm"],
+                    models_dir=req["models_dir"],
+                    catalog_model=req["catalog_model"],
+                    mode=req["mode"],
+                )
+                print("JOB_OK", flush=True)
+            except Exception as exc:
+                msg = str(exc).replace("\r", " ").replace("\n", " ").strip()
+                print(f"JOB_ERR {msg or exc.__class__.__name__}", flush=True)
+    finally:
+        holder.release()
+
+
+def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--daemon":
+        timeout = float(sys.argv[2]) if len(sys.argv) >= 3 else 60.0
+        return run_daemon(max(5.0, timeout))
+
+    if len(sys.argv) < 7:
+        print("Usage: pymss_bridge.py [--daemon <idle_sec>] | <orig_pcm> <acc_pcm> <voc_pcm> <models_dir> <catalog_model> <mode>", file=sys.stderr)
+        return 2
+
+    orig_pcm, acc_pcm, voc_pcm, models_dir, catalog_model, mode = sys.argv[1:7]
+    holder = WarmSeparatorHolder()
+    try:
+        holder.separate_one(orig_pcm, acc_pcm, voc_pcm, models_dir, catalog_model, mode)
+    finally:
+        holder.release()
     return 0
 
 

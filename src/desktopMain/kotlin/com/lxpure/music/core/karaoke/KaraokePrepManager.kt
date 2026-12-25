@@ -520,47 +520,61 @@ class KaraokePrepManager(
         var modelTag = "mdx_inst_main"
         var gpuModelLabel: String? = null
         try {
+            var pymssCompleted = false
             if (usePymss) {
                 val chosenModel = overridePymssModel ?: config.resolvedPymssModel
-                modelTag = chosenModel.catalogName
-                gpuModelLabel = chosenModel.shortLabel
                 onProgress("读取并解码本曲音频…", 0.08f)
                 val sourcePath = withContext(Dispatchers.IO) { sourceAudioProvider() }
                     ?: error("无法获取本曲音频文件")
                 withContext(Dispatchers.IO) { NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm) }
-                onProgress("启动 pymss GPU (${chosenModel.shortLabel})…", 0.14f)
-                val modelsDir = withContext(Dispatchers.IO) { store.pymssModelsDir() }
-                KaraokePymssRunner.separateInSubprocess(
-                    origPcm = origPcm,
-                    accOut = accPcm,
-                    vocOut = vocPcm,
-                    addonDir = addonDir,
-                    modelsDir = modelsDir,
-                    model = chosenModel,
-                ) { message, fraction ->
-                    onProgress(message, 0.14f + fraction.coerceIn(0f, 1f) * 0.68f)
+                try {
+                    onProgress("启动 pymss GPU (${chosenModel.shortLabel})…", 0.14f)
+                    val modelsDir = withContext(Dispatchers.IO) { store.pymssModelsDir() }
+                    KaraokePymssRunner.separateInSubprocess(
+                        origPcm = origPcm,
+                        accOut = accPcm,
+                        vocOut = vocPcm,
+                        addonDir = addonDir,
+                        modelsDir = modelsDir,
+                        model = chosenModel,
+                    ) { message, fraction ->
+                        onProgress(message, 0.14f + fraction.coerceIn(0f, 1f) * 0.68f)
+                    }
+                    onProgress("提取参考音高曲线…", 0.84f)
+                    val crepeModel = withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() ?: store.crepeModelPath() }
+                    KaraokeLocalAiRunner.extractPitchInSubprocess(
+                        accPcm = accPcm,
+                        vocPcm = vocPcm,
+                        pitchJsonOut = pitchJson,
+                        crepeModelPath = crepeModel,
+                    ) { message, fraction ->
+                        onProgress(message, 0.84f + fraction.coerceIn(0f, 1f) * 0.12f)
+                    }
+                    modelTag = chosenModel.catalogName
+                    gpuModelLabel = chosenModel.shortLabel
+                    pymssCompleted = true
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (gpuErr: Throwable) {
+                    runCatching { Files.deleteIfExists(accPcm) }
+                    runCatching { Files.deleteIfExists(vocPcm) }
+                    runCatching { Files.deleteIfExists(pitchJson) }
+                    onProgress("pymss GPU 异常，自动回退内置 ONNX…", 0.20f)
                 }
-                onProgress("提取参考音高曲线…", 0.84f)
-                val crepeModel = withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() ?: store.crepeModelPath() }
-                KaraokeLocalAiRunner.extractPitchInSubprocess(
-                    accPcm = accPcm,
-                    vocPcm = vocPcm,
-                    pitchJsonOut = pitchJson,
-                    crepeModelPath = crepeModel,
-                ) { message, fraction ->
-                    onProgress(message, 0.84f + fraction.coerceIn(0f, 1f) * 0.12f)
-                }
-            } else {
+            }
+            if (!pymssCompleted) {
                 val modelPath = store.localAiModelPath()
                 onProgress("准备本机 AI 模型…", 0.05f)
                 prepareModel(modelPath) { message, fraction ->
                     onProgress(message, 0.05f + fraction.coerceIn(0f, 1f) * 0.25f)
                 }
                 onProgress("本机 AI 模型已就绪", 0.30f)
-                onProgress("读取并解码本曲音频…", 0.35f)
-                val sourcePath = withContext(Dispatchers.IO) { sourceAudioProvider() }
-                    ?: error("无法获取本曲音频文件")
-                withContext(Dispatchers.IO) { NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm) }
+                if (!Files.isRegularFile(origPcm)) {
+                    onProgress("读取并解码本曲音频…", 0.35f)
+                    val sourcePath = withContext(Dispatchers.IO) { sourceAudioProvider() }
+                        ?: error("无法获取本曲音频文件")
+                    withContext(Dispatchers.IO) { NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm) }
+                }
                 onProgress("本机 AI 人声分离中…", 0.36f)
                 withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() }
                 KaraokeLocalAiRunner.separateInSubprocess(
