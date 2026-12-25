@@ -178,6 +178,10 @@ class KaraokeLocalStore(private val rootDir: Path) {
 
     fun crepeModelPath(): Path = modelsDir().resolve("crepe_small.onnx")
 
+    fun pymssAddonDir(): Path = rootDir.resolve("addons").resolve("pymss")
+
+    fun pymssModelsDir(): Path = ensureDir(pymssAddonDir().resolve("models"))
+
     /** Copies the bundled CREPE Small model next to the separation model when missing or stale. */
     fun ensureBundledCrepeModel(): Path? {
         val target = crepeModelPath()

@@ -40,6 +40,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -85,6 +87,8 @@ import com.lxpure.music.core.karaoke.DesktopKaraokePrepState
 import com.lxpure.music.core.karaoke.KaraokeLocalStore
 import com.lxpure.music.core.karaoke.KaraokeMixSettings
 import com.lxpure.music.core.karaoke.KaraokePrepManager
+import com.lxpure.music.core.karaoke.KaraokePymssModel
+import com.lxpure.music.core.karaoke.KaraokePymssRunner
 import com.lxpure.music.core.karaoke.KaraokeRecord
 import com.lxpure.music.core.karaoke.KaraokeScoreSummary
 import com.lxpure.music.core.karaoke.KaraokeScorer
@@ -329,6 +333,13 @@ internal fun DesktopKaraokeScreen(
     }
     var autoUploadForPrep by remember {
         mutableStateOf(runCatching { store.loadConfig().autoUploadLocalStems }.getOrDefault(false))
+    }
+    var selectedPymssModelForPrep by remember {
+        mutableStateOf(runCatching { store.loadConfig().resolvedPymssModel }.getOrDefault(KaraokePymssModel.BS_ROFORMER_HYPERACE_V2))
+    }
+    var pymssModelMenuExpanded by remember { mutableStateOf(false) }
+    val pymssAddonInstalled = remember(store) {
+        runCatching { KaraokePymssRunner.isInstalled(store.pymssAddonDir()) }.getOrDefault(false)
     }
     var hasStartedPrep by remember(track.id, stemKey) { mutableStateOf(autoEnterAi) }
     var showConfigDialog by remember { mutableStateOf(false) }
@@ -885,11 +896,13 @@ internal fun DesktopKaraokeScreen(
                             prepError = null
                             if (force) prepared = null
                             if (prepManager != null) {
+                                val chosenPymss = if (local && pymssAddonInstalled && cfg.usePymssGpu) selectedPymssModelForPrep else null
                                 prepManager.startOrReuse(
                                     track = track,
                                     forceRegenerate = force,
                                     overrideUseLocalAi = local,
                                     overrideAutoUpload = if (local) autoUploadForPrep else null,
+                                    overridePymssModel = chosenPymss,
                                     sourceAudioProvider = sourceAudioPathProvider,
                                 )
                             } else {
@@ -1061,7 +1074,7 @@ internal fun DesktopKaraokeScreen(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                 ) {
                                                     KaraokePresetPill(
-                                                        text = "本机电脑 AI",
+                                                        text = if (pymssAddonInstalled && serverConfig.usePymssGpu) "本机 GPU AI" else "本机电脑 AI",
                                                         selected = useLocalAiForPrep,
                                                         onClick = { useLocalAiForPrep = true },
                                                     )
@@ -1070,6 +1083,54 @@ internal fun DesktopKaraokeScreen(
                                                         selected = !useLocalAiForPrep,
                                                         onClick = { useLocalAiForPrep = false },
                                                     )
+                                                }
+                                                if (useLocalAiForPrep && pymssAddonInstalled && serverConfig.usePymssGpu) {
+                                                    Box {
+                                                        KaraokeGhostButton(
+                                                            onClick = { pymssModelMenuExpanded = true },
+                                                            modifier = Modifier.height(36.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = "GPU 模型：${selectedPymssModelForPrep.shortLabel}",
+                                                                style = MaterialTheme.typography.labelMedium,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                            Spacer(Modifier.width(4.dp))
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.ExpandMore,
+                                                                contentDescription = "选择 GPU 模型",
+                                                                modifier = Modifier.size(16.dp),
+                                                            )
+                                                        }
+                                                        DropdownMenu(
+                                                            expanded = pymssModelMenuExpanded,
+                                                            onDismissRequest = { pymssModelMenuExpanded = false },
+                                                        ) {
+                                                            KaraokePymssModel.entries.forEach { option ->
+                                                                DropdownMenuItem(
+                                                                    text = {
+                                                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                                            Text(
+                                                                                text = option.label,
+                                                                                style = MaterialTheme.typography.bodyMedium,
+                                                                                fontWeight = if (option == selectedPymssModelForPrep) FontWeight.SemiBold else FontWeight.Normal,
+                                                                            )
+                                                                            Text(
+                                                                                text = option.description,
+                                                                                style = MaterialTheme.typography.bodySmall,
+                                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                            )
+                                                                        }
+                                                                    },
+                                                                    onClick = {
+                                                                        selectedPymssModelForPrep = option
+                                                                        pymssModelMenuExpanded = false
+                                                                    },
+                                                                )
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                                 if (useLocalAiForPrep && serverConfig.isConfigured) {
                                                     KaraokePresetPill(
@@ -1129,13 +1190,21 @@ internal fun DesktopKaraokeScreen(
                                                     Spacer(Modifier.width(8.dp))
                                                     Text("开始演唱", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                                 }
+                                                val cachedModelName = remember(stems, stemKey) {
+                                                    prepManager?.cachedStemModel(stemKey)
+                                                }
+                                                val modelChanged = useLocalAiForPrep &&
+                                                    pymssAddonInstalled &&
+                                                    serverConfig.usePymssGpu &&
+                                                    cachedModelName != null &&
+                                                    cachedModelName != selectedPymssModelForPrep.catalogName
                                                 KaraokeGhostButton(
                                                     onClick = { startAiPrep(true) },
                                                     modifier = Modifier.height(40.dp),
                                                 ) {
                                                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                                     Spacer(Modifier.width(6.dp))
-                                                    Text("重新生成")
+                                                    Text(if (modelChanged) "用「${selectedPymssModelForPrep.shortLabel}」重新生成" else "重新生成")
                                                 }
                                                 if (prepManager != null &&
                                                     prepOrigin == KaraokeStemOrigin.LOCAL_AI &&

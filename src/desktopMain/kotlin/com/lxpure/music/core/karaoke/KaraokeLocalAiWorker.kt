@@ -1026,6 +1026,30 @@ internal fun runKaraokeAiWorkerCli(args: Array<String>) {
         stdout.flush()
     }
     try {
+        if (args.isNotEmpty() && args[0] == "--pitch-only") {
+            require(args.size >= 5) {
+                "用法：KaraokeLocalAiWorkerKt --pitch-only <accPcm> <vocPcm> <pitchJsonOut> <crepeModelPath>"
+            }
+            val accOut = Path.of(args[1])
+            val vocOut = Path.of(args[2])
+            val pitchJsonOut = Path.of(args[3])
+            val crepeModel = Path.of(args[4])
+            pitchJsonOut.toAbsolutePath().parent?.let { Files.createDirectories(it) }
+            emitProgress(15, "提取人声音高曲线…")
+            val pitchTrack = if (Files.isRegularFile(crepeModel)) {
+                runCatching {
+                    extractCrepePitchTrack(vocOut, crepeModel, accPcmPath = accOut)
+                }.getOrElse { error ->
+                    stderr.println("WARN CREPE 音高提取失败，回退 YIN：${error.message ?: error.javaClass.simpleName}")
+                    extractLocalPitchTrack(vocOut, channels = 2, accPcmPath = accOut)
+                }
+            } else {
+                extractLocalPitchTrack(vocOut, channels = 2, accPcmPath = accOut)
+            }
+            Files.writeString(pitchJsonOut, workerJson.encodeToString(pitchTrack), Charsets.UTF_8)
+            emitProgress(100, "音高提取就绪")
+            exitProcess(0)
+        }
         require(args.size >= 6) {
             "用法：KaraokeLocalAiWorkerKt <origPcm> <accOut> <vocOut> <pitchJsonOut> <modelPath> <threads>"
         }
@@ -1196,6 +1220,26 @@ object KaraokeLocalAiRunner {
         }
     }
 
+    suspend fun extractPitchInSubprocess(
+        accPcm: Path,
+        vocPcm: Path,
+        pitchJsonOut: Path,
+        crepeModelPath: Path,
+        onProgress: suspend (String, Float) -> Unit,
+    ) {
+        require(Files.isRegularFile(accPcm)) { "伴奏 PCM 文件不存在：$accPcm" }
+        require(Files.isRegularFile(vocPcm)) { "人声 PCM 文件不存在：$vocPcm" }
+        pitchJsonOut.toAbsolutePath().parent?.let { Files.createDirectories(it) }
+        val workerArgs = listOf(
+            "--pitch-only",
+            accPcm.toAbsolutePath().toString(),
+            vocPcm.toAbsolutePath().toString(),
+            pitchJsonOut.toAbsolutePath().toString(),
+            crepeModelPath.toAbsolutePath().toString(),
+        )
+        runWorkerCommand(workerArgs, listOf(pitchJsonOut), onProgress)
+    }
+
     suspend fun separateInSubprocess(
         origPcm: Path,
         accOut: Path,
@@ -1218,6 +1262,14 @@ object KaraokeLocalAiRunner {
             modelPath.toAbsolutePath().toString(),
             recommendedThreads().toString(),
         )
+        runWorkerCommand(workerArgs, listOf(accOut, vocOut, pitchJsonOut), onProgress)
+    }
+
+    private suspend fun runWorkerCommand(
+        workerArgs: List<String>,
+        expectedOutputs: List<Path>,
+        onProgress: suspend (String, Float) -> Unit,
+    ) {
         val javaExe = resolveJavaExecutable()
         val command = if (javaExe != null) {
             val classPath = System.getProperty("java.class.path").orEmpty()
@@ -1271,7 +1323,7 @@ object KaraokeLocalAiRunner {
                     throw IllegalStateException("本机 AI 子进程异常退出（代码 $exitCode）${if (detail.isBlank()) "" else "：$detail"}")
                 }
             }
-            listOf(accOut, vocOut, pitchJsonOut).forEach { file ->
+            expectedOutputs.forEach { file ->
                 if (!Files.isRegularFile(file) || Files.size(file) <= 0L) {
                     throw IllegalStateException("本机 AI 子进程未生成输出：$file")
                 }

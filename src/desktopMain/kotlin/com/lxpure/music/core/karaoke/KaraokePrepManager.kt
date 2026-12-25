@@ -111,11 +111,14 @@ class KaraokePrepManager(
 
     fun hasValidLocalAiCache(stemKey: String): Boolean = isLocalStemCacheReady(stemKey)
 
+    fun cachedStemModel(stemKey: String): String? = stemModel(store.stemCachePath(stemKey))
+
     fun startOrReuse(
         track: Track,
         forceRegenerate: Boolean = false,
         overrideUseLocalAi: Boolean? = null,
         overrideAutoUpload: Boolean? = null,
+        overridePymssModel: KaraokePymssModel? = null,
         sourceAudioProvider: suspend () -> Path?,
     ) {
         val songKey = karaokeSongKey(track.title, track.artist)
@@ -183,6 +186,7 @@ class KaraokePrepManager(
                     forceRegenerate = forceRegenerate,
                     overrideUseLocalAi = overrideUseLocalAi,
                     overrideAutoUpload = overrideAutoUpload,
+                    overridePymssModel = overridePymssModel,
                 )
                 if (!isActive) throw CancellationException("伴奏准备已取消")
                 _activeJob.value = ready
@@ -244,6 +248,7 @@ class KaraokePrepManager(
                     accStereoF32Pcm = accPcm,
                     vocStereoF32Pcm = vocPcm,
                     pitchJsonFile = pitchJson,
+                    model = uploadModelTag(cacheDir),
                     onProgress = { _, fraction ->
                         val pct = (fraction.coerceIn(0f, 1f) * 100).roundToInt()
                         val state = _activeJob.value
@@ -311,6 +316,7 @@ class KaraokePrepManager(
         forceRegenerate: Boolean = false,
         overrideUseLocalAi: Boolean? = null,
         @Suppress("UNUSED_PARAMETER") overrideAutoUpload: Boolean? = null,
+        overridePymssModel: KaraokePymssModel? = null,
     ): DesktopKaraokePrepState {
         val cacheDir = store.stemCachePath(stemKey)
         val accPcm = cacheDir.resolve("acc.pcm")
@@ -410,7 +416,17 @@ class KaraokePrepManager(
 
         if (useLocalAi) {
             try {
-                return prepareLocalAi(track, cacheDir, accPcm, vocPcm, pitchJson, sourceAudioProvider, emitter)
+                return prepareLocalAi(
+                    track = track,
+                    config = config,
+                    overridePymssModel = overridePymssModel,
+                    cacheDir = cacheDir,
+                    accPcm = accPcm,
+                    vocPcm = vocPcm,
+                    pitchJson = pitchJson,
+                    sourceAudioProvider = sourceAudioProvider,
+                    emitter = emitter,
+                )
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (localError: Throwable) {
@@ -450,6 +466,8 @@ class KaraokePrepManager(
 
     private suspend fun prepareLocalAi(
         track: Track,
+        config: KaraokeServerConfig,
+        overridePymssModel: KaraokePymssModel?,
         cacheDir: Path,
         accPcm: Path,
         vocPcm: Path,
@@ -457,46 +475,20 @@ class KaraokePrepManager(
         sourceAudioProvider: suspend () -> Path?,
         emitter: PrepEmitter,
     ): DesktopKaraokePrepState {
-        val modelPath = store.localAiModelPath()
-        withContext(Dispatchers.IO) { Files.createDirectories(cacheDir) }
-        emitter.update("准备本机 AI 模型…", 0.05f)
-        run {
-            prepareModel(modelPath) { message, fraction ->
-                emitter.update(message, 0.05f + fraction.coerceIn(0f, 1f) * 0.25f)
-            }
-        }
-        emitter.update("本机 AI 模型已就绪", 0.30f)
-
-        val origPcm = cacheDir.resolve("orig.pcm")
-        try {
-            emitter.update("读取并解码本曲音频…", 0.35f)
-            val sourcePath = withContext(Dispatchers.IO) { sourceAudioProvider() }
-                ?: error("无法获取本曲音频文件")
-            withContext(Dispatchers.IO) {
-                NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm)
-            }
-            emitter.update("本机 AI 人声分离中…", 0.36f)
-            withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() }
-            KaraokeLocalAiRunner.separateInSubprocess(
-                origPcm = origPcm,
-                accOut = accPcm,
-                vocOut = vocPcm,
-                pitchJsonOut = pitchJson,
-                modelPath = modelPath,
-            ) { message, fraction ->
-                emitter.update(message, 0.35f + fraction.coerceIn(0f, 1f) * 0.60f)
-            }
-        } finally {
-            runCatching { Files.deleteIfExists(origPcm) }
-        }
-        val pitchTrack = withContext(Dispatchers.IO) {
-            val track = PrepJson.decodeFromString<PitchTrack>(Files.readString(pitchJson))
-            Files.writeString(cacheDir.resolve("source.txt"), SOURCE_LOCAL_AI, Charsets.UTF_8)
-            touchAndPruneStemCache(cacheDir)
-            track
-        }
+        val (pitchTrack, usedModelLabel) = runLocalAiSeparation(
+            track = track,
+            config = config,
+            overridePymssModel = overridePymssModel,
+            cacheDir = cacheDir,
+            accPcm = accPcm,
+            vocPcm = vocPcm,
+            pitchJson = pitchJson,
+            sourceAudioProvider = sourceAudioProvider,
+            onProgress = { message, fraction -> emitter.update(message, fraction) },
+        )
+        withContext(Dispatchers.IO) { touchAndPruneStemCache(cacheDir) }
         val ready = emitter.state.copy(
-            step = "本机 AI 伴奏已就绪",
+            step = if (usedModelLabel != null) "本机 GPU ($usedModelLabel) 伴奏已就绪" else "本机 AI 伴奏已就绪",
             progress = 1f,
             isReady = true,
             origin = KaraokeStemOrigin.LOCAL_AI,
@@ -508,6 +500,89 @@ class KaraokePrepManager(
         )
         emitter.set(ready)
         return ready
+    }
+
+    private suspend fun runLocalAiSeparation(
+        track: Track,
+        config: KaraokeServerConfig,
+        overridePymssModel: KaraokePymssModel?,
+        cacheDir: Path,
+        accPcm: Path,
+        vocPcm: Path,
+        pitchJson: Path,
+        sourceAudioProvider: suspend () -> Path?,
+        onProgress: suspend (String, Float) -> Unit,
+    ): Pair<PitchTrack, String?> {
+        withContext(Dispatchers.IO) { Files.createDirectories(cacheDir) }
+        val addonDir = store.pymssAddonDir()
+        val usePymss = config.usePymssGpu && KaraokePymssRunner.isInstalled(addonDir)
+        val origPcm = cacheDir.resolve("orig.pcm")
+        var modelTag = "mdx_inst_main"
+        var gpuModelLabel: String? = null
+        try {
+            if (usePymss) {
+                val chosenModel = overridePymssModel ?: config.resolvedPymssModel
+                modelTag = chosenModel.catalogName
+                gpuModelLabel = chosenModel.shortLabel
+                onProgress("读取并解码本曲音频…", 0.08f)
+                val sourcePath = withContext(Dispatchers.IO) { sourceAudioProvider() }
+                    ?: error("无法获取本曲音频文件")
+                withContext(Dispatchers.IO) { NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm) }
+                onProgress("启动 pymss GPU (${chosenModel.shortLabel})…", 0.14f)
+                val modelsDir = withContext(Dispatchers.IO) { store.pymssModelsDir() }
+                KaraokePymssRunner.separateInSubprocess(
+                    origPcm = origPcm,
+                    accOut = accPcm,
+                    vocOut = vocPcm,
+                    addonDir = addonDir,
+                    modelsDir = modelsDir,
+                    model = chosenModel,
+                ) { message, fraction ->
+                    onProgress(message, 0.14f + fraction.coerceIn(0f, 1f) * 0.68f)
+                }
+                onProgress("提取参考音高曲线…", 0.84f)
+                val crepeModel = withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() ?: store.crepeModelPath() }
+                KaraokeLocalAiRunner.extractPitchInSubprocess(
+                    accPcm = accPcm,
+                    vocPcm = vocPcm,
+                    pitchJsonOut = pitchJson,
+                    crepeModelPath = crepeModel,
+                ) { message, fraction ->
+                    onProgress(message, 0.84f + fraction.coerceIn(0f, 1f) * 0.12f)
+                }
+            } else {
+                val modelPath = store.localAiModelPath()
+                onProgress("准备本机 AI 模型…", 0.05f)
+                prepareModel(modelPath) { message, fraction ->
+                    onProgress(message, 0.05f + fraction.coerceIn(0f, 1f) * 0.25f)
+                }
+                onProgress("本机 AI 模型已就绪", 0.30f)
+                onProgress("读取并解码本曲音频…", 0.35f)
+                val sourcePath = withContext(Dispatchers.IO) { sourceAudioProvider() }
+                    ?: error("无法获取本曲音频文件")
+                withContext(Dispatchers.IO) { NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm) }
+                onProgress("本机 AI 人声分离中…", 0.36f)
+                withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() }
+                KaraokeLocalAiRunner.separateInSubprocess(
+                    origPcm = origPcm,
+                    accOut = accPcm,
+                    vocOut = vocPcm,
+                    pitchJsonOut = pitchJson,
+                    modelPath = modelPath,
+                ) { message, fraction ->
+                    onProgress(message, 0.35f + fraction.coerceIn(0f, 1f) * 0.60f)
+                }
+            }
+        } finally {
+            runCatching { Files.deleteIfExists(origPcm) }
+        }
+        val pitchTrack = withContext(Dispatchers.IO) {
+            val pitch = PrepJson.decodeFromString<PitchTrack>(Files.readString(pitchJson))
+            Files.writeString(cacheDir.resolve("source.txt"), SOURCE_LOCAL_AI, Charsets.UTF_8)
+            Files.writeString(cacheDir.resolve("model.txt"), modelTag, Charsets.UTF_8)
+            pitch
+        }
+        return pitchTrack to gpuModelLabel
     }
 
     private suspend fun prepareCloudStems(
@@ -866,7 +941,7 @@ class KaraokePrepManager(
 
         if (config.useLocalAiCompute) {
             try {
-                val pitch = prepareQueueLocalAi(track, cacheDir, accPcm, vocPcm, pitchJson, task.audioResolver) { step, value ->
+                val pitch = prepareQueueLocalAi(config, track, cacheDir, accPcm, vocPcm, pitchJson, task.audioResolver) { step, value ->
                     queueProgress(step, value)
                 }
                 finishReadyLocal(track, songKey, stemKey, accPcm, vocPcm, pitch, KaraokeStemOrigin.LOCAL_AI, "本机 AI 已就绪")
@@ -915,6 +990,7 @@ class KaraokePrepManager(
     }
 
     private suspend fun prepareQueueLocalAi(
+        config: KaraokeServerConfig,
         track: Track,
         cacheDir: Path,
         accPcm: Path,
@@ -923,40 +999,18 @@ class KaraokePrepManager(
         audioResolver: suspend (Track) -> Path?,
         onProgress: (String, Float) -> Unit,
     ): PitchTrack {
-        val modelPath = store.localAiModelPath()
-        withContext(Dispatchers.IO) { Files.createDirectories(cacheDir) }
-        onProgress("准备本机 AI 模型…", 0.08f)
-        run {
-            prepareModel(modelPath) { message, fraction ->
-                onProgress(message, 0.08f + fraction.coerceIn(0f, 1f) * 0.20f)
-            }
-        }
-        onProgress("本机 AI 模型已就绪", 0.28f)
-        val origPcm = cacheDir.resolve("orig.pcm")
-        try {
-            onProgress("读取并解码本曲音频…", 0.32f)
-            val sourcePath = withContext(Dispatchers.IO) { audioResolver(track) }
-                ?: error("无法获取本曲音频文件")
-            withContext(Dispatchers.IO) { NativeKaraokeEngine.decodeToPcm(sourcePath, origPcm) }
-            onProgress("本机 AI 人声分离中…", 0.35f)
-            withContext(Dispatchers.IO) { store.ensureBundledCrepeModel() }
-            KaraokeLocalAiRunner.separateInSubprocess(
-                origPcm = origPcm,
-                accOut = accPcm,
-                vocOut = vocPcm,
-                pitchJsonOut = pitchJson,
-                modelPath = modelPath,
-            ) { message, fraction ->
-                onProgress(message, 0.35f + fraction.coerceIn(0f, 1f) * 0.60f)
-            }
-        } finally {
-            runCatching { Files.deleteIfExists(origPcm) }
-        }
-        return withContext(Dispatchers.IO) {
-            val pitch = PrepJson.decodeFromString<PitchTrack>(Files.readString(pitchJson))
-            Files.writeString(cacheDir.resolve("source.txt"), SOURCE_LOCAL_AI, Charsets.UTF_8)
-            pitch
-        }
+        // Queue tasks always honor the default pymss model configured in Settings (overridePymssModel = null).
+        return runLocalAiSeparation(
+            track = track,
+            config = config,
+            overridePymssModel = null,
+            cacheDir = cacheDir,
+            accPcm = accPcm,
+            vocPcm = vocPcm,
+            pitchJson = pitchJson,
+            sourceAudioProvider = { audioResolver(track) },
+            onProgress = { msg, frac -> onProgress(msg, frac) },
+        ).first
     }
 
     private suspend fun prepareQueueCloud(
@@ -1034,6 +1088,7 @@ class KaraokePrepManager(
                 accStereoF32Pcm = accPcm,
                 vocStereoF32Pcm = vocPcm,
                 pitchJsonFile = pitchJson,
+                model = uploadModelTag(cacheDir),
                 onProgress = { _, fraction ->
                     if (_playlistItems.value.any { it.songKey == songKey }) {
                         val pct = (fraction.coerceIn(0f, 1f) * 100).roundToInt()
@@ -1282,10 +1337,21 @@ class KaraokePrepManager(
         return smoothed
     }
 
+    private fun stemModel(cacheDir: Path): String? =
+        runCatching { Files.readString(cacheDir.resolve("model.txt"), Charsets.UTF_8).trim() }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+
+    private fun uploadModelTag(cacheDir: Path): String {
+        val raw = stemModel(cacheDir) ?: return "pc_mdx_kara2"
+        return if (raw.startsWith("pc_")) raw else "pc_$raw"
+    }
+
     private fun deleteCachedStems(accPcm: Path, vocPcm: Path, pitchJson: Path) {
         listOf(accPcm, vocPcm, pitchJson).forEach { path -> runCatching { Files.deleteIfExists(path) } }
         pitchJson.parent?.let { dir ->
             runCatching { Files.deleteIfExists(dir.resolve("source.txt")) }
+            runCatching { Files.deleteIfExists(dir.resolve("model.txt")) }
         }
     }
 

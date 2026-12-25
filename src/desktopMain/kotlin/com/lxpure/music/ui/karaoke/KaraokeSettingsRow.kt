@@ -2,20 +2,29 @@ package com.lxpure.music.ui.karaoke
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,8 +43,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.karaoke.KaraokeLocalAiRunner
 import com.lxpure.music.core.karaoke.KaraokeLocalStore
+import com.lxpure.music.core.karaoke.KaraokePymssModel
+import com.lxpure.music.core.karaoke.KaraokePymssRunner
 import com.lxpure.music.core.karaoke.KaraokeServerClient
 import com.lxpure.music.core.karaoke.KaraokeServerConfig
+import com.lxpure.music.core.karaoke.PymssAddonStatus
 import com.lxpure.music.core.musicsdk.FormatUtils
 import com.lxpure.music.ui.theme.LocalLxColors
 import java.nio.file.Files
@@ -61,8 +73,16 @@ internal fun KaraokeSettingsRow(
     var testOk by remember { mutableStateOf<Boolean?>(null) }
     var saving by remember { mutableStateOf(false) }
     val modelPath = remember(store) { runCatching { store.localAiModelPath() }.getOrNull() }
+    val pymssAddonDir = remember(store) { store.pymssAddonDir() }
     var useLocalAi by remember { mutableStateOf(false) }
     var autoUploadLocal by remember { mutableStateOf(false) }
+    var usePymssGpu by remember { mutableStateOf(true) }
+    var selectedPymssModel by remember { mutableStateOf(KaraokePymssModel.BS_ROFORMER_HYPERACE_V2) }
+    var pymssDropdownExpanded by remember { mutableStateOf(false) }
+    var pymssStatus by remember { mutableStateOf<PymssAddonStatus?>(null) }
+    var pymssBusy by remember { mutableStateOf(false) }
+    var pymssProgressText by remember { mutableStateOf<String?>(null) }
+    var pymssError by remember { mutableStateOf<String?>(null) }
     var modelReady by remember { mutableStateOf(false) }
     var modelBusy by remember { mutableStateOf(false) }
     var modelProgressText by remember { mutableStateOf<String?>(null) }
@@ -75,9 +95,12 @@ internal fun KaraokeSettingsRow(
         modelReady = withContext(Dispatchers.IO) {
             modelPath?.let { KaraokeLocalAiRunner.isModelReady(it) } ?: false
         }
+        pymssStatus = runCatching { KaraokePymssRunner.probeStatus(pymssAddonDir) }.getOrNull()
     }
 
     val subtitle = when {
+        config.useLocalAiCompute && config.usePymssGpu && pymssStatus?.installed == true ->
+            "本机 GPU · ${config.resolvedPymssModel.shortLabel}" + if (config.autoUploadLocalStems && config.isConfigured) " + 云端同步" else ""
         config.useLocalAiCompute && config.autoUploadLocalStems && config.isConfigured -> "本机 AI + 云端同步"
         config.useLocalAiCompute -> "本机 AI 模式"
         config.isConfigured -> "云端 · ${config.serverUrl}"
@@ -92,6 +115,11 @@ internal fun KaraokeSettingsRow(
                 token = config.apiToken
                 useLocalAi = config.useLocalAiCompute
                 autoUploadLocal = config.autoUploadLocalStems
+                usePymssGpu = config.usePymssGpu
+                selectedPymssModel = config.resolvedPymssModel
+                pymssDropdownExpanded = false
+                pymssProgressText = null
+                pymssError = null
                 testResult = null
                 testOk = null
                 modelProgressText = null
@@ -101,6 +129,7 @@ internal fun KaraokeSettingsRow(
                     modelReady = withContext(Dispatchers.IO) {
                         modelPath?.let { KaraokeLocalAiRunner.isModelReady(it) } ?: false
                     }
+                    pymssStatus = runCatching { KaraokePymssRunner.probeStatus(pymssAddonDir) }.getOrNull()
                 }
             }
             .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -130,6 +159,8 @@ internal fun KaraokeSettingsRow(
         useLocalAiCompute = useLocalAi,
         cloudAiExplicit = !useLocalAi,
         autoUploadLocalStems = useLocalAi && candidateConfigured && autoUploadLocal,
+        usePymssGpu = usePymssGpu,
+        pymssModel = selectedPymssModel.name,
         monitorEnabled = config.monitorEnabled,
         monitorGain = config.monitorGain,
         monitorReverbWet = config.monitorReverbWet,
@@ -246,6 +277,8 @@ internal fun KaraokeSettingsRow(
                                         token = ""
                                         useLocalAi = cleared.useLocalAiCompute
                                         autoUploadLocal = false
+                                        usePymssGpu = cleared.usePymssGpu
+                                        selectedPymssModel = cleared.resolvedPymssModel
                                         testResult = null
                                         testOk = null
                                         saving = false
@@ -373,6 +406,173 @@ internal fun KaraokeSettingsRow(
                 }
                 modelActionError?.let { message ->
                     Text(message, style = MaterialTheme.typography.labelMedium, color = colors.danger)
+                }
+                HorizontalDivider(color = colors.hairline)
+                Text("pymss 显卡加速选装包（NVIDIA CUDA · 默认适配 RTX 5070 8GB）", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                val addonInstalled = pymssStatus?.installed == true
+                val gpuLabel = pymssStatus?.gpuName
+                val addonSize = pymssStatus?.diskBytes?.takeIf { it > 0L }?.let { FormatUtils.formatSize(it) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = when {
+                                addonInstalled && pymssStatus?.cudaReady == true ->
+                                    "已安装 · CUDA 就绪${addonSize?.let { " ($it)" } ?: ""}"
+                                addonInstalled ->
+                                    "已安装 · CPU 回退${addonSize?.let { " ($it)" } ?: ""}"
+                                else -> "未安装（独立选装包，不占用主安装包体积）"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (addonInstalled && pymssStatus?.cudaReady == true) colors.success else colors.textSecondary,
+                        )
+                        if (!gpuLabel.isNullOrBlank()) {
+                            Text(
+                                text = "检测到显卡：$gpuLabel",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textTertiary,
+                            )
+                        }
+                    }
+                    if (addonInstalled) {
+                        TextButton(
+                            onClick = {
+                                if (!busy && !pymssBusy) {
+                                    pymssBusy = true
+                                    pymssError = null
+                                    pymssProgressText = "正在卸载 pymss 选装包…"
+                                    scope.launch {
+                                        try {
+                                            KaraokePymssRunner.uninstallAddon(pymssAddonDir)
+                                            pymssStatus = KaraokePymssRunner.probeStatus(pymssAddonDir)
+                                            pymssProgressText = null
+                                        } catch (cancel: CancellationException) {
+                                            throw cancel
+                                        } catch (error: Throwable) {
+                                            pymssProgressText = null
+                                            pymssError = "卸载失败：${error.message ?: error.javaClass.simpleName}"
+                                        } finally {
+                                            pymssBusy = false
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !busy && !pymssBusy,
+                        ) { Text("卸载选装包", color = colors.danger) }
+                    } else {
+                        TextButton(
+                            onClick = {
+                                if (!busy && !pymssBusy) {
+                                    pymssBusy = true
+                                    pymssError = null
+                                    pymssProgressText = "准备安装 pymss GPU 选装包…"
+                                    scope.launch {
+                                        try {
+                                            KaraokePymssRunner.installAddon(pymssAddonDir) { message, fraction ->
+                                                withContext(Dispatchers.Main) {
+                                                    pymssProgressText = "$message ${(fraction * 100).roundToInt()}%"
+                                                }
+                                            }
+                                            pymssStatus = KaraokePymssRunner.probeStatus(pymssAddonDir)
+                                            pymssProgressText = null
+                                        } catch (cancel: CancellationException) {
+                                            throw cancel
+                                        } catch (error: Throwable) {
+                                            pymssProgressText = null
+                                            pymssError = "安装失败：${error.message ?: error.javaClass.simpleName}"
+                                        } finally {
+                                            pymssBusy = false
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !busy && !pymssBusy,
+                        ) { Text(if (pymssBusy) "安装中…" else "一键安装") }
+                    }
+                }
+                pymssProgressText?.let { message ->
+                    Text(message, style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
+                }
+                pymssError?.let { message ->
+                    Text(message, style = MaterialTheme.typography.labelMedium, color = colors.danger)
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    Checkbox(
+                        checked = usePymssGpu,
+                        onCheckedChange = { usePymssGpu = it },
+                        enabled = !busy && useLocalAi,
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(top = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            "已安装选装包时优先使用 pymss GPU 分离",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.textPrimary,
+                        )
+                        Text(
+                            "未安装或取消勾选时自动回退内置 ONNX CPU 分离",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "默认 GPU 分离模型（加入 K 歌队列默认使用此模型）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textPrimary,
+                    )
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { pymssDropdownExpanded = true },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = selectedPymssModel.label,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, modifier = Modifier.size(20.dp))
+                        }
+                        DropdownMenu(
+                            expanded = pymssDropdownExpanded,
+                            onDismissRequest = { pymssDropdownExpanded = false },
+                        ) {
+                            KaraokePymssModel.entries.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(option.label, style = MaterialTheme.typography.bodyMedium)
+                                            Text(
+                                                option.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textSecondary,
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        selectedPymssModel = option
+                                        pymssDropdownExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = selectedPymssModel.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
                 }
                 if (useLocalAi && candidateConfigured) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {

@@ -16,6 +16,38 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 
 @Serializable
+enum class KaraokePymssModel(
+    val catalogName: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+    val keepsBackingVocals: Boolean,
+) {
+    BS_ROFORMER_HYPERACE_V2(
+        catalogName = "bs_roformer_voc_hyperacev2",
+        label = "BS-RoFormer HyperACE v2（去全部人声）",
+        shortLabel = "BS-RoFormer v2",
+        description = "纯人声与伴奏极致分离，适合标准 K 歌打分",
+        keepsBackingVocals = false,
+    ),
+    DUALITY_KARA2(
+        catalogName = "mel_band_roformer_duality_kara2_student",
+        label = "Duality Kara2（留和声去主唱）",
+        shortLabel = "Duality Kara2",
+        description = "保留原曲和声伴唱，仅消除主唱（KTV 风格）",
+        keepsBackingVocals = true,
+    );
+
+    companion object {
+        fun fromCatalogOrName(raw: String?): KaraokePymssModel =
+            entries.firstOrNull {
+                it.name.equals(raw, ignoreCase = true) ||
+                    it.catalogName.equals(raw, ignoreCase = true)
+            } ?: BS_ROFORMER_HYPERACE_V2
+    }
+}
+
+@Serializable
 data class KaraokeServerConfig(
     val serverUrl: String = "",
     val apiToken: String = "",
@@ -23,6 +55,8 @@ data class KaraokeServerConfig(
     /** True only after the user explicitly chose cloud AI processing; legacy false values stay local by default. */
     val cloudAiExplicit: Boolean = false,
     val autoUploadLocalStems: Boolean = false,
+    val usePymssGpu: Boolean = true,
+    val pymssModel: String = KaraokePymssModel.BS_ROFORMER_HYPERACE_V2.name,
     val monitorEnabled: Boolean = false,
     val monitorGain: Float = 0.75f,
     val monitorReverbWet: Float = 0.18f,
@@ -33,6 +67,8 @@ data class KaraokeServerConfig(
         get() = serverUrl.isNotBlank() && apiToken.isNotBlank()
     val isKaraokeReady: Boolean
         get() = isConfigured || useLocalAiCompute
+    val resolvedPymssModel: KaraokePymssModel
+        get() = KaraokePymssModel.fromCatalogOrName(pymssModel)
 }
 
 @Serializable
